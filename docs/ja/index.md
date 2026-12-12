@@ -45,7 +45,7 @@
 ## どこから読むか
 
 - **はじめて導入する場合**：{doc}`how-to/install-and-link` でビルド環境を整えたあと、{doc}`tutorials/quickstart` で最初の最適化ループを実行してください。
-- **GPU 高速化を使いたい場合**：{doc}`how-to/d3d12-and-optimizer` で Direct3D 12 コンテキスト初期化と 10 ステージ一括 `Optimizer` の使い方を確認できます。
+- **GPU 高速化・プロファイリングを使いたい場合**：{doc}`how-to/d3d12-and-optimizer` で Direct3D 12 コンテキスト初期化と単一コマンドリスト融合 `Optimizer`・GPU タイムスタンプ計測の使い方を確認できます。
 - **座標系や数理仕様を確認したい場合**：{doc}`reference/coordinate-conventions` と {doc}`explanation/differentiable_rasterization` を参照してください。
 
 ```{toctree}

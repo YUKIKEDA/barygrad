@@ -21,6 +21,11 @@ bench preset="linux-release":
     ./out/build/{{preset}}/barygrad_bench --json out/bench-linux-cpu.json
 
 [unix]
+profile preset="linux-release":
+    cmake --build --preset {{preset}} --target barygrad_bench
+    ./out/build/{{preset}}/barygrad_bench --profile
+
+[unix]
 bench-check preset="linux-release" baseline="benchmarks/baselines/linux-cpu.json":
     cmake --build --preset {{preset}} --target barygrad_bench
     ./out/build/{{preset}}/barygrad_bench --json out/bench-linux-cpu.json
@@ -57,6 +62,11 @@ test config="release":
 bench:
     powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 cmake --build --preset windows-release --target barygrad_bench
     .\out\build\windows-msvc\Release\barygrad_bench.exe --json out\bench-windows.json
+
+[windows]
+profile:
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 cmake --build --preset windows-release --target barygrad_bench
+    .\out\build\windows-msvc\Release\barygrad_bench.exe --profile
 
 [windows]
 bench-check baseline="benchmarks/baselines/windows.json":

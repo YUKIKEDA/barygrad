@@ -7,6 +7,7 @@
 | `BARYGRAD_ENABLE_D3D12` | Windows では `ON`、それ以外は `OFF` | Direct3D 12 バックエンドおよび埋め込み DXIL シェーダをビルドする |
 | `BARYGRAD_BUILD_TESTS` | トップレベルビルド時は `ON` | GoogleTest 検証スイートをビルドする |
 | `BARYGRAD_BUILD_EXAMPLES` | トップレベルビルド時は `ON` | サンプル実行ファイルをビルドする |
+| `BARYGRAD_BUILD_BENCHMARKS` | トップレベルビルド時は `ON` | CPU / D3D12 ベンチマークおよびプロファイラ（`barygrad_bench`）をビルドする |
 
 ## 公開 CMake ターゲット
 

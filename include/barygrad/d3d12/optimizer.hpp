@@ -2,7 +2,7 @@
 /// @file optimizer.hpp
 /// @brief 単一 D3D12 コマンドリスト上で N イテレーションのメッシュ最適化を実行する `barygrad::d3d12::Optimizer`。
 /// @details イテレーション間の CPU-GPU 同期や PCIe リードバックを排除し、
-/// Rasterize -> Interpolate -> Antialias -> Loss -> Backward -> Adam Update を GPU 内で完結させる。
+/// 事前投影 -> ラスタライズ -> 融合 AA/Loss -> 融合逆伝播 -> Adam 更新を GPU 内で完結させる。
 
 #pragma once
 
@@ -12,12 +12,22 @@
 
 #include <memory>
 #include <span>
+#include <string>
+#include <vector>
 
 /// @addtogroup barygrad_d3d12
 /// @{
 
 namespace barygrad::d3d12
 {
+
+    /// @ingroup barygrad_d3d12
+    /// @brief D3D12 GPU タイムスタンプクエリで計測した 1 パスあたりの実行時間。
+    struct PassTiming
+    {
+        std::string name;    ///< コンピュートパス名（例: `"RasterizeGeomInterp"`）。
+        double gpu_ms = 0.0; ///< 1 イテレーションあたりの平均 GPU 実行時間 [ms]。
+    };
 
     /// @ingroup barygrad_d3d12
     /// @brief GPU 完結型の微分可能レンダリング頂点オプティマイザ（バイアス補正付き Adam）。
@@ -81,6 +91,12 @@ namespace barygrad::d3d12
         /// @param[in] learning_rate 学習率（0 以下の場合は @ref AdamOptions::lr を使用）。
         /// @return 最終イテレーションの損失値、または失敗時は `barygrad::Error`。
         [[nodiscard]] Result<float> run(int num_iterations, float learning_rate = -1.0f);
+
+        /// @brief D3D12 GPU タイムスタンプクエリを用いて各コンピュートパスの実行時間内訳を計測する。
+        /// @param[in] num_iterations 計測・平均化する反復回数（1 以上）。
+        /// @param[in] learning_rate 学習率（0 以下の場合は @ref AdamOptions::lr を使用）。
+        /// @return 各パスの平均 GPU 実行時間リスト、または失敗時は `barygrad::Error`。
+        [[nodiscard]] Result<std::vector<PassTiming>> profile(int num_iterations = 10, float learning_rate = -1.0f);
 
         /// @brief 最適化後の頂点座標を GPU からホストメモリへ読み戻す。
         /// @param[out] out_positions 読み戻し先スパン（要素数は `3 * num_vertices`）。

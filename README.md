@@ -14,7 +14,8 @@
 - **軽量抽出・直接パス**:
   - `pix2tri` / `pix2depth` および既存 `GeometryBuffer` からのゼロ再ラスタライズ抽出 `extract_tri_id` / `extract_depth`。
 - **GPU 完結型オプティマイザ (`barygrad::d3d12::Optimizer`)**:
-  - 2-pass 64-bit `InterlockedMin` ラスタライズと lock-free CAS 浮動小数点原子加算を用い、複数イテレーションの最適化を単一コマンドリスト上で実行。
+  - 2-pass 64-bit `InterlockedMin` ラスタライズ、L2 常駐の事前投影頂点キャッシュ、自己クリア深度 ID バッファ、理論最小 3 フルスクリーンパス融合、SM 6.6 Wave 集約（MVP 乗算前リダクション）、lock-free CAS 浮動小数点原子加算を用い、複数イテレーションのバイアス補正付き Adam 最適化を単一コマンドリスト上で実行。
+  - D3D12 GPU タイムスタンプクエリによるパス別プロファイリング（`Optimizer::profile`）を内蔵。
   - ハードウェア GPU 優先 + Microsoft WARP 自動フォールバック（`BARYGRAD_D3D12_WARP=1`）。
 
 ## 必要環境
@@ -61,6 +62,29 @@ cmake --preset linux-sanitize
 cmake --build --preset linux-sanitize
 ctest --preset linux-sanitize --output-on-failure
 ```
+
+## ベンチマークとプロファイリング
+
+ゼロ依存の計測ハーネス `barygrad_bench` とリグレッション検知ラチェット（`tools/bench/ratchet.py`）を備えています。
+
+```powershell
+# ベンチマーク実行・JSON 出力
+just bench
+
+# ベースライン（benchmarks/baselines/windows.json）に対するリグレッション検査
+just bench-check
+
+# CPU ステージ別・D3D12 GPU タイムスタンプパス別プロファイリング
+just profile
+```
+
+Windows 実機（FP32 完全精度）における代表的な `d3d12::Optimizer` 計測値：
+
+| シーン | 1 イテレーション（Median） | スループット |
+| --- | ---: | ---: |
+| `256×256` / 1,152 三角形 | **0.221 ms** | 296.8 Mpix/s (4,525 iter/s) |
+| `512×512` / 10,368 三角形 | **0.524 ms** | 499.9 Mpix/s (1,908 iter/s) |
+| `1920×1080` / 51,200 三角形 | **3.143 ms** | 659.8 Mpix/s (318 iter/s) |
 
 ## クイックスタート (C++23)
 

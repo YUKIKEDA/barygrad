@@ -96,7 +96,7 @@ $$
 - `positions`：長さ `3 * num_vertices` の `std::span<const float>`。頂点 `i` の座標は `[3*i + 0, 3*i + 1, 3*i + 2]`（Interleaved XYZ）。
 - `indices`：長さ `3 * num_triangles` の `std::span<const uint32_t>`。三角形 `t` の 3 頂点インデックスは `[3*t + 0, 3*t + 1, 3*t + 2]`。
 
-### 頂点属性（`AttributeView`）
+### 頂点属性（`VertexAttrView`）
 
 - `data`：長さ `num_vertices * channels` の `std::span<const float>`。
 - 頂点 `i` のチャネル `c` は `data[i * channels + c]`。

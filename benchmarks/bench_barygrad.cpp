@@ -229,6 +229,159 @@ void print_table(const std::vector<BenchResult> &results)
   }
 }
 
+struct ProfileRow
+{
+  std::string name;
+  double ms = 0.0;
+};
+
+void print_profile_table(std::string_view title, const std::vector<ProfileRow> &rows)
+{
+  double total_ms = 0.0;
+  for (const auto &r : rows)
+    total_ms += r.ms;
+
+  std::cout << "\n[" << title << "]\n";
+  std::cout << std::left << std::setw(28) << "Pass"
+            << std::right << std::setw(12) << "Time(ms)"
+            << std::setw(12) << "Time(us)"
+            << std::setw(10) << "Share(%)"
+            << "\n";
+  std::cout << std::string(62, '-') << "\n";
+  std::cout << std::fixed;
+  for (const auto &r : rows)
+  {
+    const double pct = (total_ms > 0.0) ? (100.0 * r.ms / total_ms) : 0.0;
+    std::cout << std::left << std::setw(28) << r.name
+              << std::right << std::setprecision(3) << std::setw(12) << r.ms
+              << std::setprecision(1) << std::setw(12) << (r.ms * 1000.0)
+              << std::setprecision(1) << std::setw(10) << pct
+              << "\n";
+  }
+  std::cout << std::string(62, '-') << "\n";
+  std::cout << std::left << std::setw(28) << "TOTAL"
+            << std::right << std::setprecision(3) << std::setw(12) << total_ms
+            << std::setprecision(1) << std::setw(12) << (total_ms * 1000.0)
+            << std::setprecision(1) << std::setw(10) << 100.0
+            << "\n";
+}
+
+void run_profile_mode(const std::string &backend, int samples)
+{
+  auto scene_1k = make_grid_scene(24);
+  constexpr Resolution res_256{256, 256};
+
+  if (backend == "all" || backend == "cpu")
+  {
+    auto pos = scene_1k.positions;
+    const VertexAttrView col_1k{scene_1k.colors, 3};
+    const std::size_t n_pix = res_256.num_pixels();
+    GeometryBuffer geom_256;
+    ImageBuffer img_256, aa_256;
+    std::vector<float> dL_d_aa(n_pix * 3, 0.001f);
+    std::vector<float> dL_d_img(n_pix * 3, 0.0f);
+    std::vector<float> dL_d_uv(n_pix * 2, 0.0f);
+    std::vector<float> dL_d_w(pos.size() / 3, 0.0f);
+    std::vector<float> dL_d_pos(pos.size(), 0.0f);
+    Adam adam(pos.size(), {.lr = 1e-4f});
+
+    std::vector<double> acc(7, 0.0);
+    const int total_iters = std::max(5, samples);
+    for (int it = -3; it < total_iters; ++it)
+    {
+      const MeshView m{pos, scene_1k.indices};
+      auto t0 = Clock::now();
+      (void)cpu::rasterize(m, scene_1k.mvp, res_256, geom_256);
+      auto t1 = Clock::now();
+      (void)cpu::interpolate(m, scene_1k.mvp, geom_256, col_1k, img_256);
+      auto t2 = Clock::now();
+      (void)cpu::antialias(m, scene_1k.mvp, geom_256, img_256, aa_256);
+      auto t3 = Clock::now();
+      std::fill(dL_d_uv.begin(), dL_d_uv.end(), 0.0f);
+      std::fill(dL_d_w.begin(), dL_d_w.end(), 0.0f);
+      std::fill(dL_d_pos.begin(), dL_d_pos.end(), 0.0f);
+      (void)cpu::antialias_backward(m, scene_1k.mvp, geom_256, img_256, dL_d_aa, dL_d_img, dL_d_pos);
+      auto t4 = Clock::now();
+      (void)cpu::interpolate_backward(m, scene_1k.mvp, geom_256, col_1k, dL_d_img, {}, dL_d_uv, dL_d_w);
+      auto t5 = Clock::now();
+      (void)cpu::rasterize_backward(m, scene_1k.mvp, geom_256, {dL_d_uv, {}, dL_d_w}, dL_d_pos);
+      auto t6 = Clock::now();
+      (void)adam.step(pos, dL_d_pos);
+      auto t7 = Clock::now();
+
+      if (it >= 0)
+      {
+        acc[0] += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        acc[1] += std::chrono::duration<double, std::milli>(t2 - t1).count();
+        acc[2] += std::chrono::duration<double, std::milli>(t3 - t2).count();
+        acc[3] += std::chrono::duration<double, std::milli>(t4 - t3).count();
+        acc[4] += std::chrono::duration<double, std::milli>(t5 - t4).count();
+        acc[5] += std::chrono::duration<double, std::milli>(t6 - t5).count();
+        acc[6] += std::chrono::duration<double, std::milli>(t7 - t6).count();
+      }
+    }
+
+    const double inv = 1.0 / static_cast<double>(total_iters);
+    print_profile_table(
+        "CPU Per-Stage Breakdown: cpu/opt_step_256_1k",
+        {
+            {"cpu::rasterize", acc[0] * inv},
+            {"cpu::interpolate", acc[1] * inv},
+            {"cpu::antialias", acc[2] * inv},
+            {"cpu::antialias_backward", acc[3] * inv},
+            {"cpu::interpolate_backward", acc[4] * inv},
+            {"cpu::rasterize_backward", acc[5] * inv},
+            {"Adam::step", acc[6] * inv},
+        });
+  }
+
+#ifdef BARYGRAD_HAS_D3D12
+  if (backend == "all" || backend == "d3d12")
+  {
+    auto ctx_res = d3d12::Context::create();
+    if (!ctx_res)
+    {
+      std::cerr << "Skipping D3D12 profiling: " << ctx_res.error().message << "\n";
+      return;
+    }
+    auto &ctx = *ctx_res;
+
+    auto profile_opt = [&](std::string_view label, const SyntheticScene &sc, Resolution res, int iters)
+    {
+      auto opt_res = d3d12::Optimizer::create(ctx, res, 3);
+      if (!opt_res)
+      {
+        std::cerr << "Optimizer::create failed for " << label << ": " << opt_res.error().message << "\n";
+        return;
+      }
+      auto &opt = *opt_res;
+      const MeshView mesh{sc.positions, sc.indices};
+      const VertexAttrView col{sc.colors, 3};
+      std::vector<float> target(res.num_pixels() * 3, 0.5f);
+      (void)opt.set_scene(mesh, col, sc.mvp);
+      (void)opt.set_target_image(target);
+      (void)opt.run(3, 1e-4f); // Warmup GPU clocks and caches
+      auto prof = opt.profile(iters, 1e-4f);
+      if (!prof)
+      {
+        std::cerr << "Optimizer::profile failed for " << label << ": " << prof.error().message << "\n";
+        return;
+      }
+      std::vector<ProfileRow> rows;
+      rows.reserve(prof->size());
+      for (const auto &p : *prof)
+        rows.push_back(ProfileRow{p.name, p.gpu_ms});
+      print_profile_table(label, rows);
+    };
+
+    auto scene_10k = make_grid_scene(72);
+    auto scene_50k = make_grid_scene(160);
+    profile_opt("D3D12 GPU Timestamp Breakdown: 512x512 / 10k tris", scene_10k, {512, 512}, 20);
+    profile_opt("D3D12 GPU Timestamp Breakdown: 1920x1080 / 50k tris", scene_50k, {1920, 1080}, 10);
+  }
+#endif
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -238,6 +391,7 @@ int main(int argc, char **argv)
   std::string backend = "all";
   int warmup = 3;
   int samples = 15;
+  bool profile_mode = false;
 
   for (int i = 1; i < argc; ++i)
   {
@@ -252,12 +406,20 @@ int main(int argc, char **argv)
       warmup = std::max(0, std::stoi(argv[++i]));
     else if (arg == "--samples" && i + 1 < argc)
       samples = std::max(1, std::stoi(argv[++i]));
+    else if (arg == "--profile")
+      profile_mode = true;
     else if (arg == "--help" || arg == "-h")
     {
       std::cout << "Usage: barygrad_bench [--backend all|cpu|d3d12] [--filter substr] "
-                   "[--warmup N] [--samples N] [--json out.json]\n";
+                   "[--warmup N] [--samples N] [--json out.json] [--profile]\n";
       return 0;
     }
+  }
+
+  if (profile_mode)
+  {
+    run_profile_mode(backend, samples);
+    return 0;
   }
 
   auto should_run = [&](std::string_view name, std::string_view be) -> bool
