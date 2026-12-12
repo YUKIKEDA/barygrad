@@ -353,4 +353,4 @@ def antialias(
     return _AntialiasFn.apply(positions, image, idx_np, mvp_np, geom, ctx)
 
 
-__all__ = ["rasterize", "interpolate", "texture", "antialias"]
+__all__ = ["antialias", "interpolate", "rasterize", "texture"]

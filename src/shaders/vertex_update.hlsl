@@ -18,28 +18,29 @@ RWStructuredBuffer<uint> dL_d_positions_u32 : register(u1);
 RWStructuredBuffer<float> adam_m : register(u2);
 RWStructuredBuffer<float> adam_v : register(u3);
 
-[numthreads(64, 1, 1)]
+static const uint kGridStride1D = 65535u * 256u;
+
+[numthreads(256, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID)
 {
-  const uint idx = tid.x;
-  if (idx >= num_floats)
-    return;
-
-  const float grad = asfloat(dL_d_positions_u32[idx]);
-  if (isfinite(grad))
+  for (uint idx = tid.x; idx < num_floats; idx += kGridStride1D)
   {
-    const float m_new = beta1 * adam_m[idx] + (1.0f - beta1) * grad;
-    const float v_new = beta2 * adam_v[idx] + (1.0f - beta2) * grad * grad;
-    adam_m[idx] = m_new;
-    adam_v[idx] = v_new;
+    const float grad = asfloat(dL_d_positions_u32[idx]);
+    if (isfinite(grad))
+    {
+      const float m_new = beta1 * adam_m[idx] + (1.0f - beta1) * grad;
+      const float v_new = beta2 * adam_v[idx] + (1.0f - beta2) * grad * grad;
+      adam_m[idx] = m_new;
+      adam_v[idx] = v_new;
 
-    const float m_hat = m_new * inv_bc1;
-    const float v_hat = v_new * inv_bc2;
-    positions[idx] -= learning_rate * m_hat / (sqrt(v_hat) + eps);
-  }
+      const float m_hat = m_new * inv_bc1;
+      const float v_hat = v_new * inv_bc2;
+      positions[idx] -= learning_rate * m_hat / (sqrt(v_hat) + eps);
+    }
 
-  if (zero_grad != 0u)
-  {
-    dL_d_positions_u32[idx] = 0u;
+    if (zero_grad != 0u)
+    {
+      dL_d_positions_u32[idx] = 0u;
+    }
   }
 }
