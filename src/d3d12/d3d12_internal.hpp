@@ -286,6 +286,16 @@ inline void copy_to_readback(
   return {};
 }
 
+inline constexpr UINT kBlockSize1D = 256u;
+inline constexpr UINT kMaxGroups1D = 65535u;
+[[nodiscard]] inline UINT dispatch_groups_1d(std::size_t count) noexcept
+{
+  if (count == 0)
+    return 0u;
+  const std::size_t groups = (count + kBlockSize1D - 1u) / kBlockSize1D;
+  return static_cast<UINT>(groups > kMaxGroups1D ? kMaxGroups1D : groups);
+}
+
 [[nodiscard]] inline UINT div_ceil(UINT num, UINT denom) noexcept
 {
   return (num + denom - 1) / denom;

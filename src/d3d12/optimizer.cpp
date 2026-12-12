@@ -292,7 +292,7 @@ struct Optimizer::Impl
       cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_proj->gpu_va());
       cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
       cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_proj.gpu_va());
-      cmd->Dispatch(div_ceil(static_cast<UINT>(num_vertices), 64), 1, 1);
+      cmd->Dispatch(dispatch_groups_1d(num_vertices), 1, 1);
       mark_ts();
 
       // 2. RasterizeDepthIdProj
@@ -306,7 +306,7 @@ struct Optimizer::Impl
       cmd->SetComputeRootShaderResourceView(kRootSrv0, d_proj.gpu_va());
       cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
       cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_depth_id.gpu_va());
-      cmd->Dispatch(div_ceil(static_cast<UINT>(num_triangles), 64), 1, 1);
+      cmd->Dispatch(dispatch_groups_1d(num_triangles), 1, 1);
       mark_ts();
 
       // 3. RasterizeGeomInterp (with in-place self-clearing depth_id_buf)
@@ -448,7 +448,7 @@ struct Optimizer::Impl
       cmd->SetComputeRootUnorderedAccessView(kRootUav1, d_dL_d_pos.gpu_va());
       cmd->SetComputeRootUnorderedAccessView(kRootUav2, d_adam_m.gpu_va());
       cmd->SetComputeRootUnorderedAccessView(kRootUav3, d_adam_v.gpu_va());
-      cmd->Dispatch(div_ceil(static_cast<UINT>(num_vertices * 3), 64), 1, 1);
+      cmd->Dispatch(dispatch_groups_1d(num_vertices * 3), 1, 1);
       uav_barrier(cmd, d_pos.resource.Get());
       mark_ts();
     }

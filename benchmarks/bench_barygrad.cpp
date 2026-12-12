@@ -374,10 +374,22 @@ void run_profile_mode(const std::string &backend, int samples)
       print_profile_table(label, rows);
     };
 
-    auto scene_10k = make_grid_scene(72);
-    auto scene_50k = make_grid_scene(160);
-    profile_opt("D3D12 GPU Timestamp Breakdown: 512x512 / 10k tris", scene_10k, {512, 512}, 20);
-    profile_opt("D3D12 GPU Timestamp Breakdown: 1920x1080 / 50k tris", scene_50k, {1920, 1080}, 10);
+    {
+      auto scene_10k = make_grid_scene(72);
+      profile_opt("D3D12 GPU Timestamp Breakdown: 512x512 / 10k tris", scene_10k, {512, 512}, 20);
+    }
+    {
+      auto scene_50k = make_grid_scene(160);
+      profile_opt("D3D12 GPU Timestamp Breakdown: 1920x1080 / 50k tris", scene_50k, {1920, 1080}, 10);
+    }
+    {
+      auto scene_1m = make_grid_scene(708); // ~1.00M tris, 502k verts
+      profile_opt("D3D12 GPU Timestamp Breakdown: 1920x1080 / 1M tris", scene_1m, {1920, 1080}, 5);
+    }
+    {
+      auto scene_8m = make_grid_scene(2000); // 8.00M tris, 4.00M verts
+      profile_opt("D3D12 GPU Timestamp Breakdown: 1920x1080 / 8M tris", scene_8m, {1920, 1080}, 3);
+    }
   }
 #endif
 }
@@ -650,6 +662,46 @@ int main(int argc, char **argv)
           constexpr int kBatch = 10;
           results.push_back(measure_case(
               "d3d12/opt_iter_1080p_50k", "d3d12", res_1080p, mesh_50k.num_triangles(), 1, std::max(3, samples / 3), kBatch,
+              [&]() { (void)opt.run(kBatch, 1e-4f); }));
+        }
+      }
+
+      if (should_run("d3d12/opt_iter_1080p_1m", "d3d12"))
+      {
+        auto scene_1m = make_grid_scene(708); // ~1.00M tris, 502k verts
+        constexpr Resolution res_1080p{1920, 1080};
+        const MeshView mesh_1m{scene_1m.positions, scene_1m.indices};
+        const VertexAttrView col_1m{scene_1m.colors, 3};
+        auto opt_res = d3d12::Optimizer::create(ctx, res_1080p, 3);
+        if (opt_res)
+        {
+          auto &opt = *opt_res;
+          std::vector<float> target(res_1080p.num_pixels() * 3, 0.5f);
+          (void)opt.set_scene(mesh_1m, col_1m, scene_1m.mvp);
+          (void)opt.set_target_image(target);
+          constexpr int kBatch = 5;
+          results.push_back(measure_case(
+              "d3d12/opt_iter_1080p_1m", "d3d12", res_1080p, mesh_1m.num_triangles(), 1, std::max(3, samples / 5), kBatch,
+              [&]() { (void)opt.run(kBatch, 1e-4f); }));
+        }
+      }
+
+      if (should_run("d3d12/opt_iter_1080p_8m", "d3d12"))
+      {
+        auto scene_8m = make_grid_scene(2000); // 8.00M tris, 4.00M verts
+        constexpr Resolution res_1080p{1920, 1080};
+        const MeshView mesh_8m{scene_8m.positions, scene_8m.indices};
+        const VertexAttrView col_8m{scene_8m.colors, 3};
+        auto opt_res = d3d12::Optimizer::create(ctx, res_1080p, 3);
+        if (opt_res)
+        {
+          auto &opt = *opt_res;
+          std::vector<float> target(res_1080p.num_pixels() * 3, 0.5f);
+          (void)opt.set_scene(mesh_8m, col_8m, scene_8m.mvp);
+          (void)opt.set_target_image(target);
+          constexpr int kBatch = 3;
+          results.push_back(measure_case(
+              "d3d12/opt_iter_1080p_8m", "d3d12", res_1080p, mesh_8m.num_triangles(), 1, std::max(3, samples / 5), kBatch,
               [&]() { (void)opt.run(kBatch, 1e-4f); }));
         }
       }
