@@ -17,6 +17,12 @@ function(barygrad_compile_shaders TARGET_NAME OUT_HEADER_DIR)
     rasterize_bwd
     interpolate_fwd
     interpolate_bwd
+    antialias_fwd
+    antialias_bwd
+    texture_fwd
+    texture_bwd
+    loss_mse
+    vertex_update
   )
 
   set(_generated_headers "")

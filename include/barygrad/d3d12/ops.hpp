@@ -28,6 +28,14 @@ namespace barygrad::d3d12
     ImageBuffer &out_image,
     float background_value = 0.0f);
 
+[[nodiscard]] Result<void> texture(
+    Context &ctx,
+    const TextureView &tex,
+    const ImageBuffer &uv_image,
+    const GeometryBuffer &geom,
+    ImageBuffer &out_image,
+    const TextureOptions &opts = {});
+
 [[nodiscard]] Result<void> antialias(
     Context &ctx,
     const MeshView &mesh,
@@ -56,6 +64,16 @@ namespace barygrad::d3d12
     VertexAttrGradView dL_d_vtx_attr,
     std::span<float> dL_d_uv,
     std::span<float> dL_d_clip_w = {});
+
+[[nodiscard]] Result<void> texture_backward(
+    Context &ctx,
+    const TextureView &tex,
+    const ImageBuffer &uv_image,
+    const GeometryBuffer &geom,
+    std::span<const float> dL_d_image,
+    TextureGradView dL_d_tex,
+    std::span<float> dL_d_uv_image,
+    const TextureOptions &opts = {});
 
 [[nodiscard]] Result<void> antialias_backward(
     Context &ctx,

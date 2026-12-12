@@ -3,6 +3,9 @@ project(barygrad VERSION 0.1.0 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
+include(cmake/CompilerPolicy.cmake)
+
+barygrad_configure_compiler_policy()
 
 option(BARYGRAD_ENABLE_D3D12 "Build Direct3D 12 GPU backend (Windows only)" ${WIN32})
 option(BARYGRAD_BUILD_TESTS "Build GoogleTest suite" ${PROJECT_IS_TOP_LEVEL})
@@ -13,10 +16,11 @@ add_library(barygrad_cpu STATIC
   src/cpu/rasterizer.cpp
   src/cpu/interpolate.cpp
   src/cpu/antialias.cpp
+  src/cpu/texture.cpp
 )
 add_library(barygrad::cpu ALIAS barygrad_cpu)
 
-target_compile_features(barygrad_cpu PUBLIC cxx_std_23)
+barygrad_apply_target_options(barygrad_cpu)
 target_include_directories(barygrad_cpu
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -25,11 +29,8 @@ target_include_directories(barygrad_cpu
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-if(MSVC)
-  target_compile_options(barygrad_cpu PRIVATE /W4 /utf-8 /EHsc)
-else()
-  target_compile_options(barygrad_cpu PRIVATE -Wall -Wextra -Wpedantic)
-endif()
+find_package(Threads REQUIRED)
+target_link_libraries(barygrad_cpu PRIVATE Threads::Threads)
 
 # ── 2. barygrad::d3d12 (Windows Direct3D 12 backend with embedded DXIL) ─────
 set(_install_targets barygrad_cpu barygrad)
@@ -42,13 +43,16 @@ if(BARYGRAD_ENABLE_D3D12)
   include(cmake/CompileShaders.cmake)
 
   add_library(barygrad_d3d12 STATIC
-    src/d3d12/context_stub.cpp
+    src/d3d12/context.cpp
+    src/d3d12/ops.cpp
+    src/d3d12/optimizer.cpp
   )
   add_library(barygrad::d3d12 ALIAS barygrad_d3d12)
 
   set(_shader_hdr_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/shaders")
   barygrad_compile_shaders(barygrad_d3d12 "${_shader_hdr_dir}")
 
+  barygrad_apply_target_options(barygrad_d3d12)
   target_compile_definitions(barygrad_d3d12 PUBLIC BARYGRAD_HAS_D3D12=1)
   target_include_directories(barygrad_d3d12
     PRIVATE
@@ -59,9 +63,6 @@ if(BARYGRAD_ENABLE_D3D12)
     PUBLIC barygrad::cpu
     PRIVATE d3d12 dxgi
   )
-  if(MSVC)
-    target_compile_options(barygrad_d3d12 PRIVATE /W4 /utf-8 /EHsc)
-  endif()
 
   list(APPEND _install_targets barygrad_d3d12)
 endif()
@@ -110,9 +111,7 @@ install(FILES
 if(BARYGRAD_BUILD_EXAMPLES)
   add_executable(barygrad_mesh_opt_cpu examples/mesh_opt_cpu.cpp)
   target_link_libraries(barygrad_mesh_opt_cpu PRIVATE barygrad::cpu)
-  if(NOT MSVC)
-    target_compile_options(barygrad_mesh_opt_cpu PRIVATE -Wall -Wextra -Wpedantic)
-  endif()
+  barygrad_apply_target_options(barygrad_mesh_opt_cpu)
 endif()
 
 if(BARYGRAD_BUILD_TESTS)

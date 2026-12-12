@@ -28,6 +28,15 @@ namespace barygrad::cpu
     ImageBuffer &out_image,
     float background_value = 0.0f);
 
+/// Differentiable 2D texture sampling using per-pixel UV coordinates (2-channel ImageBuffer).
+/// Background pixels (geom.pixels[i].tri_id == 0) are filled with opts.background_value.
+[[nodiscard]] Result<void> texture(
+    const TextureView &tex,
+    const ImageBuffer &uv_image,
+    const GeometryBuffer &geom,
+    ImageBuffer &out_image,
+    const TextureOptions &opts = {});
+
 /// Analytical silhouette antialiasing on an arbitrary C-channel image.
 [[nodiscard]] Result<void> antialias(
     const MeshView &mesh,
@@ -59,6 +68,17 @@ namespace barygrad::cpu
     VertexAttrGradView dL_d_vtx_attr,
     std::span<float> dL_d_uv,
     std::span<float> dL_d_clip_w = {});
+
+/// Backpropagates sampled image gradients into per-texel gradients (dL_d_tex, accumulated)
+/// and per-pixel UV gradients (dL_d_uv_image, accumulated, size == H * W * 2).
+[[nodiscard]] Result<void> texture_backward(
+    const TextureView &tex,
+    const ImageBuffer &uv_image,
+    const GeometryBuffer &geom,
+    std::span<const float> dL_d_image,
+    TextureGradView dL_d_tex,
+    std::span<float> dL_d_uv_image,
+    const TextureOptions &opts = {});
 
 /// Backpropagates antialiased image gradients into pre-AA image gradients (dL_d_image)
 /// and silhouette vertex position gradients (dL_d_positions, accumulated).

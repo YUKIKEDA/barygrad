@@ -1,11 +1,56 @@
 {
   "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
   "configurePresets": [
     {
-      "name": "cpu-release",
-      "displayName": "CPU Release (Ninja, C++23)",
+      "name": "windows-msvc",
+      "displayName": "Windows MSVC (Ninja Multi-Config + vcpkg + D3D12)",
+      "generator": "Ninja Multi-Config",
+      "binaryDir": "${sourceDir}/out/build/${presetName}",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_MANIFEST_FEATURES": "d3d12;tests",
+        "BARYGRAD_ENABLE_D3D12": "ON",
+        "BARYGRAD_BUILD_TESTS": "ON",
+        "BARYGRAD_BUILD_EXAMPLES": "ON"
+      }
+    },
+    {
+      "name": "linux-debug",
+      "displayName": "Linux Debug (Ninja, CPU)",
       "generator": "Ninja",
-      "binaryDir": "${sourceDir}/build/cpu-release",
+      "binaryDir": "${sourceDir}/out/build/${presetName}",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "BARYGRAD_ENABLE_D3D12": "OFF",
+        "BARYGRAD_BUILD_TESTS": "ON",
+        "BARYGRAD_BUILD_EXAMPLES": "ON"
+      }
+    },
+    {
+      "name": "linux-release",
+      "displayName": "Linux Release (Ninja, CPU)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/out/build/${presetName}",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "BARYGRAD_ENABLE_D3D12": "OFF",
@@ -14,27 +59,86 @@
       }
     },
     {
-      "name": "win-d3d12-release",
-      "displayName": "Windows D3D12 Release (Ninja, C++23)",
+      "name": "linux-sanitize",
+      "displayName": "Linux ASan + UBSan (Ninja, CPU)",
       "generator": "Ninja",
-      "binaryDir": "${sourceDir}/build/win-d3d12-release",
+      "binaryDir": "${sourceDir}/out/build/${presetName}",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release",
-        "BARYGRAD_ENABLE_D3D12": "ON",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
+        "BARYGRAD_ENABLE_D3D12": "OFF",
         "BARYGRAD_BUILD_TESTS": "ON",
         "BARYGRAD_BUILD_EXAMPLES": "ON"
       }
     }
   ],
   "buildPresets": [
-    { "name": "cpu-release", "configurePreset": "cpu-release" },
-    { "name": "win-d3d12-release", "configurePreset": "win-d3d12-release" }
+    {
+      "name": "windows-msvc-debug",
+      "configurePreset": "windows-msvc",
+      "configuration": "Debug"
+    },
+    {
+      "name": "windows-msvc-release",
+      "configurePreset": "windows-msvc",
+      "configuration": "Release"
+    },
+    {
+      "name": "linux-debug",
+      "configurePreset": "linux-debug"
+    },
+    {
+      "name": "linux-release",
+      "configurePreset": "linux-release"
+    },
+    {
+      "name": "linux-sanitize",
+      "configurePreset": "linux-sanitize"
+    }
   ],
   "testPresets": [
     {
-      "name": "cpu-release",
-      "configurePreset": "cpu-release",
-      "output": { "outputOnFailure": true }
+      "name": "windows-msvc-debug",
+      "configurePreset": "windows-msvc",
+      "configuration": "Debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "windows-msvc-release",
+      "configurePreset": "windows-msvc",
+      "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-debug",
+      "configurePreset": "linux-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-release",
+      "configurePreset": "linux-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-sanitize",
+      "configurePreset": "linux-sanitize",
+      "output": {
+        "outputOnFailure": true
+      }
     }
   ]
 }

@@ -1,0 +1,20 @@
+# Build artifacts
+/out/
+/build/
+/build-*/
+CMakeUserPresets.json
+
+# IDE / Editors
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.sln.docstates
+compile_commands.json
+
+# Packaging / OS
+*.zip
+*.tar.gz
+.DS_Store
+Thumbs.db

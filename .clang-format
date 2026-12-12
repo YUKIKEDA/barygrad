@@ -1,0 +1,23 @@
+BasedOnStyle: Microsoft
+Language: Cpp
+Standard: c++23
+ColumnLimit: 120
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+BreakBeforeBraces: Allman
+PointerAlignment: Left
+NamespaceIndentation: All
+AccessModifierOffset: -4
+AllowShortFunctionsOnASingleLine: Empty
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+SortIncludes: CaseSensitive
+IncludeBlocks: Regroup
+IncludeCategories:
+  - Regex: '^"barygrad/'
+    Priority: 1
+  - Regex: '^"'
+    Priority: 2
+  - Regex: '^<.*>$'
+    Priority: 3

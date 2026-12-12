@@ -1,5 +1,6 @@
 #include "barygrad/cpu/ops.hpp"
 #include "core/math_internal.hpp"
+#include "core/parallel.hpp"
 
 #include <cstddef>
 #include <vector>
@@ -34,42 +35,44 @@ Result<void> interpolate(
   const auto proj = project_vertices(mesh, mvp, geom.resolution);
   const std::size_t n_pixels = geom.pixels.size();
 
-  for (std::size_t idx = 0; idx < n_pixels; ++idx)
-  {
-    const GeometryPixel &gp = geom.pixels[idx];
-    if (gp.tri_id == 0)
-      continue;
-
-    const std::size_t tri_idx = static_cast<std::size_t>(gp.tri_id - 1);
-    const uint32_t i0 = mesh.indices[3 * tri_idx + 0];
-    const uint32_t i1 = mesh.indices[3 * tri_idx + 1];
-    const uint32_t i2 = mesh.indices[3 * tri_idx + 2];
-
-    const float u = gp.u;
-    const float v = gp.v;
-    const float b0 = 1.0f - u - v;
-
-    const float w0 = proj.clip[i0][3];
-    const float w1 = proj.clip[i1][3];
-    const float w2 = proj.clip[i2][3];
-
-    const float inv_w = b0 / w0 + u / w1 + v / w2;
-    const float w_interp = 1.0f / inv_w;
-
-    const std::size_t base0 = static_cast<std::size_t>(i0) * static_cast<std::size_t>(C);
-    const std::size_t base1 = static_cast<std::size_t>(i1) * static_cast<std::size_t>(C);
-    const std::size_t base2 = static_cast<std::size_t>(i2) * static_cast<std::size_t>(C);
-    const std::size_t out_base = idx * static_cast<std::size_t>(C);
-
-    for (int c = 0; c < C; ++c)
+  parallel_for(n_pixels, [&](std::size_t begin, std::size_t end) {
+    for (std::size_t idx = begin; idx < end; ++idx)
     {
-      const float A0 = vtx_attr.data[base0 + static_cast<std::size_t>(c)];
-      const float A1 = vtx_attr.data[base1 + static_cast<std::size_t>(c)];
-      const float A2 = vtx_attr.data[base2 + static_cast<std::size_t>(c)];
-      out_image.data[out_base + static_cast<std::size_t>(c)] =
-          (b0 * A0 / w0 + u * A1 / w1 + v * A2 / w2) * w_interp;
+      const GeometryPixel &gp = geom.pixels[idx];
+      if (gp.tri_id == 0)
+        continue;
+
+      const std::size_t tri_idx = static_cast<std::size_t>(gp.tri_id - 1);
+      const uint32_t i0 = mesh.indices[3 * tri_idx + 0];
+      const uint32_t i1 = mesh.indices[3 * tri_idx + 1];
+      const uint32_t i2 = mesh.indices[3 * tri_idx + 2];
+
+      const float u = gp.u;
+      const float v = gp.v;
+      const float b0 = 1.0f - u - v;
+
+      const float w0 = proj.clip[i0][3];
+      const float w1 = proj.clip[i1][3];
+      const float w2 = proj.clip[i2][3];
+
+      const float inv_w = b0 / w0 + u / w1 + v / w2;
+      const float w_interp = 1.0f / inv_w;
+
+      const std::size_t base0 = static_cast<std::size_t>(i0) * static_cast<std::size_t>(C);
+      const std::size_t base1 = static_cast<std::size_t>(i1) * static_cast<std::size_t>(C);
+      const std::size_t base2 = static_cast<std::size_t>(i2) * static_cast<std::size_t>(C);
+      const std::size_t out_base = idx * static_cast<std::size_t>(C);
+
+      for (int c = 0; c < C; ++c)
+      {
+        const float A0 = vtx_attr.data[base0 + static_cast<std::size_t>(c)];
+        const float A1 = vtx_attr.data[base1 + static_cast<std::size_t>(c)];
+        const float A2 = vtx_attr.data[base2 + static_cast<std::size_t>(c)];
+        out_image.data[out_base + static_cast<std::size_t>(c)] =
+            (b0 * A0 / w0 + u * A1 / w1 + v * A2 / w2) * w_interp;
+      }
     }
-  }
+  });
 
   return {};
 }

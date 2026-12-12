@@ -1,0 +1,352 @@
+#pragma once
+
+#include "barygrad/d3d12/context.hpp"
+#include "barygrad/types.hpp"
+
+#ifdef _WIN32
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <format>
+#include <string>
+#include <string_view>
+
+namespace barygrad::d3d12::detail
+{
+
+using Microsoft::WRL::ComPtr;
+
+// Shared root parameter indices for all compute shaders:
+// 0: CBV (b0)
+// 1..5: SRV (t0..t4)
+// 6..8: UAV (u0..u2)
+inline constexpr UINT kRootCbv0 = 0;
+inline constexpr UINT kRootSrv0 = 1;
+inline constexpr UINT kRootSrv1 = 2;
+inline constexpr UINT kRootSrv2 = 3;
+inline constexpr UINT kRootSrv3 = 4;
+inline constexpr UINT kRootSrv4 = 5;
+inline constexpr UINT kRootUav0 = 6;
+inline constexpr UINT kRootUav1 = 7;
+inline constexpr UINT kRootUav2 = 8;
+inline constexpr UINT kRootParamCount = 9;
+
+enum class ShaderId : std::size_t
+{
+  RasterizeDepthId = 0,
+  RasterizeGeom,
+  RasterizeBwd,
+  InterpolateFwd,
+  InterpolateBwd,
+  AntialiasFwd,
+  AntialiasBwd,
+  TextureFwd,
+  TextureBwd,
+  LossMse,
+  VertexUpdate,
+  Count
+};
+
+struct GpuBuffer
+{
+  ComPtr<ID3D12Resource> resource;
+  D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+  UINT64 size_bytes = 0;
+
+  [[nodiscard]] D3D12_GPU_VIRTUAL_ADDRESS gpu_va() const noexcept
+  {
+    return resource ? resource->GetGPUVirtualAddress() : 0;
+  }
+};
+
+[[nodiscard]] inline Error make_hr_error(std::string_view context, HRESULT hr)
+{
+  return Error{
+      ErrorCode::BackendFailure,
+      std::format("{}: HRESULT 0x{:08X}", context, static_cast<uint32_t>(hr))};
+}
+
+[[nodiscard]] inline UINT64 align_up(UINT64 value, UINT64 alignment) noexcept
+{
+  return (value + alignment - 1) & ~(alignment - 1);
+}
+
+[[nodiscard]] inline Result<GpuBuffer> create_buffer(
+    ID3D12Device *device,
+    UINT64 size_bytes,
+    D3D12_HEAP_TYPE heap_type,
+    D3D12_RESOURCE_FLAGS flags,
+    D3D12_RESOURCE_STATES initial_state)
+{
+  const UINT64 alloc_size = size_bytes < 4 ? 4 : size_bytes;
+
+  D3D12_HEAP_PROPERTIES heap_props{};
+  heap_props.Type = heap_type;
+
+  D3D12_RESOURCE_DESC desc{};
+  desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  desc.Width = alloc_size;
+  desc.Height = 1;
+  desc.DepthOrArraySize = 1;
+  desc.MipLevels = 1;
+  desc.SampleDesc.Count = 1;
+  desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  desc.Flags = flags;
+
+  GpuBuffer buf{};
+  buf.state = initial_state;
+  buf.size_bytes = alloc_size;
+
+  const HRESULT hr = device->CreateCommittedResource(
+      &heap_props,
+      D3D12_HEAP_FLAG_NONE,
+      &desc,
+      initial_state,
+      nullptr,
+      IID_PPV_ARGS(&buf.resource));
+  if (FAILED(hr))
+    return std::unexpected(make_hr_error("CreateCommittedResource failed", hr));
+
+  return buf;
+}
+
+[[nodiscard]] inline Result<GpuBuffer> create_default_uav_buffer(ID3D12Device *device, UINT64 size_bytes)
+{
+  return create_buffer(
+      device,
+      size_bytes,
+      D3D12_HEAP_TYPE_DEFAULT,
+      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+      D3D12_RESOURCE_STATE_COMMON);
+}
+
+[[nodiscard]] inline Result<GpuBuffer> create_upload_buffer(
+    ID3D12Device *device,
+    const void *data,
+    UINT64 size_bytes)
+{
+  auto buf = create_buffer(
+      device,
+      size_bytes,
+      D3D12_HEAP_TYPE_UPLOAD,
+      D3D12_RESOURCE_FLAG_NONE,
+      D3D12_RESOURCE_STATE_GENERIC_READ);
+  if (!buf)
+    return buf;
+
+  if (data != nullptr && size_bytes > 0)
+  {
+    void *mapped = nullptr;
+    D3D12_RANGE read_range{0, 0};
+    const HRESULT hr = buf->resource->Map(0, &read_range, &mapped);
+    if (FAILED(hr))
+      return std::unexpected(make_hr_error("Upload buffer Map failed", hr));
+    std::memcpy(mapped, data, static_cast<std::size_t>(size_bytes));
+    buf->resource->Unmap(0, nullptr);
+  }
+  return buf;
+}
+
+[[nodiscard]] inline Result<GpuBuffer> create_cbv_buffer(
+    ID3D12Device *device,
+    const void *data,
+    UINT64 size_bytes)
+{
+  const UINT64 aligned = align_up(size_bytes, 256);
+  auto buf = create_buffer(
+      device,
+      aligned,
+      D3D12_HEAP_TYPE_UPLOAD,
+      D3D12_RESOURCE_FLAG_NONE,
+      D3D12_RESOURCE_STATE_GENERIC_READ);
+  if (!buf)
+    return buf;
+
+  void *mapped = nullptr;
+  D3D12_RANGE read_range{0, 0};
+  const HRESULT hr = buf->resource->Map(0, &read_range, &mapped);
+  if (FAILED(hr))
+    return std::unexpected(make_hr_error("CBV buffer Map failed", hr));
+  std::memset(mapped, 0, static_cast<std::size_t>(aligned));
+  if (data != nullptr && size_bytes > 0)
+    std::memcpy(mapped, data, static_cast<std::size_t>(size_bytes));
+  buf->resource->Unmap(0, nullptr);
+  return buf;
+}
+
+[[nodiscard]] inline Result<GpuBuffer> create_readback_buffer(ID3D12Device *device, UINT64 size_bytes)
+{
+  return create_buffer(
+      device,
+      size_bytes,
+      D3D12_HEAP_TYPE_READBACK,
+      D3D12_RESOURCE_FLAG_NONE,
+      D3D12_RESOURCE_STATE_COPY_DEST);
+}
+
+inline void transition(ID3D12GraphicsCommandList *cmd, GpuBuffer &buf, D3D12_RESOURCE_STATES target_state)
+{
+  if (!buf.resource || buf.state == target_state)
+    return;
+  D3D12_RESOURCE_BARRIER barrier{};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  barrier.Transition.pResource = buf.resource.Get();
+  barrier.Transition.StateBefore = buf.state;
+  barrier.Transition.StateAfter = target_state;
+  barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+  cmd->ResourceBarrier(1, &barrier);
+  buf.state = target_state;
+}
+
+inline void uav_barrier(ID3D12GraphicsCommandList *cmd, ID3D12Resource *resource = nullptr)
+{
+  D3D12_RESOURCE_BARRIER barrier{};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  barrier.UAV.pResource = resource;
+  cmd->ResourceBarrier(1, &barrier);
+}
+
+inline void copy_to_default(
+    ID3D12GraphicsCommandList *cmd,
+    GpuBuffer &dst_default,
+    const GpuBuffer &src_upload,
+    UINT64 size_bytes)
+{
+  if (size_bytes == 0)
+    return;
+  transition(cmd, dst_default, D3D12_RESOURCE_STATE_COPY_DEST);
+  cmd->CopyBufferRegion(dst_default.resource.Get(), 0, src_upload.resource.Get(), 0, size_bytes);
+}
+
+inline void copy_to_readback(
+    ID3D12GraphicsCommandList *cmd,
+    GpuBuffer &dst_readback,
+    GpuBuffer &src_default,
+    UINT64 size_bytes)
+{
+  if (size_bytes == 0)
+    return;
+  transition(cmd, src_default, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  cmd->CopyBufferRegion(dst_readback.resource.Get(), 0, src_default.resource.Get(), 0, size_bytes);
+}
+
+[[nodiscard]] inline Result<void> readback_copy(const GpuBuffer &readback, void *dst, UINT64 size_bytes)
+{
+  if (size_bytes == 0)
+    return {};
+  void *mapped = nullptr;
+  D3D12_RANGE range{0, static_cast<SIZE_T>(size_bytes)};
+  const HRESULT hr = readback.resource->Map(0, &range, &mapped);
+  if (FAILED(hr))
+    return std::unexpected(make_hr_error("Readback buffer Map failed", hr));
+  std::memcpy(dst, mapped, static_cast<std::size_t>(size_bytes));
+  D3D12_RANGE empty_write{0, 0};
+  readback.resource->Unmap(0, &empty_write);
+  return {};
+}
+
+[[nodiscard]] inline UINT div_ceil(UINT num, UINT denom) noexcept
+{
+  return (num + denom - 1) / denom;
+}
+
+// HLSL default cbuffer matrix packing is column-major, so copying row-major Mat4 verbatim
+// makes HLSL column r equal C++ row r. Thus mul(float4(p, 1.0f), model_view_proj) computes
+// Mat4 * p, and mul(model_view_proj, dL_dclip) computes Mat4^T * dL_dclip.
+struct alignas(16) HlslMat4
+{
+  float m[16];
+};
+
+[[nodiscard]] inline HlslMat4 to_hlsl_mat4(const Mat4 &in) noexcept
+{
+  HlslMat4 out{};
+  std::memcpy(out.m, in.data(), sizeof(out.m));
+  return out;
+}
+
+} // namespace barygrad::d3d12::detail
+
+namespace barygrad::d3d12
+{
+
+struct Context::Impl
+{
+  detail::ComPtr<ID3D12Device> device;
+  detail::ComPtr<ID3D12CommandQueue> queue;
+  detail::ComPtr<ID3D12CommandAllocator> allocator;
+  detail::ComPtr<ID3D12GraphicsCommandList> cmd_list;
+  detail::ComPtr<ID3D12Fence> fence;
+  HANDLE fence_event = nullptr;
+  UINT64 fence_value = 0;
+  bool is_warp = false;
+
+  detail::ComPtr<ID3D12RootSignature> root_sig;
+  std::array<detail::ComPtr<ID3D12PipelineState>, static_cast<std::size_t>(detail::ShaderId::Count)> psos;
+
+  ~Impl()
+  {
+    if (fence_event != nullptr)
+    {
+      CloseHandle(fence_event);
+      fence_event = nullptr;
+    }
+  }
+
+  [[nodiscard]] Result<void> begin_commands()
+  {
+    HRESULT hr = allocator->Reset();
+    if (FAILED(hr))
+      return std::unexpected(detail::make_hr_error("CommandAllocator::Reset failed", hr));
+    hr = cmd_list->Reset(allocator.Get(), nullptr);
+    if (FAILED(hr))
+      return std::unexpected(detail::make_hr_error("CommandList::Reset failed", hr));
+    cmd_list->SetComputeRootSignature(root_sig.Get());
+    return {};
+  }
+
+  [[nodiscard]] Result<void> submit_and_wait()
+  {
+    HRESULT hr = cmd_list->Close();
+    if (FAILED(hr))
+      return std::unexpected(detail::make_hr_error("CommandList::Close failed", hr));
+
+    ID3D12CommandList *lists[] = {cmd_list.Get()};
+    queue->ExecuteCommandLists(1, lists);
+
+    ++fence_value;
+    hr = queue->Signal(fence.Get(), fence_value);
+    if (FAILED(hr))
+      return std::unexpected(detail::make_hr_error("CommandQueue::Signal failed", hr));
+
+    if (fence->GetCompletedValue() < fence_value)
+    {
+      hr = fence->SetEventOnCompletion(fence_value, fence_event);
+      if (FAILED(hr))
+        return std::unexpected(detail::make_hr_error("Fence::SetEventOnCompletion failed", hr));
+      WaitForSingleObject(fence_event, INFINITE);
+    }
+    return {};
+  }
+
+  [[nodiscard]] ID3D12PipelineState *pso(detail::ShaderId id) const noexcept
+  {
+    return psos[static_cast<std::size_t>(id)].Get();
+  }
+};
+
+} // namespace barygrad::d3d12
+
+#endif // _WIN32

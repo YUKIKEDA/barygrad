@@ -1,18 +1,27 @@
 find_package(GTest REQUIRED)
 
-add_executable(barygrad_tests
+set(_test_sources
   test_rasterize_cpu.cpp
   test_gradient_check.cpp
   test_nvdiffrast_compare.cpp
+  test_texture_and_clip.cpp
 )
+
+if(BARYGRAD_ENABLE_D3D12)
+  list(APPEND _test_sources test_d3d12_parity.cpp)
+endif()
+
+add_executable(barygrad_tests ${_test_sources})
 target_link_libraries(barygrad_tests PRIVATE
-  barygrad::cpu
+  barygrad::barygrad
   GTest::gtest_main
 )
 target_compile_definitions(barygrad_tests PRIVATE
   BARYGRAD_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
 )
-if(NOT MSVC)
+if(MSVC)
+  target_compile_options(barygrad_tests PRIVATE /W4 /utf-8 /EHsc)
+else()
   target_compile_options(barygrad_tests PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
