@@ -43,10 +43,11 @@ gate:
     powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 ctest --preset windows-release --output-on-failure
 
 docs-doxygen:
+    New-Item -ItemType Directory -Force -Path out/docs/doxygen | Out-Null
     doxygen docs/Doxyfile
 
 docs: docs-doxygen
-    sphinx-build -b html -c docs docs/ja out/docs/html/ja
+    python -m sphinx -b html -c docs docs/ja out/docs/html/ja
 
 [unix]
 format:
