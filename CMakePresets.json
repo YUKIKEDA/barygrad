@@ -1,0 +1,40 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "cpu-release",
+      "displayName": "CPU Release (Ninja, C++23)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/cpu-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BARYGRAD_ENABLE_D3D12": "OFF",
+        "BARYGRAD_BUILD_TESTS": "ON",
+        "BARYGRAD_BUILD_EXAMPLES": "ON"
+      }
+    },
+    {
+      "name": "win-d3d12-release",
+      "displayName": "Windows D3D12 Release (Ninja, C++23)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/win-d3d12-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BARYGRAD_ENABLE_D3D12": "ON",
+        "BARYGRAD_BUILD_TESTS": "ON",
+        "BARYGRAD_BUILD_EXAMPLES": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "cpu-release", "configurePreset": "cpu-release" },
+    { "name": "win-d3d12-release", "configurePreset": "win-d3d12-release" }
+  ],
+  "testPresets": [
+    {
+      "name": "cpu-release",
+      "configurePreset": "cpu-release",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}

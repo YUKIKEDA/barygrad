@@ -1,0 +1,338 @@
+#include "barygrad/cpu/ops.hpp"
+#include "core/math_internal.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <limits>
+#include <vector>
+
+namespace barygrad::cpu
+{
+
+using namespace barygrad::detail;
+
+namespace
+{
+
+// Note: two_a = (x0 - x1)*(y2 - y1) - (y0 - y1)*(x2 - x1) = -cross(p1-p0, p2-p0).
+// In Y-up screen space, CCW (front-facing) triangles have two_a < 0, CW (back-facing) have two_a > 0.
+[[nodiscard]] bool should_cull(float two_a, CullMode mode) noexcept
+{
+  if (mode == CullMode::Back)
+    return two_a > 0.0f;
+  if (mode == CullMode::Front)
+    return two_a < 0.0f;
+  return false;
+}
+
+} // namespace
+
+Result<void> rasterize(
+    const MeshView &mesh,
+    const Mat4 &mvp,
+    Resolution res,
+    GeometryBuffer &out_geom,
+    const RasterizeOptions &opts)
+{
+  if (!mesh.valid())
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "MeshView spans must be multiples of 3"});
+  if (!res.valid())
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "Resolution must have positive width and height"});
+
+  out_geom.resize(res, opts.clear_depth);
+
+  const std::size_t num_verts = mesh.num_vertices();
+  const std::size_t num_tris = mesh.num_triangles();
+  if (num_verts == 0 || num_tris == 0)
+    return {};
+
+  const auto proj = project_vertices(mesh, mvp, res);
+  const float eps = opts.edge_epsilon;
+
+  for (std::size_t t = 0; t < num_tris; ++t)
+  {
+    const uint32_t i0 = mesh.indices[3 * t + 0];
+    const uint32_t i1 = mesh.indices[3 * t + 1];
+    const uint32_t i2 = mesh.indices[3 * t + 2];
+
+    if (i0 >= num_verts || i1 >= num_verts || i2 >= num_verts)
+      continue;
+
+    const Vec4 &c0 = proj.clip[i0];
+    const Vec4 &c1 = proj.clip[i1];
+    const Vec4 &c2 = proj.clip[i2];
+    if (c0[3] <= 0.0f || c1[3] <= 0.0f || c2[3] <= 0.0f)
+      continue;
+
+    const float x0 = proj.scr[i0][0], y0 = proj.scr[i0][1];
+    const float x1 = proj.scr[i1][0], y1 = proj.scr[i1][1];
+    const float x2 = proj.scr[i2][0], y2 = proj.scr[i2][1];
+
+    const float two_a = (x0 - x1) * (y2 - y1) - (y0 - y1) * (x2 - x1);
+    if (std::fabs(two_a) < kEpsDegen || should_cull(two_a, opts.cull_mode))
+      continue;
+
+    const float inv_two_a = 1.0f / two_a;
+
+    const int ixmin = std::max(0, static_cast<int>(std::floor(std::min({x0, x1, x2}))));
+    const int ixmax = std::min(res.width - 1, static_cast<int>(std::ceil(std::max({x0, x1, x2}))));
+    const int iymin = std::max(0, static_cast<int>(std::floor(std::min({y0, y1, y2}))));
+    const int iymax = std::min(res.height - 1, static_cast<int>(std::ceil(std::max({y0, y1, y2}))));
+
+    const float d0 = c0[2] / c0[3];
+    const float d1 = c1[2] / c1[3];
+    const float d2 = c2[2] / c2[3];
+
+    for (int pj = iymin; pj <= iymax; ++pj)
+    {
+      const float qy = static_cast<float>(pj);
+      const std::size_t row_off = static_cast<std::size_t>(pj) * static_cast<std::size_t>(res.width);
+      for (int pi = ixmin; pi <= ixmax; ++pi)
+      {
+        const float qx = static_cast<float>(pi);
+
+        const float e01 = (qx - x0) * (y1 - y0) - (qy - y0) * (x1 - x0);
+        const float e20 = (qx - x2) * (y0 - y2) - (qy - y2) * (x0 - x2);
+
+        const float u_bary = e20 * inv_two_a;
+        const float v_bary = e01 * inv_two_a;
+        const float b0 = 1.0f - u_bary - v_bary;
+
+        if (u_bary < -eps || v_bary < -eps || b0 < -eps)
+          continue;
+
+        const float depth = b0 * d0 + u_bary * d1 + v_bary * d2;
+        if (depth < opts.min_depth || depth > opts.max_depth)
+          continue;
+
+        const std::size_t idx = row_off + static_cast<std::size_t>(pi);
+        if (depth < out_geom.pixels[idx].depth)
+        {
+          out_geom.pixels[idx] = GeometryPixel{
+              u_bary,
+              v_bary,
+              depth,
+              static_cast<uint32_t>(t + 1)};
+        }
+      }
+    }
+  }
+
+  return {};
+}
+
+Result<void> rasterize_backward(
+    const MeshView &mesh,
+    const Mat4 &mvp,
+    const GeometryBuffer &geom,
+    const RasterizeBackwardInput &grad_in,
+    std::span<float> dL_d_positions)
+{
+  if (!mesh.valid())
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid MeshView"});
+  if (!geom.resolution.valid() || geom.pixels.size() != geom.resolution.num_pixels())
+    return std::unexpected(Error{ErrorCode::DimensionMismatch, "GeometryBuffer size mismatch"});
+
+  const std::size_t num_verts = mesh.num_vertices();
+  if (dL_d_positions.size() < num_verts * 3)
+    return std::unexpected(Error{ErrorCode::DimensionMismatch, "dL_d_positions span too small"});
+
+  const std::size_t n_pixels = geom.resolution.num_pixels();
+  const bool has_uv = !grad_in.dL_d_uv.empty();
+  const bool has_depth = !grad_in.dL_d_depth.empty();
+  const bool has_clip_w = !grad_in.dL_d_clip_w.empty();
+
+  if (has_uv && grad_in.dL_d_uv.size() < n_pixels * 2)
+    return std::unexpected(Error{ErrorCode::DimensionMismatch, "dL_d_uv span too small"});
+  if (has_depth && grad_in.dL_d_depth.size() < n_pixels)
+    return std::unexpected(Error{ErrorCode::DimensionMismatch, "dL_d_depth span too small"});
+  if (has_clip_w && grad_in.dL_d_clip_w.size() < num_verts)
+    return std::unexpected(Error{ErrorCode::DimensionMismatch, "dL_d_clip_w span too small"});
+
+  if (num_verts == 0 || (!has_uv && !has_depth && !has_clip_w))
+    return {};
+
+  const Resolution res = geom.resolution;
+  const auto proj = project_vertices(mesh, mvp, res);
+  const float half_w = 0.5f * static_cast<float>(res.width);
+  const float half_h = 0.5f * static_cast<float>(res.height);
+
+  std::vector<Vec4> dL_dclip_acc(num_verts, Vec4{0.0f, 0.0f, 0.0f, 0.0f});
+  if (has_clip_w)
+  {
+    for (std::size_t vi = 0; vi < num_verts; ++vi)
+      dL_dclip_acc[vi][3] += grad_in.dL_d_clip_w[vi];
+  }
+
+  if (has_uv || has_depth)
+  {
+    for (int pj = 0; pj < res.height; ++pj)
+    {
+      const float qy = static_cast<float>(pj);
+      const std::size_t row_off = static_cast<std::size_t>(pj) * static_cast<std::size_t>(res.width);
+      for (int pi = 0; pi < res.width; ++pi)
+      {
+        const std::size_t idx = row_off + static_cast<std::size_t>(pi);
+        const GeometryPixel &gp = geom.pixels[idx];
+        if (gp.tri_id == 0)
+          continue;
+
+        const std::size_t tri_idx = static_cast<std::size_t>(gp.tri_id - 1);
+        const uint32_t i0 = mesh.indices[3 * tri_idx + 0];
+        const uint32_t i1 = mesh.indices[3 * tri_idx + 1];
+        const uint32_t i2 = mesh.indices[3 * tri_idx + 2];
+
+        const float u = gp.u;
+        const float v = gp.v;
+        const float b0 = 1.0f - u - v;
+
+        const Vec4 &c0 = proj.clip[i0];
+        const Vec4 &c1 = proj.clip[i1];
+        const Vec4 &c2 = proj.clip[i2];
+
+        float dL_du = has_uv ? grad_in.dL_d_uv[2 * idx + 0] : 0.0f;
+        float dL_dv = has_uv ? grad_in.dL_d_uv[2 * idx + 1] : 0.0f;
+
+        if (has_depth)
+        {
+          const float g_d = grad_in.dL_d_depth[idx];
+          if (g_d != 0.0f)
+          {
+            const float d0 = c0[2] / c0[3];
+            const float d1 = c1[2] / c1[3];
+            const float d2 = c2[2] / c2[3];
+
+            dL_du += g_d * (d1 - d0);
+            dL_dv += g_d * (d2 - d0);
+
+            const uint32_t vids[3] = {i0, i1, i2};
+            const float bary[3] = {b0, u, v};
+            for (int k = 0; k < 3; ++k)
+            {
+              const uint32_t vi = vids[k];
+              const float cw = proj.clip[vi][3];
+              const float cz = proj.clip[vi][2];
+              dL_dclip_acc[vi][2] += g_d * bary[k] / cw;
+              dL_dclip_acc[vi][3] += -g_d * bary[k] * cz / (cw * cw);
+            }
+          }
+        }
+
+        if (dL_du == 0.0f && dL_dv == 0.0f)
+          continue;
+
+        const float x0 = proj.scr[i0][0], y0 = proj.scr[i0][1];
+        const float x1 = proj.scr[i1][0], y1 = proj.scr[i1][1];
+        const float x2 = proj.scr[i2][0], y2 = proj.scr[i2][1];
+
+        const float two_a = (x0 - x1) * (y2 - y1) - (y0 - y1) * (x2 - x1);
+        if (std::fabs(two_a) < kEpsDegen)
+          continue;
+        const float inv_two_a = 1.0f / two_a;
+
+        const float qx = static_cast<float>(pi);
+
+        const float dE20_dx[3] = {-(qy - y2), 0.0f, (qy - y0)};
+        const float dE20_dy[3] = {(qx - x2), 0.0f, (x0 - qx)};
+        const float dE01_dx[3] = {(qy - y1), -(qy - y0), 0.0f};
+        const float dE01_dy[3] = {(x1 - qx), (qx - x0), 0.0f};
+
+        const float d2A_dx[3] = {(y2 - y1), (y0 - y2), -(y0 - y1)};
+        const float d2A_dy[3] = {-(x2 - x1), (x2 - x0), (x0 - x1)};
+
+        const uint32_t vids[3] = {i0, i1, i2};
+        for (int k = 0; k < 3; ++k)
+        {
+          const float du_dxk = (dE20_dx[k] - u * d2A_dx[k]) * inv_two_a;
+          const float du_dyk = (dE20_dy[k] - u * d2A_dy[k]) * inv_two_a;
+          const float dv_dxk = (dE01_dx[k] - v * d2A_dx[k]) * inv_two_a;
+          const float dv_dyk = (dE01_dy[k] - v * d2A_dy[k]) * inv_two_a;
+
+          const float dL_dsx = dL_du * du_dxk + dL_dv * dv_dxk;
+          const float dL_dsy = dL_du * du_dyk + dL_dv * dv_dyk;
+
+          const uint32_t vi = vids[k];
+          const float cx = proj.clip[vi][0];
+          const float cy = proj.clip[vi][1];
+          const float cw = proj.clip[vi][3];
+          const float cw2 = cw * cw;
+
+          dL_dclip_acc[vi][0] += dL_dsx * half_w / cw;
+          dL_dclip_acc[vi][1] += dL_dsy * half_h / cw;
+          dL_dclip_acc[vi][3] += dL_dsx * half_w * (-cx / cw2) +
+                                 dL_dsy * half_h * (-cy / cw2);
+        }
+      }
+    }
+  }
+
+  for (std::size_t vi = 0; vi < num_verts; ++vi)
+  {
+    const Vec4 &gc = dL_dclip_acc[vi];
+    if (gc[0] == 0.0f && gc[1] == 0.0f && gc[2] == 0.0f && gc[3] == 0.0f)
+      continue;
+    const Vec3 gm = apply_mvp_transpose_3(gc, mvp);
+    dL_d_positions[3 * vi + 0] += gm[0];
+    dL_d_positions[3 * vi + 1] += gm[1];
+    dL_d_positions[3 * vi + 2] += gm[2];
+  }
+
+  return {};
+}
+
+Result<void> extract_tri_id(
+    const GeometryBuffer &geom,
+    ScalarBuffer<uint32_t> &out_tri_id)
+{
+  if (!geom.resolution.valid() || geom.pixels.size() != geom.resolution.num_pixels())
+    return std::unexpected(Error{ErrorCode::DimensionMismatch, "GeometryBuffer size mismatch"});
+
+  out_tri_id.resize(geom.resolution, 0);
+  const std::size_t n = geom.pixels.size();
+  for (std::size_t i = 0; i < n; ++i)
+    out_tri_id.data[i] = geom.pixels[i].tri_id;
+  return {};
+}
+
+Result<void> extract_depth(
+    const GeometryBuffer &geom,
+    ScalarBuffer<float> &out_depth)
+{
+  if (!geom.resolution.valid() || geom.pixels.size() != geom.resolution.num_pixels())
+    return std::unexpected(Error{ErrorCode::DimensionMismatch, "GeometryBuffer size mismatch"});
+
+  out_depth.resize(geom.resolution, 1.0f);
+  const std::size_t n = geom.pixels.size();
+  for (std::size_t i = 0; i < n; ++i)
+    out_depth.data[i] = geom.pixels[i].depth;
+  return {};
+}
+
+Result<void> pix2tri(
+    const MeshView &mesh,
+    const Mat4 &mvp,
+    Resolution res,
+    ScalarBuffer<uint32_t> &out_tri_id,
+    const RasterizeOptions &opts)
+{
+  GeometryBuffer geom;
+  if (auto r = rasterize(mesh, mvp, res, geom, opts); !r)
+    return r;
+  return extract_tri_id(geom, out_tri_id);
+}
+
+Result<void> pix2depth(
+    const MeshView &mesh,
+    const Mat4 &mvp,
+    Resolution res,
+    ScalarBuffer<float> &out_depth,
+    const RasterizeOptions &opts)
+{
+  GeometryBuffer geom;
+  if (auto r = rasterize(mesh, mvp, res, geom, opts); !r)
+    return r;
+  return extract_depth(geom, out_depth);
+}
+
+} // namespace barygrad::cpu

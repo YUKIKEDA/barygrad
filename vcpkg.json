@@ -1,0 +1,40 @@
+{
+  "name": "barygrad",
+  "version-semver": "0.1.0",
+  "description": "CUDA-free C++23 differentiable rasterizer with CPU and Direct3D 12 backends",
+  "license": "MIT",
+  "dependencies": [
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    },
+    {
+      "name": "vcpkg-cmake-config",
+      "host": true
+    }
+  ],
+  "default-features": [
+    {
+      "name": "d3d12",
+      "platform": "windows"
+    }
+  ],
+  "features": {
+    "d3d12": {
+      "description": "Enable Direct3D 12 GPU backend with embedded DXIL shaders",
+      "supports": "windows",
+      "dependencies": [
+        {
+          "name": "directx-dxc",
+          "host": true
+        }
+      ]
+    },
+    "tests": {
+      "description": "Build GoogleTest verification suite",
+      "dependencies": [
+        "gtest"
+      ]
+    }
+  }
+}
