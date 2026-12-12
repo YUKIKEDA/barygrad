@@ -175,7 +175,7 @@ Result<void> rasterize(
   auto cb_geom = create_cbv_buffer(dev, &geom_cb, sizeof(geom_cb));
 
   if (!up_pos || !up_idx || !up_clr || !d_pos || !d_idx || !d_depth_id || !d_geom || !rb_geom || !cb_depth || !cb_geom)
-    return std::unexpected(Error{ErrorCode::BackendFailure, "Failed to allocate D3D12 rasterize buffers"});
+    return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 rasterize buffers"});
 
   if (auto ok = impl->begin_commands(); !ok)
     return ok;
@@ -266,7 +266,7 @@ Result<void> interpolate(
   auto cb = create_cbv_buffer(dev, &cb_data, sizeof(cb_data));
 
   if (!up_pos || !up_idx || !up_geom || !up_attr || !d_pos || !d_idx || !d_geom || !d_attr || !d_out || !rb_out || !cb)
-    return std::unexpected(Error{ErrorCode::BackendFailure, "Failed to allocate D3D12 interpolate buffers"});
+    return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 interpolate buffers"});
 
   if (auto ok = impl->begin_commands(); !ok)
     return ok;
@@ -341,8 +341,8 @@ Result<void> texture(
   TextureFwdCb cb_data{};
   cb_data.res_x = static_cast<uint32_t>(geom.resolution.width);
   cb_data.res_y = static_cast<uint32_t>(geom.resolution.height);
-  cb_data.tex_w = static_cast<uint32_t>(tex.width);
-  cb_data.tex_h = static_cast<uint32_t>(tex.height);
+  cb_data.tex_w = static_cast<uint32_t>(tex.resolution.width);
+  cb_data.tex_h = static_cast<uint32_t>(tex.resolution.height);
   cb_data.num_channels = static_cast<uint32_t>(tex.num_channels);
   cb_data.filter_mode = static_cast<uint32_t>(opts.filter_mode);
   cb_data.boundary_mode = static_cast<uint32_t>(opts.boundary_mode);
@@ -350,7 +350,7 @@ Result<void> texture(
   auto cb = create_cbv_buffer(dev, &cb_data, sizeof(cb_data));
 
   if (!up_tex || !up_uv || !up_geom || !d_tex || !d_uv || !d_geom || !d_out || !rb_out || !cb)
-    return std::unexpected(Error{ErrorCode::BackendFailure, "Failed to allocate D3D12 texture buffers"});
+    return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 texture buffers"});
 
   if (auto ok = impl->begin_commands(); !ok)
     return ok;
@@ -431,7 +431,7 @@ Result<void> antialias(
   auto cb = create_cbv_buffer(dev, &cb_data, sizeof(cb_data));
 
   if (!up_pos || !up_idx || !up_geom || !up_img || !d_pos || !d_idx || !d_geom || !d_img || !d_out || !rb_out || !cb)
-    return std::unexpected(Error{ErrorCode::BackendFailure, "Failed to allocate D3D12 antialias buffers"});
+    return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 antialias buffers"});
 
   if (auto ok = impl->begin_commands(); !ok)
     return ok;
@@ -510,9 +510,9 @@ Result<void> rasterize_backward(
       const float gw = grad_in.dL_d_clip_w[vi];
       if (gw == 0.0f)
         continue;
-      dL_d_positions[3 * vi + 0] += gw * mvp[12];
-      dL_d_positions[3 * vi + 1] += gw * mvp[13];
-      dL_d_positions[3 * vi + 2] += gw * mvp[14];
+      dL_d_positions[3 * vi + 0] += gw * mvp[3];
+      dL_d_positions[3 * vi + 1] += gw * mvp[7];
+      dL_d_positions[3 * vi + 2] += gw * mvp[11];
     }
   }
 
@@ -556,7 +556,7 @@ Result<void> rasterize_backward(
 
   if (!up_pos || !up_idx || !up_geom || !up_uv || !up_dep || !up_z ||
       !d_pos || !d_idx || !d_geom || !d_uv || !d_dep || !d_gpos || !rb_gpos || !cb)
-    return std::unexpected(Error{ErrorCode::BackendFailure, "Failed to allocate D3D12 rasterize_backward buffers"});
+    return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 rasterize_backward buffers"});
 
   if (auto ok = impl->begin_commands(); !ok)
     return ok;
@@ -686,7 +686,7 @@ Result<void> interpolate_backward(
   if (!up_pos || !up_idx || !up_geom || !up_attr || !up_gimg || !up_z_attr || !up_z_uv || !up_z_w ||
       !d_pos || !d_idx || !d_geom || !d_attr || !d_gimg || !d_gattr || !d_guv || !d_gw ||
       !rb_gattr || !rb_guv || !rb_gw || !cb)
-    return std::unexpected(Error{ErrorCode::BackendFailure, "Failed to allocate D3D12 interpolate_backward buffers"});
+    return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 interpolate_backward buffers"});
 
   if (auto ok = impl->begin_commands(); !ok)
     return ok;
@@ -787,7 +787,7 @@ Result<void> texture_backward(
 
   const bool write_tex = !dL_d_tex.data.empty();
   const bool write_uv = !dL_d_uv_image.empty();
-  if (write_tex && (dL_d_tex.width != tex.width || dL_d_tex.height != tex.height ||
+  if (write_tex && (dL_d_tex.resolution.width != tex.resolution.width || dL_d_tex.resolution.height != tex.resolution.height ||
                     dL_d_tex.num_channels != tex.num_channels || dL_d_tex.data.size() < tex.data.size()))
     return std::unexpected(Error{ErrorCode::DimensionMismatch, "dL_d_tex shape mismatch"});
   if (write_uv && dL_d_uv_image.size() < n_pixels * 2)
@@ -822,8 +822,8 @@ Result<void> texture_backward(
   TextureBwdCb cb_data{};
   cb_data.res_x = static_cast<uint32_t>(geom.resolution.width);
   cb_data.res_y = static_cast<uint32_t>(geom.resolution.height);
-  cb_data.tex_w = static_cast<uint32_t>(tex.width);
-  cb_data.tex_h = static_cast<uint32_t>(tex.height);
+  cb_data.tex_w = static_cast<uint32_t>(tex.resolution.width);
+  cb_data.tex_h = static_cast<uint32_t>(tex.resolution.height);
   cb_data.num_channels = static_cast<uint32_t>(tex.num_channels);
   cb_data.filter_mode = static_cast<uint32_t>(opts.filter_mode);
   cb_data.boundary_mode = static_cast<uint32_t>(opts.boundary_mode);
@@ -831,7 +831,7 @@ Result<void> texture_backward(
 
   if (!up_tex || !up_uv || !up_geom || !up_gimg || !up_z_tex || !up_z_uv ||
       !d_tex || !d_uv || !d_geom || !d_gimg || !d_gtex || !d_guv || !rb_gtex || !rb_guv || !cb)
-    return std::unexpected(Error{ErrorCode::BackendFailure, "Failed to allocate D3D12 texture_backward buffers"});
+    return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 texture_backward buffers"});
 
   if (auto ok = impl->begin_commands(); !ok)
     return ok;
@@ -958,7 +958,7 @@ Result<void> antialias_backward(
 
   if (!up_pos || !up_idx || !up_geom || !up_img || !up_gaa || !up_zpos ||
       !d_pos || !d_idx || !d_geom || !d_img || !d_gaa || !d_gimg || !d_gpos || !rb_gimg || !rb_gpos || !cb)
-    return std::unexpected(Error{ErrorCode::BackendFailure, "Failed to allocate D3D12 antialias_backward buffers"});
+    return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 antialias_backward buffers"});
 
   if (auto ok = impl->begin_commands(); !ok)
     return ok;

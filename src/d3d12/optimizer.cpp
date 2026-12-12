@@ -182,7 +182,7 @@ Result<Optimizer> Optimizer::create(Context &ctx, Resolution res, int attr_chann
       alloc_ok(impl->up_zero_loss, create_upload_buffer(dev, &zero_u32, sizeof(uint32_t)));
 
   if (!ok)
-    return std::unexpected(Error{ErrorCode::BackendFailure, "Failed to allocate Optimizer image buffers"});
+    return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer image buffers"});
 
   return Optimizer(std::move(impl));
 }
@@ -230,7 +230,7 @@ Result<void> Optimizer::set_scene(
 
   if (!up_pos || !up_idx || !up_attr || !d_pos || !d_idx || !d_attr ||
       !d_gpos || !d_gattr || !d_gw || !up_z_pos || !up_z_attr || !up_z_w)
-    return std::unexpected(Error{ErrorCode::BackendFailure, "Failed to allocate Optimizer scene buffers"});
+    return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer scene buffers"});
 
   impl_->d_pos = std::move(*d_pos);
   impl_->d_idx = std::move(*d_idx);
@@ -384,7 +384,7 @@ Result<float> Optimizer::run(int num_iterations, float learning_rate)
   auto rb_loss = create_readback_buffer(dev, sizeof(uint32_t));
 
   if (!cb_depth || !cb_geom || !cb_ifwd || !cb_aa || !cb_loss || !cb_rbwd || !cb_upd || !rb_loss)
-    return std::unexpected(Error{ErrorCode::BackendFailure, "Failed to allocate Optimizer CBVs"});
+    return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer CBVs"});
 
   if (auto ok = cimpl->begin_commands(); !ok)
     return ok;

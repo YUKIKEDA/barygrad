@@ -1,24 +1,80 @@
+# SPDX-License-Identifier: MIT
 param(
-    [Parameter(Mandatory = $true)]
-    [string]$Command
+    [Parameter(Position = 0, ValueFromRemainingArguments = $true)]
+    [string[]]$InvocationArgs
 )
 
-$ErrorActionPreference = "Stop"
+$ErrorActionPreference = 'Stop'
 
-$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+if (-not $InvocationArgs -or $InvocationArgs.Count -eq 0) {
+    throw 'Usage: msvc.ps1 <command> [args...]'
+}
+
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 if (-not (Test-Path $vswhere)) {
-    throw "vswhere.exe not found. Please install Visual Studio 2022 with C++ Desktop Development workload."
+    throw "vswhere.exe not found at '$vswhere'"
 }
 
 $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (-not $vsPath) {
-    throw "Visual Studio 2022 C++ toolchain not found."
+    throw 'Visual Studio installation with VC x86/x64 tools not found'
 }
 
-$devShell = Join-Path $vsPath "Common7\Tools\Launch-VsDevShell.ps1"
-& $devShell -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+$vsDevCmd = Join-Path $vsPath 'Common7\Tools\VsDevCmd.bat'
+if (-not (Test-Path $vsDevCmd)) {
+    throw "VsDevCmd.bat not found at '$vsDevCmd'"
+}
 
-Invoke-Expression $Command
+$savedVcpkg = $env:VCPKG_ROOT
+if (-not $savedVcpkg) {
+    $vsVcpkg = Join-Path $vsPath 'VC\vcpkg'
+    if (Test-Path (Join-Path $vsVcpkg 'scripts\buildsystems\vcpkg.cmake')) {
+        $savedVcpkg = $vsVcpkg
+    } elseif (Test-Path 'C:\vcpkg\scripts\buildsystems\vcpkg.cmake') {
+        $savedVcpkg = 'C:\vcpkg'
+    }
+}
+
+$envOutput = cmd.exe /d /s /c "`"$vsDevCmd`" -arch=amd64 -host_arch=amd64 >nul && set"
 if ($LASTEXITCODE -ne 0) {
-    exit $LASTEXITCODE
+    throw "VsDevCmd.bat failed with exit code $LASTEXITCODE"
 }
+
+foreach ($line in $envOutput) {
+    $idx = $line.IndexOf('=')
+    if ($idx -gt 0) {
+        $name = $line.Substring(0, $idx)
+        $value = $line.Substring($idx + 1)
+        [Environment]::SetEnvironmentVariable($name, $value, 'Process')
+    }
+}
+
+if ($savedVcpkg) {
+    [Environment]::SetEnvironmentVariable('VCPKG_ROOT', $savedVcpkg, 'Process')
+}
+
+$extraPaths = @()
+$vsNinja = Join-Path $vsPath 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja'
+if (Test-Path $vsNinja) {
+    $extraPaths += $vsNinja
+}
+$llvmBin = Join-Path $vsPath 'VC\Tools\Llvm\x64\bin'
+if (Test-Path $llvmBin) {
+    $extraPaths += $llvmBin
+}
+$cmakeBin = 'C:\Program Files\CMake\bin'
+if (Test-Path $cmakeBin) {
+    $extraPaths += $cmakeBin
+}
+if ($extraPaths.Count -gt 0) {
+    $env:PATH = ($extraPaths -join ';') + ';' + $env:PATH
+}
+
+$exe = $InvocationArgs[0]
+if ($InvocationArgs.Count -gt 1) {
+    $rest = $InvocationArgs[1..($InvocationArgs.Count - 1)]
+    & $exe @rest
+} else {
+    & $exe
+}
+exit $LASTEXITCODE

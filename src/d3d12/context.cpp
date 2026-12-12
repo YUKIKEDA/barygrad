@@ -191,7 +191,7 @@ Result<Context> Context::create()
 
   impl->fence_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   if (impl->fence_event == nullptr)
-    return std::unexpected(Error{ErrorCode::BackendFailure, "CreateEventW failed"});
+    return std::unexpected(Error{ErrorCode::DeviceError, "CreateEventW failed"});
 
   auto root_sig = create_shared_root_signature(impl->device.Get());
   if (!root_sig)

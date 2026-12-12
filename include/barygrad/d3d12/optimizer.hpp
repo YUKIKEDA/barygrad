@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: MIT
+/// @file optimizer.hpp
+/// @brief 単一 D3D12 コマンドリスト上で N イテレーションのメッシュ最適化を実行する @ref barygrad::d3d12::Optimizer。
+/// @details イテレーション間の CPU-GPU 同期や PCIe リードバックを排除し、
+/// Rasterize -> Interpolate -> Antialias -> Loss -> Backward -> SGD Update を GPU 内で完結させる。
+
 #pragma once
 
 #include "barygrad/d3d12/context.hpp"
@@ -6,39 +12,78 @@
 #include <memory>
 #include <span>
 
+/// @addtogroup barygrad_d3d12
+/// @{
+
 namespace barygrad::d3d12
 {
 
-/// Full-GPU optimization loop (Rasterize -> Interpolate -> AA -> Loss -> Bwd -> Update)
-/// recorded into a single D3D12 command list per run() without per-iteration PCIe readbacks.
-class Optimizer
-{
-public:
-  [[nodiscard]] static Result<Optimizer> create(Context &ctx, Resolution res, int attr_channels = 3);
+    /// @ingroup barygrad_d3d12
+    /// @brief GPU 完結型の微分可能レンダリング頂点オプティマイザ。
+    /// @details 1 回の @ref run 呼び出しで指定回数分の順伝播・損失計算・逆伝播・頂点更新を
+    /// 単一の D3D12 コマンドリストに記録して実行する。
+    class Optimizer
+    {
+    public:
+        /// @brief 指定解像度および属性チャンネル数向けのオプティマイザを生成する。
+        /// @param[in,out] ctx 有効な D3D12 コンテキスト（本オブジェクトより長寿命である必要がある）。
+        /// @param[in] res レンダリング解像度。
+        /// @param[in] attr_channels 頂点属性のチャンネル数（既定は 3）。
+        /// @return 初期化済み @ref Optimizer、または失敗時は @ref barygrad::Error。
+        [[nodiscard]] static Result<Optimizer> create(Context &ctx, Resolution res, int attr_channels = 3);
 
-  ~Optimizer();
-  Optimizer(Optimizer &&) noexcept;
-  Optimizer &operator=(Optimizer &&) noexcept;
+        /// @brief 所有する GPU バッファを解放する。
+        ~Optimizer();
 
-  Optimizer(const Optimizer &) = delete;
-  Optimizer &operator=(const Optimizer &) = delete;
+        /// @brief ムーブコンストラクタ。
+        Optimizer(Optimizer &&) noexcept;
 
-  [[nodiscard]] Result<void> set_scene(
-      const MeshView &mesh,
-      VertexAttrView vtx_attr,
-      const Mat4 &mvp,
-      const RasterizeOptions &opts = {});
+        /// @brief ムーブ代入演算子。
+        Optimizer &operator=(Optimizer &&) noexcept;
 
-  [[nodiscard]] Result<void> set_target_image(std::span<const float> target_image);
-  [[nodiscard]] Result<void> set_target_depth(std::span<const float> target_depth, float depth_weight = 1.0f);
+        Optimizer(const Optimizer &) = delete;
+        Optimizer &operator=(const Optimizer &) = delete;
 
-  [[nodiscard]] Result<float> run(int num_iterations, float learning_rate);
-  [[nodiscard]] Result<void> read_positions(std::span<float> out_positions) const;
+        /// @brief 最適化対象の初期メッシュ・頂点属性・カメラ行列を GPU バッファへ転送する。
+        /// @param[in] mesh 初期メッシュビュー。
+        /// @param[in] vtx_attr 頂点属性ビュー（チャンネル数は `create` 時と一致すること）。
+        /// @param[in] mvp 列優先 4x4 モデルビュー射影行列。
+        /// @param[in] opts ラスタライズ設定。
+        /// @return 成功時は空の値、失敗時は @ref barygrad::Error。
+        [[nodiscard]] Result<void> set_scene(
+            const MeshView &mesh,
+            VertexAttrView vtx_attr,
+            const Mat4 &mvp,
+            const RasterizeOptions &opts = {});
 
-private:
-  struct Impl;
-  explicit Optimizer(std::unique_ptr<Impl> impl) noexcept;
-  std::unique_ptr<Impl> impl_;
-};
+        /// @brief 教師データとなるターゲット画像を GPU へ転送する。
+        /// @param[in] target_image ターゲット画像データ（要素数は `H * W * attr_channels`）。
+        /// @return 成功時は空の値、サイズ不一致や転送失敗時は @ref barygrad::Error。
+        [[nodiscard]] Result<void> set_target_image(std::span<const float> target_image);
+
+        /// @brief 教師データとなるターゲット深度マップおよび損失重みを設定する。
+        /// @param[in] target_depth ターゲット NDC 深度配列（要素数は `H * W`）。
+        /// @param[in] depth_weight 深度 MSE 損失の重み係数（`0.0f` で深度損失を無効化）。
+        /// @return 成功時は空の値、サイズ不一致や転送失敗時は @ref barygrad::Error。
+        [[nodiscard]] Result<void> set_target_depth(std::span<const float> target_depth, float depth_weight = 1.0f);
+
+        /// @brief 指定イテレーション数だけ GPU 上で SGD 頂点更新を実行する。
+        /// @param[in] num_iterations 実行する反復回数。
+        /// @param[in] learning_rate SGD 学習率。
+        /// @return 最終イテレーションの損失値、または失敗時は @ref barygrad::Error。
+        [[nodiscard]] Result<float> run(int num_iterations, float learning_rate);
+
+        /// @brief 最適化後の頂点座標を GPU からホストメモリへ読み戻す。
+        /// @param[out] out_positions 読み戻し先スパン（要素数は `3 * num_vertices`）。
+        /// @return 成功時は空の値、失敗時は @ref barygrad::Error。
+        [[nodiscard]] Result<void> read_positions(std::span<float> out_positions) const;
+
+    private:
+        struct Impl;
+        explicit Optimizer(std::unique_ptr<Impl> impl) noexcept;
+        std::unique_ptr<Impl> impl_;
+    };
 
 } // namespace barygrad::d3d12
+
+/// @}

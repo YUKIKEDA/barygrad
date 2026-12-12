@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: MIT
+/// @file types.hpp
+/// @brief Barygrad 全体で共有される数値型、ビュー型、バッファ型、オプション、およびエラー型。
+/// @details すべての公開 API は例外を送出せず、@ref barygrad::Result を通じて成功または @ref barygrad::Error
+/// を返す。行列は列優先（column-major）4x4 配列として表現される。
+
 #pragma once
 
 #include <array>
@@ -8,249 +14,350 @@
 #include <string>
 #include <vector>
 
+/// @addtogroup barygrad_core
+/// @{
+
 namespace barygrad
 {
 
-/// Column-major 4x4 matrix (compatible with Eigen, OpenGL, and HLSL cbuffer layout).
-using Mat4 = std::array<float, 16>;
+    /// @brief 列優先（column-major）4x4 単精度浮動小数点行列。
+    /// @details 要素 `(row, col)` は `m[col * 4 + row]` に格納される。
+    using Mat4 = std::array<float, 16>;
 
-/// 2D / 3D / 4D float vectors.
-using Vec2 = std::array<float, 2>;
-using Vec3 = std::array<float, 3>;
-using Vec4 = std::array<float, 4>;
+    /// @brief 2 次元単精度浮動小数点ベクトル。
+    using Vec2 = std::array<float, 2>;
 
-/// 2D image resolution in pixels.
-struct Resolution
-{
-    int width = 0;
-    int height = 0;
+    /// @brief 3 次元単精度浮動小数点ベクトル。
+    using Vec3 = std::array<float, 3>;
 
-    [[nodiscard]] constexpr std::size_t num_pixels() const noexcept
+    /// @brief 4 次元単精度浮動小数点ベクトル。
+    using Vec4 = std::array<float, 4>;
+
+    /// @brief 2 次元画像のピクセル解像度。
+    struct Resolution
     {
-        return (width > 0 && height > 0)
-                   ? static_cast<std::size_t>(width) * static_cast<std::size_t>(height)
-                   : 0;
-    }
+        /// @brief 画像の横幅（ピクセル数）。1 以上が有効。
+        int width = 0;
+        /// @brief 画像の高さ（ピクセル数）。1 以上が有効。
+        int height = 0;
 
-    [[nodiscard]] constexpr bool valid() const noexcept { return width > 0 && height > 0; }
-};
+        /// @brief 総ピクセル数（`width * height`）を返す。
+        /// @details 無効な解像度（幅または高さが 0 以下）の場合は 0 を返す。
+        /// @return 総ピクセル数。
+        [[nodiscard]] constexpr std::size_t num_pixels() const noexcept
+        {
+            return (width > 0 && height > 0)
+                       ? static_cast<std::size_t>(width) * static_cast<std::size_t>(height)
+                       : 0;
+        }
 
-/// Face culling mode for rasterization.
-enum class CullMode : uint8_t
-{
-    None = 0,
-    Back,  ///< Cull clockwise triangles in Y-up screen space (two_a > 0)
-    Front, ///< Cull counter-clockwise triangles in Y-up screen space (two_a < 0)
-};
+        /// @brief 幅・高さがともに正であるかを判定する。
+        /// @return 有効な解像度であれば true。
+        [[nodiscard]] constexpr bool valid() const noexcept { return width > 0 && height > 0; }
+    };
 
-/// Texture filtering mode.
-enum class TextureFilterMode : uint8_t
-{
-    Bilinear = 0,
-    Nearest,
-};
-
-/// Texture boundary addressing mode.
-enum class TextureBoundaryMode : uint8_t
-{
-    Clamp = 0,
-    Wrap,
-    Zero,
-};
-
-/// Options controlling rasterization behavior.
-struct RasterizeOptions
-{
-    CullMode cull_mode = CullMode::None;
-    float clear_depth = 1.0f;
-    /// Small barycentric tolerance to prevent hairline gaps along shared edges.
-    /// Set to 0.0f for strict inside tests.
-    float edge_epsilon = 1e-6f;
-    /// Minimum valid NDC depth (pixels with depth < min_depth are clipped).
-    float min_depth = -1.0f;
-    /// Maximum valid NDC depth (pixels with depth > max_depth are clipped).
-    float max_depth = 1.0f;
-    /// Enable homogeneous near-plane clipping (w >= near_w_epsilon) for triangles
-    /// that straddle the camera plane.
-    bool clip_near_plane = false;
-    float near_w_epsilon = 1e-4f;
-};
-
-/// Options controlling texture sampling behavior.
-struct TextureOptions
-{
-    TextureFilterMode filter_mode = TextureFilterMode::Bilinear;
-    TextureBoundaryMode boundary_mode = TextureBoundaryMode::Clamp;
-    float background_value = 0.0f;
-};
-
-/// Error codes returned via std::expected.
-enum class ErrorCode : uint8_t
-{
-    InvalidArgument = 0,
-    DimensionMismatch,
-    BackendUnavailable,
-    DeviceError,
-};
-
-struct Error
-{
-    ErrorCode code = ErrorCode::InvalidArgument;
-    std::string message;
-};
-
-template <typename T>
-using Result = std::expected<T, Error>;
-
-/// Non-owning view of a triangle mesh's positions and index buffer.
-/// Positions are packed tightly as [x0, y0, z0, x1, y1, z1, ...].
-struct MeshView
-{
-    std::span<const float> positions;  ///< 3 * num_vertices floats
-    std::span<const uint32_t> indices; ///< 3 * num_triangles indices
-
-    [[nodiscard]] constexpr std::size_t num_vertices() const noexcept { return positions.size() / 3; }
-
-    [[nodiscard]] constexpr std::size_t num_triangles() const noexcept { return indices.size() / 3; }
-
-    [[nodiscard]] constexpr bool valid() const noexcept
+    /// @brief ラスタライズ時の面カリングモード。
+    enum class CullMode : uint8_t
     {
-        return (positions.size() % 3 == 0) && (indices.size() % 3 == 0);
-    }
-};
+        /// @brief カリングを行わず表裏両面を描画する。
+        None = 0,
+        /// @brief Y-up スクリーン空間で時計回り（裏面）の三角形を除外する。
+        Back,
+        /// @brief Y-up スクリーン空間で反時計回り（表面）の三角形を除外する。
+        Front,
+    };
 
-/// Non-owning view of per-vertex attributes of arbitrary channel count C.
-/// Layout: [v0_c0, ..., v0_c{C-1}, v1_c0, ...].
-struct VertexAttrView
-{
-    std::span<const float> data;
-    int num_channels = 0;
-
-    [[nodiscard]] constexpr std::size_t num_vertices() const noexcept
+    /// @brief 2D テクスチャサンプリング時の補間フィルタモード。
+    enum class TextureFilterMode : uint8_t
     {
-        return (num_channels > 0) ? (data.size() / static_cast<std::size_t>(num_channels)) : 0;
-    }
-};
+        /// @brief 周囲 4 テクセルのバイリニア補間（UV 座標に対しても微分可能）。
+        Bilinear = 0,
+        /// @brief 最近傍 1 テクセルのサンプリング（UV 勾配は 0）。
+        Nearest,
+    };
 
-/// Non-owning mutable view of per-vertex attribute gradients.
-struct VertexAttrGradView
-{
-    std::span<float> data;
-    int num_channels = 0;
-};
-
-/// Non-owning view of a 2D multi-channel float texture (H * W * C, row-major).
-struct TextureView
-{
-    std::span<const float> data;
-    Resolution resolution{};
-    int num_channels = 0;
-
-    [[nodiscard]] constexpr bool valid() const noexcept
+    /// @brief 範囲外 UV 座標に対するテクスチャ境界アドレッシングモード。
+    enum class TextureBoundaryMode : uint8_t
     {
-        return resolution.valid() && num_channels > 0 &&
-               data.size() >= resolution.num_pixels() * static_cast<std::size_t>(num_channels);
-    }
-};
+        /// @brief 端のテクセル座標へクランプする。
+        Clamp = 0,
+        /// @brief `[0, 1)` 範囲へ周期的にラップする。
+        Wrap,
+        /// @brief 範囲外テクセルを 0 として扱う。
+        Zero,
+    };
 
-/// Non-owning mutable view of texture gradients (H * W * C, row-major).
-struct TextureGradView
-{
-    std::span<float> data;
-    Resolution resolution{};
-    int num_channels = 0;
-
-    [[nodiscard]] constexpr bool valid() const noexcept
+    /// @brief ラスタライズ処理の動作を制御するオプション構造体。
+    struct RasterizeOptions
     {
-        return resolution.valid() && num_channels > 0 &&
-               data.size() >= resolution.num_pixels() * static_cast<std::size_t>(num_channels);
-    }
-};
+        /// @brief 面カリングモード。既定は @ref CullMode::None。
+        CullMode cull_mode = CullMode::None;
+        /// @brief 背景ピクセルに書き込まれる初期深度値。既定は 1.0。
+        float clear_depth = 1.0f;
+        /// @brief 共有エッジ上の微細な隙間を防ぐための重心座標許容誤差。
+        /// @details 厳密な内外判定を行う場合は `0.0f` を指定する。
+        float edge_epsilon = 1e-6f;
+        /// @brief 有効な NDC 深度の下限（この値未満のピクセルはクリップされる）。
+        float min_depth = -1.0f;
+        /// @brief 有効な NDC 深度の上限（この値を超えるピクセルはクリップされる）。
+        float max_depth = 1.0f;
+        /// @brief カメラ近平面（`w >= near_w_epsilon`）をまたぐ三角形のホモジニアスクリッピングを有効化する。
+        bool clip_near_plane = false;
+        /// @brief ニアプレーンクリッピング時のクリップ空間 `w` の下限しきい値。
+        float near_w_epsilon = 1e-4f;
+    };
 
-/// Per-pixel geometry buffer output (16 bytes, matches HLSL GeometryPixel).
-/// Barycentric convention: A = (1 - u - v) * A0 + u * A1 + v * A2.
-struct alignas(16) GeometryPixel
-{
-    float u = 0.0f;      ///< Barycentric weight for vertex 1
-    float v = 0.0f;      ///< Barycentric weight for vertex 2
-    float depth = 1.0f;  ///< Screen-space interpolated NDC depth (z / w)
-    uint32_t tri_id = 0; ///< 1-based triangle index (0 = background)
-};
-static_assert(sizeof(GeometryPixel) == 16, "GeometryPixel must be 16 bytes");
-
-/// Owning 2D geometry buffer (CPU memory).
-struct GeometryBuffer
-{
-    Resolution resolution{};
-    std::vector<GeometryPixel> pixels;
-
-    void resize(Resolution res, float clear_depth = 1.0f)
+    /// @brief テクスチャサンプリング処理の動作を制御するオプション構造体。
+    struct TextureOptions
     {
-        resolution = res;
-        pixels.assign(res.num_pixels(), GeometryPixel{0.0f, 0.0f, clear_depth, 0});
-    }
+        /// @brief 補間フィルタモード。既定は @ref TextureFilterMode::Bilinear。
+        TextureFilterMode filter_mode = TextureFilterMode::Bilinear;
+        /// @brief 境界アドレッシングモード。既定は @ref TextureBoundaryMode::Clamp。
+        TextureBoundaryMode boundary_mode = TextureBoundaryMode::Clamp;
+        /// @brief 背景ピクセル（`tri_id == 0`）に書き込まれる出力値。
+        float background_value = 0.0f;
+    };
 
-    [[nodiscard]] std::span<GeometryPixel> span() noexcept { return pixels; }
-    [[nodiscard]] std::span<const GeometryPixel> span() const noexcept { return pixels; }
-};
-
-/// Owning multi-channel float image buffer (H * W * C, interleaved).
-struct ImageBuffer
-{
-    Resolution resolution{};
-    int num_channels = 0;
-    std::vector<float> data;
-
-    void resize(Resolution res, int channels, float fill_value = 0.0f)
+    /// @brief 公開 API から @ref Result を通じて返されるエラー種別コード。
+    /// @note すべての公開 API は例外を送出せず、代わりにこの列挙値を含む @ref Error を返す。
+    enum class ErrorCode : uint8_t
     {
-        resolution = res;
-        num_channels = channels;
-        data.assign(res.num_pixels() * static_cast<std::size_t>(channels), fill_value);
-    }
+        /// @brief 無効な引数、未初期化コンテキスト、または不正な解像度が指定された。
+        InvalidArgument = 0,
+        /// @brief 入力・出力スパンやバッファの解像度・要素数・チャンネル数が一致しない。
+        DimensionMismatch,
+        /// @brief 要求された実行バックエンドが現在の環境で利用できない。
+        BackendUnavailable,
+        /// @brief GPU デバイス初期化、バッファ確保、またはコマンド実行に失敗した。
+        DeviceError,
+    };
 
-    [[nodiscard]] std::span<float> span() noexcept { return data; }
-    [[nodiscard]] std::span<const float> span() const noexcept { return data; }
-};
-
-/// Convenience 2D scalar buffer (e.g., for pix2tri or pix2depth).
-template <typename T>
-struct ScalarBuffer
-{
-    Resolution resolution{};
-    std::vector<T> data;
-
-    void resize(Resolution res, T fill_value = T{})
+    /// @brief エラー種別と人間可読な診断メッセージを保持するエラー値型。
+    struct Error
     {
-        resolution = res;
-        data.assign(res.num_pixels(), fill_value);
+        /// @brief エラーカテゴリコード。
+        ErrorCode code = ErrorCode::InvalidArgument;
+        /// @brief 診断用のエラーメッセージ。
+        std::string message;
+    };
+
+    /// @brief 値または @ref Error を返す非例外戻り値型エイリアス。
+    /// @tparam T 成功時に返される値の型（`void` 可）。
+    template <typename T>
+    using Result = std::expected<T, Error>;
+
+    /// @brief 三角形メッシュの頂点座標およびインデックス配列への非所有ビュー。
+    /// @details 頂点座標は `[x0, y0, z0, x1, y1, z1, ...]` の密な配列として格納される。
+    struct MeshView
+    {
+        /// @brief モデル空間頂点座標（要素数は `3 * num_vertices()`）。
+        std::span<const float> positions;
+        /// @brief 三角形頂点インデックス（要素数は `3 * num_triangles()`）。
+        std::span<const uint32_t> indices;
+
+        /// @brief 頂点数を返す。
+        /// @return `positions.size() / 3`。
+        [[nodiscard]] constexpr std::size_t num_vertices() const noexcept { return positions.size() / 3; }
+
+        /// @brief 三角形数を返す。
+        /// @return `indices.size() / 3`。
+        [[nodiscard]] constexpr std::size_t num_triangles() const noexcept { return indices.size() / 3; }
+
+        /// @brief 配列長が 3 の倍数であるかを検証する。
+        /// @return 整合していれば true。
+        [[nodiscard]] constexpr bool valid() const noexcept
+        {
+            return (positions.size() % 3 == 0) && (indices.size() % 3 == 0);
+        }
+    };
+
+    /// @brief 任意チャンネル数 `C` の頂点属性配列への非所有ビュー。
+    /// @details メモリレイアウトは `[v0_c0, ..., v0_c{C-1}, v1_c0, ...]` のインターリーブ形式。
+    struct VertexAttrView
+    {
+        /// @brief 頂点属性データ（要素数は `num_vertices() * num_channels`）。
+        std::span<const float> data;
+        /// @brief 1 頂点あたりのチャンネル数 `C`（1 以上）。
+        int num_channels = 0;
+
+        /// @brief 格納されている頂点数を返す。
+        /// @return `num_channels > 0` であれば `data.size() / num_channels`、それ以外は 0。
+        [[nodiscard]] constexpr std::size_t num_vertices() const noexcept
+        {
+            return (num_channels > 0) ? (data.size() / static_cast<std::size_t>(num_channels)) : 0;
+        }
+    };
+
+    /// @brief 任意チャンネル数 `C` の頂点属性勾配配列への書き込み可能ビュー。
+    struct VertexAttrGradView
+    {
+        /// @brief 勾配加算先バッファ（要素数は `num_vertices * num_channels`）。
+        std::span<float> data;
+        /// @brief 1 頂点あたりのチャンネル数 `C`。
+        int num_channels = 0;
+    };
+
+    /// @brief 2 次元マルチチャンネルテクスチャ（`H * W * C`、行優先）への非所有ビュー。
+    struct TextureView
+    {
+        /// @brief テクセルデータ配列。
+        std::span<const float> data;
+        /// @brief テクスチャの解像度（幅・高さ）。
+        Resolution resolution{};
+        /// @brief 1 テクセルあたりのチャンネル数 `C`（1 以上）。
+        int num_channels = 0;
+
+        /// @brief 解像度・チャンネル数・スパン長が有効であるかを検証する。
+        /// @return 有効であれば true。
+        [[nodiscard]] constexpr bool valid() const noexcept
+        {
+            return resolution.valid() && num_channels > 0 &&
+                   data.size() >= resolution.num_pixels() * static_cast<std::size_t>(num_channels);
+        }
+    };
+
+    /// @brief 2 次元マルチチャンネルテクスチャ勾配（`H * W * C`、行優先）への書き込み可能ビュー。
+    struct TextureGradView
+    {
+        /// @brief テクセル勾配の加算先配列。
+        std::span<float> data;
+        /// @brief テクスチャの解像度（幅・高さ）。
+        Resolution resolution{};
+        /// @brief 1 テクセルあたりのチャンネル数 `C`（1 以上）。
+        int num_channels = 0;
+
+        /// @brief 解像度・チャンネル数・スパン長が有効であるかを検証する。
+        /// @return 有効であれば true。
+        [[nodiscard]] constexpr bool valid() const noexcept
+        {
+            return resolution.valid() && num_channels > 0 &&
+                   data.size() >= resolution.num_pixels() * static_cast<std::size_t>(num_channels);
+        }
+    };
+
+    /// @brief ピクセル単位のジオメトリバッファ要素（16 バイト固定、HLSL 構造体とバイナリ互換）。
+    /// @details 重心座標の規約は `A = (1 - u - v) * A0 + u * A1 + v * A2`。
+    struct alignas(16) GeometryPixel
+    {
+        /// @brief 第 1 頂点（インデックス 1）に対する重心座標 `u`。
+        float u = 0.0f;
+        /// @brief 第 2 頂点（インデックス 2）に対する重心座標 `v`。
+        float v = 0.0f;
+        /// @brief スクリーン空間補間された NDC 深度（`z / w`）。
+        float depth = 1.0f;
+        /// @brief 1 始まりの三角形 ID（`0` は背景ピクセル）。
+        uint32_t tri_id = 0;
+    };
+    static_assert(sizeof(GeometryPixel) == 16, "GeometryPixel must be 16 bytes");
+
+    /// @brief ホストメモリ上に 2 次元ジオメトリバッファを所有するコンテナ。
+    struct GeometryBuffer
+    {
+        /// @brief バッファの解像度。
+        Resolution resolution{};
+        /// @brief 行優先で格納されたピクセル配列（要素数は `resolution.num_pixels()`）。
+        std::vector<GeometryPixel> pixels;
+
+        /// @brief 指定解像度へリサイズし、全ピクセルを背景状態で初期化する。
+        /// @param[in] res 新しい解像度。
+        /// @param[in] clear_depth 背景ピクセルへ設定する初期深度値。
+        void resize(Resolution res, float clear_depth = 1.0f)
+        {
+            resolution = res;
+            pixels.assign(res.num_pixels(), GeometryPixel{0.0f, 0.0f, clear_depth, 0});
+        }
+
+        /// @brief 書き込み可能なピクセルスパンを返す。
+        /// @return `pixels` への `std::span`。
+        [[nodiscard]] std::span<GeometryPixel> span() noexcept { return pixels; }
+
+        /// @brief 読み取り専用のピクセルスパンを返す。
+        /// @return `pixels` への読み取り専用 `std::span`。
+        [[nodiscard]] std::span<const GeometryPixel> span() const noexcept { return pixels; }
+    };
+
+    /// @brief ホストメモリ上にマルチチャンネル浮動小数点画像（`H * W * C` インターリーブ）を所有するコンテナ。
+    struct ImageBuffer
+    {
+        /// @brief 画像の解像度。
+        Resolution resolution{};
+        /// @brief 1 ピクセルあたりのチャンネル数 `C`。
+        int num_channels = 0;
+        /// @brief ピクセルデータ配列（要素数は `resolution.num_pixels() * num_channels`）。
+        std::vector<float> data;
+
+        /// @brief 指定解像度・チャンネル数へリサイズし、指定値で埋める。
+        /// @param[in] res 新しい解像度。
+        /// @param[in] channels チャンネル数 `C`。
+        /// @param[in] fill_value 全要素の初期値。
+        void resize(Resolution res, int channels, float fill_value = 0.0f)
+        {
+            resolution = res;
+            num_channels = channels;
+            data.assign(res.num_pixels() * static_cast<std::size_t>(channels), fill_value);
+        }
+
+        /// @brief 書き込み可能なデータスパンを返す。
+        /// @return `data` への `std::span`。
+        [[nodiscard]] std::span<float> span() noexcept { return data; }
+
+        /// @brief 読み取り専用のデータスパンを返す。
+        /// @return `data` への読み取り専用 `std::span`。
+        [[nodiscard]] std::span<const float> span() const noexcept { return data; }
+    };
+
+    /// @brief 2 次元スカラーマップ（三角形 ID や深度マップ等）を所有する汎用コンテナ。
+    /// @tparam T ピクセルあたりのスカラー型（例: `uint32_t`, `float`）。
+    template <typename T>
+    struct ScalarBuffer
+    {
+        /// @brief バッファの解像度。
+        Resolution resolution{};
+        /// @brief 行優先で格納されたスカラー配列（要素数は `resolution.num_pixels()`）。
+        std::vector<T> data;
+
+        /// @brief 指定解像度へリサイズし、指定値で埋める。
+        /// @param[in] res 新しい解像度。
+        /// @param[in] fill_value 全要素の初期値。
+        void resize(Resolution res, T fill_value = T{})
+        {
+            resolution = res;
+            data.assign(res.num_pixels(), fill_value);
+        }
+
+        /// @brief 書き込み可能なスパンを返す。
+        /// @return `data` への `std::span`。
+        [[nodiscard]] std::span<T> span() noexcept { return data; }
+
+        /// @brief 読み取り専用のスパンを返す。
+        /// @return `data` への読み取り専用 `std::span`。
+        [[nodiscard]] std::span<const T> span() const noexcept { return data; }
+    };
+
+    /// @brief ラスタライズ逆伝播（`rasterize_backward`）へ渡す上流勾配の集合。
+    /// @details すべてのスパンは任意であり、空スパンを指定した経路は無視される。
+    /// これにより RGB のみ・深度のみ・RGB と深度の同時最適化を統一的に扱える。
+    struct RasterizeBackwardInput
+    {
+        /// @brief 重心座標 `(u, v)` に対する損失勾配（要素数は `H * W * 2`、インターリーブ）。
+        std::span<const float> dL_d_uv;
+        /// @brief NDC 深度に対する損失勾配（要素数は `H * W`）。
+        std::span<const float> dL_d_depth;
+        /// @brief 透視補正補間の逆伝播から得られる頂点ごとのクリップ空間 `w` 勾配（要素数は `num_vertices`）。
+        std::span<const float> dL_d_clip_w;
+    };
+
+    /// @brief 4x4 単位行列を生成する。
+    /// @return 列優先 4x4 単位行列。
+    [[nodiscard]] constexpr Mat4 identity_mat4() noexcept
+    {
+        return Mat4{
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f};
     }
-
-    [[nodiscard]] std::span<T> span() noexcept { return data; }
-    [[nodiscard]] std::span<const T> span() const noexcept { return data; }
-};
-
-/// Gradient inputs passed to rasterize_backward.
-/// All buffers are optional (empty spans are ignored), allowing RGB-only,
-/// Depth-only, or joint RGB + Depth optimization.
-struct RasterizeBackwardInput
-{
-    /// Upstream gradient w.r.t. barycentric (u, v): size == H * W * 2 (interleaved).
-    std::span<const float> dL_d_uv;
-    /// Upstream gradient w.r.t. NDC depth: size == H * W.
-    std::span<const float> dL_d_depth;
-    /// Optional upstream gradient w.r.t. per-vertex clip-space w (from perspective-correct
-    /// interpolate_backward): size == num_vertices.
-    std::span<const float> dL_d_clip_w;
-};
-
-/// Identity 4x4 column-major matrix.
-[[nodiscard]] constexpr Mat4 identity_mat4() noexcept
-{
-    return Mat4{
-        1.0f, 0.0f, 0.0f, 0.0f,
-        0.0f, 1.0f, 0.0f, 0.0f,
-        0.0f, 0.0f, 1.0f, 0.0f,
-        0.0f, 0.0f, 0.0f, 1.0f};
-}
 
 } // namespace barygrad
+
+/// @}

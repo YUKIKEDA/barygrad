@@ -14,7 +14,7 @@ include/barygrad/
     optimizer.hpp       # 単一コマンドリスト GPU 最適化ループ
 src/
   core/
-    math_internal.hpp   # 内部専用 3D/4D 行列・投影・重心計算（Eigen3 非依存）
+    math_internal.hpp   # 内部専用 3D/4D 行列・投影・重心計算
     parallel.hpp        # C++23 std::jthread ベースの並列 for
   cpu/
     rasterizer.cpp      # ラスタライズ（ニアプレーンクリッピング含む）+ 逆伝播
@@ -39,4 +39,4 @@ src/
 3. **ルートディスクリプタ共通レイアウト**:
    - 全 11 シェーダが共通の Root Signature (`b0`, `t0..t4`, `u0..u2`) を使用し、ディスクリプタヒープ管理を不要にしています。
 4. **HLSL 行列パッキング**:
-   - C++ 側の行優先 `Mat4` (`std::array<float, 16>`) をそのまま `cbuffer` にコピーすることで、HLSL のデフォルト列優先 `float4x4` の各列が C++ の各行と一致します。これにより `mul(float4(p, 1.0f), model_view_proj)` が $M \mathbf{p}$、`mul(model_view_proj, dL_dclip)` が $M^\top \mathbf{g}$ となります。
+   - C++ 側の列優先 `Mat4`（`m[col * 4 + row]`）を転置して HLSL のデフォルト列優先 `cbuffer` へ格納することで、シェーダ側の `model_view_proj` は $A = M^\top$ となります。これにより `mul(float4(p, 1.0f), model_view_proj)` が $M \mathbf{p}$、`mul(model_view_proj, dL_dclip)` が $M^\top \mathbf{g}$ となります。

@@ -1,33 +1,50 @@
 # Barygrad
 
-CUDA に依存しない **C++23 微分可能ラスタライザ（Differentiable Rasterizer）** ライブラリです。  
-外部依存ゼロのクロスプラットフォーム CPU バックエンド（`barygrad::cpu`）と、Shader Model 6.6 コンピュートシェーダ（ビルド時 DXIL 埋め込み）を用いた Windows Direct3D 12 GPU バックエンド（`barygrad::d3d12`）を提供します。
+**CUDA に依存しない C++23 微分可能ラスタライザ（Differentiable Rasterizer）ライブラリ。**
 
-## 特徴と位置づけ
+外部依存ゼロのクロスプラットフォーム CPU バックエンド（`barygrad::cpu`）と、Shader Model 6.6 コンピュートシェーダ（ビルド時 DXIL 埋め込み）を用いた Windows Direct3D 12 GPU バックエンド（`barygrad::d3d12`）を提供します。すべての公開 API は例外を送出せず、`std::expected<T, Error>` で結果を返します。
 
-| 項目 | Barygrad | DiffRasterCpp (PoC) | nvdiffrast | del-msh |
-| --- | --- | --- | --- | --- |
-| GPU バックエンド | Direct3D 12 (SM 6.6) | Direct3D 12 | CUDA / OpenGL | CPU / CUDA |
-| CPU バックエンド | 標準 C++23（外部依存ゼロ・並列対応） | Eigen3 依存 | なし | Rust / C++ |
-| ラスタライズ競合対策 | 2-pass 64-bit `InterlockedMin` | 単一パス（競合リスクあり） | HW / CUDA | CPU |
-| 勾配加算精度 | Lock-free CAS `atomicAddFloat` | 固定小数点（`1e6` スケール） | FP32 atomic | CPU |
-| テクスチャ微分 | `texture` / `texture_backward` | 未実装 | 対応 | 一部対応 |
-| 深度微分 (`dL_d_depth`) | 対応 | 未実装 | 制限あり | 対応 |
-| ニアプレーンクリップ | 対応（CPU Sutherland-Hodgman） | 未実装 | 対応 | 対応 |
-| エラー処理 | `std::expected<T, Error>` | 例外 / bool | 例外 | Result |
+## 主な機能
+
+- **微分可能レンダリングプリミティブ（順伝播・逆伝播）**:
+  - `rasterize` / `rasterize_backward`: Z バッファ付きラスタライズと、重心座標 `dL_d_uv`・深度 `dL_d_depth`・クリップ空間 `dL_d_clip_w` の統合逆伝播（CPU ではホモジニアス近平面クリッピング対応）。
+  - `interpolate` / `interpolate_backward`: 任意チャンネル数 `C` の頂点属性に対する透視補正（`1/w`）補間。
+  - `texture` / `texture_backward`: Bilinear / Nearest フィルタと Clamp / Wrap / Zero 境界モードを備えた 2D テクスチャサンプリング。
+  - `antialias` / `antialias_backward`: シルエット境界の解析的アンチエイリアスと頂点位置へのシルエット勾配伝播。
+- **軽量抽出・直接パス**:
+  - `pix2tri` / `pix2depth` および既存 `GeometryBuffer` からのゼロ再ラスタライズ抽出 `extract_tri_id` / `extract_depth`。
+- **GPU 完結型オプティマイザ (`barygrad::d3d12::Optimizer`)**:
+  - 2-pass 64-bit `InterlockedMin` ラスタライズと lock-free CAS 浮動小数点原子加算を用い、複数イテレーションの最適化を単一コマンドリスト上で実行。
+  - ハードウェア GPU 優先 + Microsoft WARP 自動フォールバック（`BARYGRAD_D3D12_WARP=1`）。
 
 ## 必要環境
 
-- **C++23 対応コンパイラ**（`std::expected` モナディック演算および `std::jthread` をサポートするもの）
+- **C++23 対応コンパイラ**（`std::expected` および `std::jthread` をサポートするもの）
   - **Linux**: GCC 12.2+ または Clang 16+
   - **Windows**: Visual Studio 2022 17.10+（MSVC 19.40+）
-- **CMake**: 3.21 以上（推奨: Ninja / Ninja Multi-Config）
+- **CMake**: 3.25 以上（推奨: Ninja / Ninja Multi-Config）
 - **Windows D3D12 バックエンド利用時**:
-  - Windows 10/11 + DirectX Shader Compiler (`dxc`, vcpkg の `directx-dxc` で自動導入可能)
-  - Shader Model 6.6 対応 GPU または Microsoft WARP（ヘッドレス CI 向け自動フォールバック）
-- **テストビルド時のみ**: GoogleTest (`libgtest-dev` または vcpkg `gtest`)
+  - Windows 10/11 + DirectX Shader Compiler（`vcpkg.json` の `d3d12` フィーチャで自動導入）
+  - Shader Model 6.6 対応 GPU または Microsoft WARP
+- **テストビルド時のみ**: GoogleTest（`libgtest-dev` または vcpkg `tests` フィーチャ）
 
 ## ビルドとテスト
+
+### Windows (MSVC + vcpkg + Direct3D 12)
+
+`VCPKG_ROOT` を設定したうえで `just` または PowerShell ラッパーから実行します（未設定時は Visual Studio 付属の `VC\vcpkg` または `C:\vcpkg` を自動検出します）。
+
+```powershell
+# just を使う場合
+just gate
+
+# PowerShell ラッパーから直接実行する場合
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 cmake --preset windows-msvc
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 cmake --build --preset windows-release
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 ctest --preset windows-release --output-on-failure
+```
+
+GPU のないヘッドレス環境では環境変数 `BARYGRAD_D3D12_WARP=1` を設定すると Microsoft WARP で D3D12 テストを実行できます。
 
 ### Linux (CPU バックエンド)
 
@@ -37,29 +54,13 @@ cmake --build --preset linux-release
 ctest --preset linux-release --output-on-failure
 ```
 
-AddressSanitizer + UndefinedBehaviorSanitizer で検証する場合：
+Sanitizer（ASan + UBSan）検証：
 
 ```bash
 cmake --preset linux-sanitize
 cmake --build --preset linux-sanitize
 ctest --preset linux-sanitize --output-on-failure
 ```
-
-### Windows (MSVC + vcpkg + Direct3D 12)
-
-`VCPKG_ROOT` を設定したうえで `just` または PowerShell ラッパーから実行します。
-
-```powershell
-# just を使う場合
-just gate
-
-# CMake プリセットを直接使う場合
-powershell -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 -Command "cmake --preset windows-msvc"
-powershell -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 -Command "cmake --build --preset windows-msvc-release"
-powershell -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 -Command "ctest --preset windows-msvc-release --output-on-failure"
-```
-
-GPU のないヘッドレス環境（CI など）では環境変数 `BARYGRAD_D3D12_WARP=1` を設定すると Microsoft WARP ソフトウェアアダプタで D3D12 テストを実行できます。
 
 ## クイックスタート (C++23)
 
@@ -95,7 +96,6 @@ int main()
     if (auto r = cpu::interpolate(mesh, mvp, geom, attr, img); !r) return 1;
     if (auto r = cpu::antialias(mesh, mvp, geom, img, aa); !r) return 1;
 
-    // 既存 GeometryBuffer からのゼロ再ラスタライズ抽出
     ScalarBuffer<float> depth;
     if (auto r = cpu::extract_depth(geom, depth); !r) return 1;
 
@@ -118,15 +118,17 @@ int main()
 vcpkg install barygrad --overlay-ports=./ports
 ```
 
-## ドキュメント
+## ドキュメントビルド (Doxygen + Sphinx)
 
-- [ドキュメント目次](docs/ja/index.md)
-- [クイックスタートチュートリアル](docs/ja/tutorials/quickstart.md)
-- [API リファレンス](docs/ja/reference/api.md)
-- [微分可能ラスタライズの数学と勾配伝播](docs/ja/explanation/differentiable_rasterization.md)
-- [内部アーキテクチャ設計](docs/internal/architecture.md)
-- [コントリビューションガイド](CONTRIBUTING.md)
-- [変更履歴](CHANGELOG.md)
+```bash
+pip install -r docs/requirements.txt
+just docs
+# または:
+doxygen docs/Doxyfile
+sphinx-build -b html -c docs docs/ja out/docs/html/ja
+```
+
+生成された HTML ドキュメントは `out/docs/html/ja/index.html` から閲覧できます。
 
 ## ライセンス
 

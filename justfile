@@ -26,19 +26,27 @@ gate:
 
 [windows]
 configure:
-    powershell -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 -Command "cmake --preset windows-msvc"
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 cmake --preset windows-msvc
 
 [windows]
-build config="Release":
-    powershell -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 -Command "cmake --build --preset windows-msvc-{{lowercase(config)}}"
+build config="release":
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 cmake --build --preset windows-{{config}}
 
 [windows]
-test config="Release":
-    powershell -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 -Command "ctest --preset windows-msvc-{{lowercase(config)}} --output-on-failure"
+test config="release":
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 ctest --preset windows-{{config}} --output-on-failure
 
 [windows]
 gate:
-    powershell -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 -Command "cmake --preset windows-msvc; cmake --build --preset windows-msvc-release; ctest --preset windows-msvc-release --output-on-failure"
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 cmake --preset windows-msvc
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 cmake --build --preset windows-release
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 ctest --preset windows-release --output-on-failure
+
+docs-doxygen:
+    doxygen docs/Doxyfile
+
+docs: docs-doxygen
+    sphinx-build -b html -c docs docs/ja out/docs/html/ja
 
 [unix]
 format:

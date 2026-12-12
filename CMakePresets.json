@@ -2,7 +2,7 @@
   "version": 6,
   "cmakeMinimumRequired": {
     "major": 3,
-    "minor": 21,
+    "minor": 25,
     "patch": 0
   },
   "configurePresets": [
@@ -11,15 +11,44 @@
       "displayName": "Windows MSVC (Ninja Multi-Config + vcpkg + D3D12)",
       "generator": "Ninja Multi-Config",
       "binaryDir": "${sourceDir}/out/build/${presetName}",
+      "architecture": {
+        "value": "x64",
+        "strategy": "external"
+      },
+      "toolset": {
+        "value": "host=x64",
+        "strategy": "external"
+      },
       "condition": {
         "type": "equals",
         "lhs": "${hostSystemName}",
         "rhs": "Windows"
       },
       "cacheVariables": {
+        "CMAKE_C_COMPILER": "cl",
+        "CMAKE_CXX_COMPILER": "cl",
+        "CMAKE_CONFIGURATION_TYPES": "Debug;Release",
         "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
         "VCPKG_MANIFEST_FEATURES": "d3d12;tests",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "BARYGRAD_ENABLE_D3D12": "ON",
+        "BARYGRAD_BUILD_TESTS": "ON",
+        "BARYGRAD_BUILD_EXAMPLES": "ON"
+      }
+    },
+    {
+      "name": "linux-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/out/build/${presetName}",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "BARYGRAD_ENABLE_D3D12": "OFF",
         "BARYGRAD_BUILD_TESTS": "ON",
         "BARYGRAD_BUILD_EXAMPLES": "ON"
       }
@@ -27,65 +56,38 @@
     {
       "name": "linux-debug",
       "displayName": "Linux Debug (Ninja, CPU)",
-      "generator": "Ninja",
-      "binaryDir": "${sourceDir}/out/build/${presetName}",
-      "condition": {
-        "type": "equals",
-        "lhs": "${hostSystemName}",
-        "rhs": "Linux"
-      },
+      "inherits": "linux-base",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug",
-        "BARYGRAD_ENABLE_D3D12": "OFF",
-        "BARYGRAD_BUILD_TESTS": "ON",
-        "BARYGRAD_BUILD_EXAMPLES": "ON"
+        "CMAKE_BUILD_TYPE": "Debug"
       }
     },
     {
       "name": "linux-release",
       "displayName": "Linux Release (Ninja, CPU)",
-      "generator": "Ninja",
-      "binaryDir": "${sourceDir}/out/build/${presetName}",
-      "condition": {
-        "type": "equals",
-        "lhs": "${hostSystemName}",
-        "rhs": "Linux"
-      },
+      "inherits": "linux-base",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release",
-        "BARYGRAD_ENABLE_D3D12": "OFF",
-        "BARYGRAD_BUILD_TESTS": "ON",
-        "BARYGRAD_BUILD_EXAMPLES": "ON"
+        "CMAKE_BUILD_TYPE": "Release"
       }
     },
     {
       "name": "linux-sanitize",
       "displayName": "Linux ASan + UBSan (Ninja, CPU)",
-      "generator": "Ninja",
-      "binaryDir": "${sourceDir}/out/build/${presetName}",
-      "condition": {
-        "type": "equals",
-        "lhs": "${hostSystemName}",
-        "rhs": "Linux"
-      },
+      "inherits": "linux-base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
         "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
-        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
-        "BARYGRAD_ENABLE_D3D12": "OFF",
-        "BARYGRAD_BUILD_TESTS": "ON",
-        "BARYGRAD_BUILD_EXAMPLES": "ON"
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined"
       }
     }
   ],
   "buildPresets": [
     {
-      "name": "windows-msvc-debug",
+      "name": "windows-debug",
       "configurePreset": "windows-msvc",
       "configuration": "Debug"
     },
     {
-      "name": "windows-msvc-release",
+      "name": "windows-release",
       "configurePreset": "windows-msvc",
       "configuration": "Release"
     },
@@ -104,19 +106,25 @@
   ],
   "testPresets": [
     {
-      "name": "windows-msvc-debug",
+      "name": "windows-debug",
       "configurePreset": "windows-msvc",
       "configuration": "Debug",
       "output": {
         "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
       }
     },
     {
-      "name": "windows-msvc-release",
+      "name": "windows-release",
       "configurePreset": "windows-msvc",
       "configuration": "Release",
       "output": {
         "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
       }
     },
     {
@@ -124,6 +132,9 @@
       "configurePreset": "linux-debug",
       "output": {
         "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
       }
     },
     {
@@ -131,6 +142,9 @@
       "configurePreset": "linux-release",
       "output": {
         "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
       }
     },
     {
@@ -138,6 +152,9 @@
       "configurePreset": "linux-sanitize",
       "output": {
         "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
       }
     }
   ]

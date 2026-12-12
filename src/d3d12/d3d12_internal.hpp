@@ -74,7 +74,7 @@ struct GpuBuffer
 [[nodiscard]] inline Error make_hr_error(std::string_view context, HRESULT hr)
 {
   return Error{
-      ErrorCode::BackendFailure,
+      ErrorCode::DeviceError,
       std::format("{}: HRESULT 0x{:08X}", context, static_cast<uint32_t>(hr))};
 }
 
@@ -272,8 +272,17 @@ struct alignas(16) HlslMat4
 
 [[nodiscard]] inline HlslMat4 to_hlsl_mat4(const Mat4 &in) noexcept
 {
+  // Mat4 is column-major (in[col * 4 + row]). Storing its transpose into HLSL's
+  // default column-major float4x4 yields A = M^T, so mul(float4(p, 1.0f), A) == M * p
+  // and mul(A, dL_dclip) == M^T * dL_dclip.
   HlslMat4 out{};
-  std::memcpy(out.m, in.data(), sizeof(out.m));
+  for (int r = 0; r < 4; ++r)
+  {
+    for (int c = 0; c < 4; ++c)
+    {
+      out.m[r * 4 + c] = in[static_cast<std::size_t>(c * 4 + r)];
+    }
+  }
   return out;
 }
 
