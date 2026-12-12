@@ -167,7 +167,7 @@
       "median_ms": 0.524,
       "mean_ms": 0.532,
       "p95_ms": 0.577,
-      "min_ms": 0.511,
+      "min_ms": 0.483,
       "mpix_per_s": 499.9,
       "samples": 5
     },
@@ -177,11 +177,11 @@
       "width": 1920,
       "height": 1080,
       "triangles": 51200,
-      "median_ms": 3.355,
-      "mean_ms": 3.37,
-      "p95_ms": 3.446,
-      "min_ms": 3.245,
-      "mpix_per_s": 618.0,
+      "median_ms": 3.143,
+      "mean_ms": 3.15,
+      "p95_ms": 3.185,
+      "min_ms": 3.067,
+      "mpix_per_s": 659.8,
       "samples": 5
     }
   ]
