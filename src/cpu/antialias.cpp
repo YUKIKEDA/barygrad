@@ -38,17 +38,19 @@ struct SilhouetteEdgeInfo
     const float ax = scr[va][0], ay = scr[va][1];
     const float bx = scr[vb][0], by = scr[vb][1];
     const float ex = bx - ax, ey = by - ay;
-    const float elen = std::sqrt(ex * ex + ey * ey);
-    if (elen < kEpsSilhouette)
+    const float fp_raw = (px - ax) * ey - (py - ay) * ex;
+    const float fq_raw = (qx - ax) * ey - (qy - ay) * ex;
+    if (fp_raw * fq_raw >= 0.0f)
       return;
 
-    const float fp = ((px - ax) * ey - (py - ay) * ex) / elen;
-    const float fq = ((qx - ax) * ey - (qy - ay) * ex) / elen;
-    if (fp * fq >= 0.0f)
+    const float elen2 = ex * ex + ey * ey;
+    if (elen2 < kEpsSilhouette * kEpsSilhouette)
       return;
-
-    const float mx = 0.5f * (px + qx), my = 0.5f * (py + qy);
-    const float fm = std::fabs(((mx - ax) * ey - (my - ay) * ex) / elen);
+    const float elen = std::sqrt(elen2);
+    const float inv_elen = 1.0f / elen;
+    const float fp = fp_raw * inv_elen;
+    const float fq = fq_raw * inv_elen;
+    const float fm = 0.5f * std::fabs(fp + fq);
 
     if (fm < best_score)
     {

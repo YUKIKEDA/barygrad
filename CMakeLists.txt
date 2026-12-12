@@ -10,6 +10,7 @@ barygrad_configure_compiler_policy()
 option(BARYGRAD_ENABLE_D3D12 "Build Direct3D 12 GPU backend (Windows only)" ${WIN32})
 option(BARYGRAD_BUILD_TESTS "Build GoogleTest suite" ${PROJECT_IS_TOP_LEVEL})
 option(BARYGRAD_BUILD_EXAMPLES "Build example executables" ${PROJECT_IS_TOP_LEVEL})
+option(BARYGRAD_BUILD_BENCHMARKS "Build CPU/D3D12 benchmark executable" ${PROJECT_IS_TOP_LEVEL})
 
 # ── 1. barygrad::cpu (Zero external dependencies, C++23, cross-platform) ────
 add_library(barygrad_cpu STATIC
@@ -107,11 +108,23 @@ install(FILES
   DESTINATION "${CMAKE_INSTALL_DATADIR}/barygrad"
 )
 
-# ── 5. Examples & Tests ─────────────────────────────────────────────────────
+# ── 5. Examples, Benchmarks & Tests ─────────────────────────────────────────
 if(BARYGRAD_BUILD_EXAMPLES)
   add_executable(barygrad_mesh_opt_cpu examples/mesh_opt_cpu.cpp)
   target_link_libraries(barygrad_mesh_opt_cpu PRIVATE barygrad::cpu)
   barygrad_apply_target_options(barygrad_mesh_opt_cpu)
+
+  if(BARYGRAD_ENABLE_D3D12)
+    add_executable(barygrad_mesh_opt_d3d12 examples/mesh_opt_d3d12.cpp)
+    target_link_libraries(barygrad_mesh_opt_d3d12 PRIVATE barygrad::barygrad)
+    barygrad_apply_target_options(barygrad_mesh_opt_d3d12)
+  endif()
+endif()
+
+if(BARYGRAD_BUILD_BENCHMARKS)
+  add_executable(barygrad_bench benchmarks/bench_barygrad.cpp)
+  target_link_libraries(barygrad_bench PRIVATE barygrad::barygrad)
+  barygrad_apply_target_options(barygrad_bench)
 endif()
 
 if(BARYGRAD_BUILD_TESTS)

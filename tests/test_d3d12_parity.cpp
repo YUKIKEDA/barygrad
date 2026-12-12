@@ -4,13 +4,30 @@
 
 #ifdef BARYGRAD_HAS_D3D12
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <vector>
 
 namespace
 {
 
 using namespace barygrad;
+
+// Simple perspective projection matrix (column-major) for non-trivial clip_w != 1 tests.
+Mat4 make_perspective_mvp() noexcept
+{
+  // Maps z in [1.0, 5.0] into clip_w > 0 with perspective foreshortening.
+  // Column-major: m[col * 4 + row]
+  Mat4 m{};
+  m[0] = 1.5f;   // (0,0)
+  m[5] = 1.5f;   // (1,1)
+  m[10] = 0.5f;  // (2,2)
+  m[11] = 1.0f;  // (3,2): clip.w = z + 2.0
+  m[14] = 0.2f;  // (2,3)
+  m[15] = 2.0f;  // (3,3)
+  return m;
+}
 
 TEST(D3D12ParityTest, RasterizeInterpolateAntialiasMatchesCpu)
 {
@@ -69,6 +86,236 @@ TEST(D3D12ParityTest, RasterizeInterpolateAntialiasMatchesCpu)
     EXPECT_NEAR(aa_cpu.data[i], aa_gpu.data[i], 1e-3f);
 }
 
+TEST(D3D12ParityTest, Pix2TriAndPix2DepthMatchesCpu)
+{
+  auto ctx_res = d3d12::Context::create();
+  ASSERT_TRUE(ctx_res.has_value()) << ctx_res.error().message;
+  auto &ctx = *ctx_res;
+
+  const std::vector<float> positions = {
+      -0.5f, -0.4f, 0.3f,
+       0.6f, -0.3f, 0.4f,
+       0.0f,  0.6f, 0.35f};
+  const std::vector<uint32_t> indices = {0, 1, 2};
+  MeshView mesh{positions, indices};
+  Mat4 mvp = identity_mat4();
+  constexpr Resolution res{32, 32};
+
+  ScalarBuffer<uint32_t> tri_cpu, tri_gpu;
+  ScalarBuffer<float> depth_cpu, depth_gpu;
+  ASSERT_TRUE(cpu::pix2tri(mesh, mvp, res, tri_cpu).has_value());
+  auto pt_gpu = d3d12::pix2tri(ctx, mesh, mvp, res, tri_gpu);
+  ASSERT_TRUE(pt_gpu.has_value()) << pt_gpu.error().message;
+
+  ASSERT_TRUE(cpu::pix2depth(mesh, mvp, res, depth_cpu).has_value());
+  auto pd_gpu = d3d12::pix2depth(ctx, mesh, mvp, res, depth_gpu);
+  ASSERT_TRUE(pd_gpu.has_value()) << pd_gpu.error().message;
+
+  int mismatch = 0;
+  for (std::size_t i = 0; i < res.num_pixels(); ++i)
+  {
+    if (tri_cpu.data[i] != tri_gpu.data[i])
+    {
+      ++mismatch;
+      continue;
+    }
+    EXPECT_NEAR(depth_cpu.data[i], depth_gpu.data[i], 1e-4f);
+  }
+  EXPECT_LE(mismatch, 2);
+}
+
+TEST(D3D12ParityTest, TextureForwardAndBackwardMatchesCpu)
+{
+  auto ctx_res = d3d12::Context::create();
+  ASSERT_TRUE(ctx_res.has_value()) << ctx_res.error().message;
+  auto &ctx = *ctx_res;
+
+  const std::vector<float> positions = {
+      -0.7f, -0.7f, 0.2f,
+       0.7f, -0.7f, 0.2f,
+       0.0f,  0.7f, 0.2f};
+  const std::vector<uint32_t> indices = {0, 1, 2};
+  // Deliberately span slightly beyond [0, 1] to exercise boundary modes.
+  const std::vector<float> uvs = {
+      -0.1f, -0.1f,
+       1.1f,  0.1f,
+       0.5f,  1.1f};
+  MeshView mesh{positions, indices};
+  VertexAttrView uv_attr{uvs, 2};
+  Mat4 mvp = identity_mat4();
+  constexpr Resolution res{32, 32};
+
+  GeometryBuffer geom;
+  ImageBuffer uv_img;
+  ASSERT_TRUE(cpu::rasterize(mesh, mvp, res, geom).has_value());
+  ASSERT_TRUE(cpu::interpolate(mesh, mvp, geom, uv_attr, uv_img).has_value());
+
+  constexpr Resolution tex_res{8, 8};
+  constexpr int C = 3;
+  std::vector<float> tex_data(tex_res.num_pixels() * C);
+  for (int y = 0; y < tex_res.height; ++y)
+  {
+    for (int x = 0; x < tex_res.width; ++x)
+    {
+      const std::size_t idx = (static_cast<std::size_t>(y) * tex_res.width + x) * C;
+      tex_data[idx + 0] = static_cast<float>(x) / 7.0f;
+      tex_data[idx + 1] = static_cast<float>(y) / 7.0f;
+      tex_data[idx + 2] = 0.25f + 0.5f * static_cast<float>((x + y) % 3) / 2.0f;
+    }
+  }
+  TextureView tex{tex_data, tex_res, C};
+
+  const std::vector<TextureBoundaryMode> modes = {
+      TextureBoundaryMode::Clamp,
+      TextureBoundaryMode::Wrap,
+      TextureBoundaryMode::Zero};
+
+  std::vector<float> dL_d_img(res.num_pixels() * C);
+  for (std::size_t i = 0; i < dL_d_img.size(); ++i)
+    dL_d_img[i] = 0.1f * static_cast<float>((i % 7) - 3);
+
+  for (auto mode : modes)
+  {
+    TextureOptions opts{};
+    opts.filter_mode = TextureFilterMode::Bilinear;
+    opts.boundary_mode = mode;
+
+    ImageBuffer out_cpu, out_gpu;
+    ASSERT_TRUE(cpu::texture(tex, uv_img, geom, out_cpu, opts).has_value());
+    auto tf_gpu = d3d12::texture(ctx, tex, uv_img, geom, out_gpu, opts);
+    ASSERT_TRUE(tf_gpu.has_value()) << tf_gpu.error().message;
+
+    ASSERT_EQ(out_cpu.data.size(), out_gpu.data.size());
+    for (std::size_t i = 0; i < out_cpu.data.size(); ++i)
+      EXPECT_NEAR(out_cpu.data[i], out_gpu.data[i], 1e-4f);
+
+    std::vector<float> gtex_cpu(tex_data.size(), 0.0f);
+    std::vector<float> gtex_gpu(tex_data.size(), 0.0f);
+    std::vector<float> guv_cpu(res.num_pixels() * 2, 0.0f);
+    std::vector<float> guv_gpu(res.num_pixels() * 2, 0.0f);
+
+    ASSERT_TRUE(cpu::texture_backward(
+        tex, uv_img, geom, dL_d_img, TextureGradView{gtex_cpu, tex_res, C}, guv_cpu, opts).has_value());
+    auto tb_gpu = d3d12::texture_backward(
+        ctx, tex, uv_img, geom, dL_d_img, TextureGradView{gtex_gpu, tex_res, C}, guv_gpu, opts);
+    ASSERT_TRUE(tb_gpu.has_value()) << tb_gpu.error().message;
+
+    for (std::size_t i = 0; i < gtex_cpu.size(); ++i)
+      EXPECT_NEAR(gtex_cpu[i], gtex_gpu[i], 1e-3f) << "tex grad idx=" << i;
+    for (std::size_t i = 0; i < guv_cpu.size(); ++i)
+      EXPECT_NEAR(guv_cpu[i], guv_gpu[i], 1e-3f) << "uv grad idx=" << i;
+  }
+}
+
+TEST(D3D12ParityTest, InterpolateAndRasterizeBackwardMatchesCpu)
+{
+  auto ctx_res = d3d12::Context::create();
+  ASSERT_TRUE(ctx_res.has_value()) << ctx_res.error().message;
+  auto &ctx = *ctx_res;
+
+  const std::vector<float> positions = {
+      -0.8f, -0.6f, 0.4f,
+       0.9f, -0.5f, 1.1f,
+       0.1f,  0.8f, 0.7f};
+  const std::vector<uint32_t> indices = {0, 1, 2};
+  const std::vector<float> colors = {
+      1.0f, 0.2f, 0.1f,
+      0.1f, 0.9f, 0.3f,
+      0.2f, 0.3f, 1.0f};
+  MeshView mesh{positions, indices};
+  VertexAttrView attr{colors, 3};
+  Mat4 mvp = make_perspective_mvp();
+  constexpr Resolution res{32, 32};
+
+  GeometryBuffer geom;
+  ASSERT_TRUE(cpu::rasterize(mesh, mvp, res, geom).has_value());
+
+  const std::size_t n_pix = res.num_pixels();
+  std::vector<float> dL_d_img(n_pix * 3);
+  std::vector<float> dL_d_depth(n_pix);
+  for (std::size_t i = 0; i < n_pix * 3; ++i)
+    dL_d_img[i] = 0.05f * static_cast<float>((i % 5) - 2);
+  for (std::size_t i = 0; i < n_pix; ++i)
+    dL_d_depth[i] = 0.02f * static_cast<float>((i % 3) - 1);
+
+  std::vector<float> gattr_cpu(colors.size(), 0.0f), gattr_gpu(colors.size(), 0.0f);
+  std::vector<float> guv_cpu(n_pix * 2, 0.0f), guv_gpu(n_pix * 2, 0.0f);
+  std::vector<float> gw_cpu(3, 0.0f), gw_gpu(3, 0.0f);
+
+  ASSERT_TRUE(cpu::interpolate_backward(
+      mesh, mvp, geom, attr, dL_d_img, VertexAttrGradView{gattr_cpu, 3}, guv_cpu, gw_cpu).has_value());
+  auto ib_gpu = d3d12::interpolate_backward(
+      ctx, mesh, mvp, geom, attr, dL_d_img, VertexAttrGradView{gattr_gpu, 3}, guv_gpu, gw_gpu);
+  ASSERT_TRUE(ib_gpu.has_value()) << ib_gpu.error().message;
+
+  for (std::size_t i = 0; i < gattr_cpu.size(); ++i)
+    EXPECT_NEAR(gattr_cpu[i], gattr_gpu[i], 1e-3f) << "attr grad idx=" << i;
+  for (std::size_t i = 0; i < guv_cpu.size(); ++i)
+    EXPECT_NEAR(guv_cpu[i], guv_gpu[i], 1e-4f) << "uv grad idx=" << i;
+  for (std::size_t i = 0; i < gw_cpu.size(); ++i)
+    EXPECT_NEAR(gw_cpu[i], gw_gpu[i], 1e-3f) << "clip_w grad idx=" << i;
+
+  std::vector<float> gpos_cpu(positions.size(), 0.0f);
+  std::vector<float> gpos_gpu(positions.size(), 0.0f);
+
+  RasterizeBackwardInput bwd_in{guv_cpu, dL_d_depth, gw_cpu};
+  ASSERT_TRUE(cpu::rasterize_backward(mesh, mvp, geom, bwd_in, gpos_cpu).has_value());
+  auto rb_gpu = d3d12::rasterize_backward(ctx, mesh, mvp, geom, bwd_in, gpos_gpu);
+  ASSERT_TRUE(rb_gpu.has_value()) << rb_gpu.error().message;
+
+  for (std::size_t i = 0; i < gpos_cpu.size(); ++i)
+  {
+    const float tol = std::max(1e-3f, 2e-3f * std::fabs(gpos_cpu[i]));
+    EXPECT_NEAR(gpos_cpu[i], gpos_gpu[i], tol) << "pos grad idx=" << i;
+  }
+}
+
+TEST(D3D12ParityTest, AntialiasBackwardMatchesCpu)
+{
+  auto ctx_res = d3d12::Context::create();
+  ASSERT_TRUE(ctx_res.has_value()) << ctx_res.error().message;
+  auto &ctx = *ctx_res;
+
+  const std::vector<float> positions = {
+      -0.55f, -0.45f, 0.25f,
+       0.65f, -0.35f, 0.35f,
+       0.05f,  0.65f, 0.30f};
+  const std::vector<uint32_t> indices = {0, 1, 2};
+  const std::vector<float> colors = {
+      1.0f, 0.2f, 0.2f,
+      0.2f, 1.0f, 0.2f,
+      0.2f, 0.2f, 1.0f};
+  MeshView mesh{positions, indices};
+  VertexAttrView attr{colors, 3};
+  Mat4 mvp = identity_mat4();
+  constexpr Resolution res{32, 32};
+
+  GeometryBuffer geom;
+  ImageBuffer img;
+  ASSERT_TRUE(cpu::rasterize(mesh, mvp, res, geom).has_value());
+  ASSERT_TRUE(cpu::interpolate(mesh, mvp, geom, attr, img).has_value());
+
+  const std::size_t n_pix = res.num_pixels();
+  std::vector<float> dL_d_aa(n_pix * 3);
+  for (std::size_t i = 0; i < dL_d_aa.size(); ++i)
+    dL_d_aa[i] = 0.05f * static_cast<float>((i % 7) - 3);
+
+  std::vector<float> gimg_cpu(n_pix * 3, 0.0f), gimg_gpu(n_pix * 3, 0.0f);
+  std::vector<float> gpos_cpu(positions.size(), 0.0f), gpos_gpu(positions.size(), 0.0f);
+
+  ASSERT_TRUE(cpu::antialias_backward(mesh, mvp, geom, img, dL_d_aa, gimg_cpu, gpos_cpu).has_value());
+  auto ab_gpu = d3d12::antialias_backward(ctx, mesh, mvp, geom, img, dL_d_aa, gimg_gpu, gpos_gpu);
+  ASSERT_TRUE(ab_gpu.has_value()) << ab_gpu.error().message;
+
+  for (std::size_t i = 0; i < gimg_cpu.size(); ++i)
+    EXPECT_NEAR(gimg_cpu[i], gimg_gpu[i], 1e-3f) << "aa img grad idx=" << i;
+  for (std::size_t i = 0; i < gpos_cpu.size(); ++i)
+  {
+    const float tol = std::max(1e-3f, 5e-3f * std::fabs(gpos_cpu[i]));
+    EXPECT_NEAR(gpos_cpu[i], gpos_gpu[i], tol) << "aa pos grad idx=" << i;
+  }
+}
+
 TEST(D3D12ParityTest, OptimizerReducesLoss)
 {
   auto ctx_res = d3d12::Context::create();
@@ -110,7 +357,6 @@ TEST(D3D12ParityTest, OptimizerReducesLoss)
   ASSERT_TRUE(loss30.has_value()) << loss30.error().message;
   EXPECT_LT(*loss30, *loss1);
 }
-
 
 } // namespace
 

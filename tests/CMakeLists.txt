@@ -3,7 +3,7 @@ find_package(GTest REQUIRED)
 set(_test_sources
   test_rasterize_cpu.cpp
   test_gradient_check.cpp
-  test_nvdiffrast_compare.cpp
+  test_reference_compare.cpp
   test_texture_and_clip.cpp
 )
 

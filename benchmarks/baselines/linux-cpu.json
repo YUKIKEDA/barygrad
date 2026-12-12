@@ -1,0 +1,97 @@
+{
+  "schema_version": 1,
+  "hardware_concurrency": 2,
+  "benchmarks": [
+    {
+      "name": "cpu/rasterize_256_1k",
+      "backend": "cpu",
+      "width": 256,
+      "height": 256,
+      "triangles": 1152,
+      "median_ms": 0.3469,
+      "mean_ms": 0.3528,
+      "p95_ms": 0.3805,
+      "min_ms": 0.3379,
+      "mpix_per_s": 188.9244,
+      "samples": 15
+    },
+    {
+      "name": "cpu/rasterize_512_10k",
+      "backend": "cpu",
+      "width": 512,
+      "height": 512,
+      "triangles": 10368,
+      "median_ms": 1.7601,
+      "mean_ms": 1.7757,
+      "p95_ms": 2.2992,
+      "min_ms": 1.5827,
+      "mpix_per_s": 148.9397,
+      "samples": 15
+    },
+    {
+      "name": "cpu/interpolate_512_10k",
+      "backend": "cpu",
+      "width": 512,
+      "height": 512,
+      "triangles": 10368,
+      "median_ms": 1.2882,
+      "mean_ms": 1.2853,
+      "p95_ms": 1.3771,
+      "min_ms": 1.2184,
+      "mpix_per_s": 203.491,
+      "samples": 15
+    },
+    {
+      "name": "cpu/texture_512_bilinear",
+      "backend": "cpu",
+      "width": 512,
+      "height": 512,
+      "triangles": 10368,
+      "median_ms": 2.2134,
+      "mean_ms": 2.246,
+      "p95_ms": 2.4111,
+      "min_ms": 2.1622,
+      "mpix_per_s": 118.4363,
+      "samples": 15
+    },
+    {
+      "name": "cpu/antialias_512_10k",
+      "backend": "cpu",
+      "width": 512,
+      "height": 512,
+      "triangles": 10368,
+      "median_ms": 4.0693,
+      "mean_ms": 4.2095,
+      "p95_ms": 5.7138,
+      "min_ms": 3.6798,
+      "mpix_per_s": 64.4203,
+      "samples": 15
+    },
+    {
+      "name": "cpu/backward_256_1k",
+      "backend": "cpu",
+      "width": 256,
+      "height": 256,
+      "triangles": 1152,
+      "median_ms": 3.5858,
+      "mean_ms": 3.6464,
+      "p95_ms": 4.4362,
+      "min_ms": 3.3297,
+      "mpix_per_s": 18.2766,
+      "samples": 15
+    },
+    {
+      "name": "cpu/opt_step_256_1k",
+      "backend": "cpu",
+      "width": 256,
+      "height": 256,
+      "triangles": 1152,
+      "median_ms": 5.3301,
+      "mean_ms": 5.3873,
+      "p95_ms": 5.9667,
+      "min_ms": 4.7906,
+      "mpix_per_s": 12.2955,
+      "samples": 15
+    }
+  ]
+}

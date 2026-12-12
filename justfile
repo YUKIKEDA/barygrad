@@ -16,6 +16,23 @@ test preset="linux-release":
     ctest --preset {{preset}} --output-on-failure
 
 [unix]
+bench preset="linux-release":
+    cmake --build --preset {{preset}} --target barygrad_bench
+    ./out/build/{{preset}}/barygrad_bench --json out/bench-linux-cpu.json
+
+[unix]
+bench-check preset="linux-release" baseline="benchmarks/baselines/linux-cpu.json":
+    cmake --build --preset {{preset}} --target barygrad_bench
+    ./out/build/{{preset}}/barygrad_bench --json out/bench-linux-cpu.json
+    python3 tools/bench/ratchet.py check --input out/bench-linux-cpu.json --baseline {{baseline}}
+
+[unix]
+bench-ratchet preset="linux-release" baseline="benchmarks/baselines/linux-cpu.json":
+    cmake --build --preset {{preset}} --target barygrad_bench
+    ./out/build/{{preset}}/barygrad_bench --json out/bench-linux-cpu.json
+    python3 tools/bench/ratchet.py ratchet --input out/bench-linux-cpu.json --baseline {{baseline}}
+
+[unix]
 gate:
     cmake --preset linux-release
     cmake --build --preset linux-release
@@ -37,11 +54,34 @@ test config="release":
     powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 ctest --preset windows-{{config}} --output-on-failure
 
 [windows]
+bench:
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 cmake --build --preset windows-release --target barygrad_bench
+    .\out\build\windows-msvc\Release\barygrad_bench.exe --json out\bench-windows.json
+
+[windows]
+bench-check baseline="benchmarks/baselines/windows.json":
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 cmake --build --preset windows-release --target barygrad_bench
+    .\out\build\windows-msvc\Release\barygrad_bench.exe --json out\bench-windows.json
+    python tools/bench/ratchet.py check --input out\bench-windows.json --baseline {{baseline}}
+
+[windows]
+bench-ratchet baseline="benchmarks/baselines/windows.json":
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 cmake --build --preset windows-release --target barygrad_bench
+    .\out\build\windows-msvc\Release\barygrad_bench.exe --json out\bench-windows.json
+    python tools/bench/ratchet.py ratchet --input out\bench-windows.json --baseline {{baseline}}
+
+[windows]
 gate:
     powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 cmake --preset windows-msvc
     powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 cmake --build --preset windows-release
     powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 ctest --preset windows-release --output-on-failure
 
+[unix]
+docs-doxygen:
+    mkdir -p out/docs/doxygen
+    doxygen docs/Doxyfile
+
+[windows]
 docs-doxygen:
     New-Item -ItemType Directory -Force -Path out/docs/doxygen | Out-Null
     doxygen docs/Doxyfile
@@ -51,8 +91,8 @@ docs: docs-doxygen
 
 [unix]
 format:
-    find include src tests examples -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 | xargs -0 clang-format -i
+    find include src tests examples benchmarks -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 | xargs -0 clang-format -i
 
 [unix]
 format-check:
-    find include src tests examples -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 | xargs -0 clang-format --dry-run --Werror
+    find include src tests examples benchmarks -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 | xargs -0 clang-format --dry-run --Werror

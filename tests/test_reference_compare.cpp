@@ -1,6 +1,7 @@
 #include <barygrad/barygrad.hpp>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -14,13 +15,13 @@ namespace fs = std::filesystem;
 namespace
 {
 
-constexpr int kNvW = 32;
-constexpr int kNvH = 32;
-constexpr std::size_t kNvPixels = kNvW * kNvH;
+constexpr int kRefW = 32;
+constexpr int kRefH = 32;
+constexpr std::size_t kRefPixels = kRefW * kRefH;
 
 fs::path ref_dir()
 {
-  return fs::path(BARYGRAD_SOURCE_DIR) / "tests" / "data" / "nvdiffrast";
+  return fs::path(BARYGRAD_SOURCE_DIR) / "tests" / "data" / "reference";
 }
 
 std::vector<float> read_floats(const fs::path &path, std::size_t expected)
@@ -34,7 +35,7 @@ std::vector<float> read_floats(const fs::path &path, std::size_t expected)
   return ifs ? buf : std::vector<float>{};
 }
 
-void verify_against_nvdiffrast(
+void verify_against_reference(
     const std::string &scenario,
     const std::vector<float> &pos,
     const std::vector<float> &colors,
@@ -42,16 +43,16 @@ void verify_against_nvdiffrast(
 {
   const auto frame_path = ref_dir() / (scenario + "_ref_frame.bin");
   if (!fs::exists(frame_path))
-    GTEST_SKIP() << "Missing nvdiffrast reference data for " << scenario;
+    GTEST_SKIP() << "Missing reference data for " << scenario;
 
-  const auto ref_frame = read_floats(frame_path, kNvPixels * 3);
-  const auto ref_rast = read_floats(ref_dir() / (scenario + "_ref_rast.bin"), kNvPixels * 4);
+  const auto ref_frame = read_floats(frame_path, kRefPixels * 3);
+  const auto ref_rast = read_floats(ref_dir() / (scenario + "_ref_rast.bin"), kRefPixels * 4);
   const auto ref_grad = read_floats(ref_dir() / (scenario + "_ref_grad.bin"), pos.size());
   ASSERT_FALSE(ref_frame.empty());
   ASSERT_FALSE(ref_rast.empty());
   ASSERT_FALSE(ref_grad.empty());
 
-  const Resolution res{kNvW, kNvH};
+  const Resolution res{kRefW, kRefH};
   const Mat4 mvp = identity_mat4();
   const MeshView mesh{pos, indices};
 
@@ -61,7 +62,7 @@ void verify_against_nvdiffrast(
   ASSERT_TRUE(cpu::interpolate(mesh, mvp, geom, {colors, 3}, img).has_value());
 
   std::size_t matched = 0;
-  for (std::size_t i = 0; i < kNvPixels; ++i)
+  for (std::size_t i = 0; i < kRefPixels; ++i)
   {
     const float dr = std::fabs(img.data[3 * i + 0] - ref_frame[3 * i + 0]);
     const float dg = std::fabs(img.data[3 * i + 1] - ref_frame[3 * i + 1]);
@@ -69,12 +70,12 @@ void verify_against_nvdiffrast(
     if (dr < 1e-4f && dg < 1e-4f && db < 1e-4f)
       ++matched;
   }
-  const float match_ratio = static_cast<float>(matched) / static_cast<float>(kNvPixels);
+  const float match_ratio = static_cast<float>(matched) / static_cast<float>(kRefPixels);
   EXPECT_GE(match_ratio, 0.99f) << "scenario=" << scenario;
 
   // Backward with L = sum(RGB)
-  std::vector<float> dL_d_img(kNvPixels * 3, 1.0f);
-  std::vector<float> dL_d_uv(kNvPixels * 2, 0.0f);
+  std::vector<float> dL_d_img(kRefPixels * 3, 1.0f);
+  std::vector<float> dL_d_uv(kRefPixels * 2, 0.0f);
   std::vector<float> dL_d_clip_w(mesh.num_vertices(), 0.0f);
   std::vector<float> dL_d_pos(pos.size(), 0.0f);
 
@@ -92,7 +93,7 @@ void verify_against_nvdiffrast(
 
 } // namespace
 
-TEST(NvdiffrastCompare, MinimalTriangle)
+TEST(ReferenceCompare, MinimalTriangle)
 {
   const std::vector<float> pos = {
       -0.2f, -0.2f, 0.5f,
@@ -105,10 +106,10 @@ TEST(NvdiffrastCompare, MinimalTriangle)
       0.0f, 0.0f, 1.0f,
   };
   const std::vector<uint32_t> indices = {0, 1, 2};
-  verify_against_nvdiffrast("minimal", pos, colors, indices);
+  verify_against_reference("minimal", pos, colors, indices);
 }
 
-TEST(NvdiffrastCompare, TwoTrianglesOcclusion)
+TEST(ReferenceCompare, TwoTrianglesOcclusion)
 {
   const std::vector<float> pos = {
       -0.3f,  -0.3f,  0.8f,
@@ -127,5 +128,5 @@ TEST(NvdiffrastCompare, TwoTrianglesOcclusion)
       0.2f, 0.2f, 1.0f,
   };
   const std::vector<uint32_t> indices = {0, 1, 2, 3, 4, 5};
-  verify_against_nvdiffrast("two_triangles", pos, colors, indices);
+  verify_against_reference("two_triangles", pos, colors, indices);
 }

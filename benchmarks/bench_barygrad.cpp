@@ -1,0 +1,483 @@
+#include <barygrad/barygrad.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <numeric>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace
+{
+
+using namespace barygrad;
+using Clock = std::chrono::steady_clock;
+
+struct SyntheticScene
+{
+  std::vector<float> positions;
+  std::vector<uint32_t> indices;
+  std::vector<float> colors;
+  std::vector<float> uvs;
+  std::vector<float> tex_data;
+  Resolution tex_res{256, 256};
+  Mat4 mvp = identity_mat4();
+};
+
+// Generates a subdivided grid with (grid_n * grid_n * 2) triangles spanning [-0.85, 0.85]^2.
+SyntheticScene make_grid_scene(int grid_n)
+{
+  SyntheticScene s;
+  const int v_side = grid_n + 1;
+  const std::size_t nv = static_cast<std::size_t>(v_side * v_side);
+  const std::size_t nt = static_cast<std::size_t>(grid_n * grid_n * 2);
+
+  s.positions.resize(nv * 3);
+  s.colors.resize(nv * 3);
+  s.uvs.resize(nv * 2);
+  s.indices.reserve(nt * 3);
+
+  for (int y = 0; y < v_side; ++y)
+  {
+    const float fy = static_cast<float>(y) / static_cast<float>(grid_n);
+    for (int x = 0; x < v_side; ++x)
+    {
+      const float fx = static_cast<float>(x) / static_cast<float>(grid_n);
+      const std::size_t vi = static_cast<std::size_t>(y * v_side + x);
+      const float px = -0.85f + 1.70f * fx;
+      const float py = -0.85f + 1.70f * fy;
+      const float pz = 0.35f + 0.12f * std::sin(fx * 6.283185f) * std::cos(fy * 6.283185f);
+
+      s.positions[3 * vi + 0] = px;
+      s.positions[3 * vi + 1] = py;
+      s.positions[3 * vi + 2] = pz;
+
+      s.colors[3 * vi + 0] = fx;
+      s.colors[3 * vi + 1] = fy;
+      s.colors[3 * vi + 2] = 0.5f * (1.0f - fx + fy);
+
+      s.uvs[2 * vi + 0] = fx;
+      s.uvs[2 * vi + 1] = fy;
+    }
+  }
+
+  for (int y = 0; y < grid_n; ++y)
+  {
+    for (int x = 0; x < grid_n; ++x)
+    {
+      const uint32_t v00 = static_cast<uint32_t>(y * v_side + x);
+      const uint32_t v10 = v00 + 1;
+      const uint32_t v01 = v00 + static_cast<uint32_t>(v_side);
+      const uint32_t v11 = v01 + 1;
+      // CCW winding
+      s.indices.push_back(v00);
+      s.indices.push_back(v10);
+      s.indices.push_back(v11);
+      s.indices.push_back(v00);
+      s.indices.push_back(v11);
+      s.indices.push_back(v01);
+    }
+  }
+
+  // Procedural 256x256 RGB texture
+  s.tex_data.resize(s.tex_res.num_pixels() * 3);
+  for (int y = 0; y < s.tex_res.height; ++y)
+  {
+    for (int x = 0; x < s.tex_res.width; ++x)
+    {
+      const std::size_t idx = (static_cast<std::size_t>(y) * s.tex_res.width + x) * 3;
+      const float u = static_cast<float>(x) / static_cast<float>(s.tex_res.width);
+      const float v = static_cast<float>(y) / static_cast<float>(s.tex_res.height);
+      s.tex_data[idx + 0] = 0.5f + 0.5f * std::sin(u * 12.56637f);
+      s.tex_data[idx + 1] = 0.5f + 0.5f * std::cos(v * 12.56637f);
+      s.tex_data[idx + 2] = 0.25f + 0.5f * ((x ^ y) & 31) / 31.0f;
+    }
+  }
+
+  return s;
+}
+
+struct BenchResult
+{
+  std::string name;
+  std::string backend;
+  int width = 0;
+  int height = 0;
+  std::size_t triangles = 0;
+  double median_ms = 0.0;
+  double mean_ms = 0.0;
+  double p95_ms = 0.0;
+  double min_ms = 0.0;
+  double mpix_per_s = 0.0;
+  int samples = 0;
+};
+
+template <typename Fn>
+BenchResult measure_case(
+    std::string name,
+    std::string backend,
+    Resolution res,
+    std::size_t triangles,
+    int warmup,
+    int samples,
+    int inner_iters,
+    Fn &&fn)
+{
+  for (int i = 0; i < warmup; ++i)
+    fn();
+
+  std::vector<double> times_ms;
+  times_ms.reserve(static_cast<std::size_t>(samples));
+  for (int i = 0; i < samples; ++i)
+  {
+    const auto t0 = Clock::now();
+    fn();
+    const auto t1 = Clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() /
+                      static_cast<double>(inner_iters);
+    times_ms.push_back(ms);
+  }
+
+  std::sort(times_ms.begin(), times_ms.end());
+  const std::size_t n = times_ms.size();
+  const double median = (n % 2 == 1)
+                            ? times_ms[n / 2]
+                            : 0.5 * (times_ms[n / 2 - 1] + times_ms[n / 2]);
+  const double mean = std::accumulate(times_ms.begin(), times_ms.end(), 0.0) / static_cast<double>(n);
+  const std::size_t p95_idx = std::min(n - 1, static_cast<std::size_t>(std::ceil(0.95 * static_cast<double>(n))) - 1);
+  const double p95 = times_ms[p95_idx];
+  const double min_ms = times_ms.front();
+  const double mpix = (median > 0.0)
+                          ? (static_cast<double>(res.num_pixels()) / 1e6) / (median / 1e3)
+                          : 0.0;
+
+  return BenchResult{
+      std::move(name),
+      std::move(backend),
+      res.width,
+      res.height,
+      triangles,
+      median,
+      mean,
+      p95,
+      min_ms,
+      mpix,
+      samples,
+  };
+}
+
+void write_json_report(const std::string &path, const std::vector<BenchResult> &results)
+{
+  std::ofstream ofs(path);
+  if (!ofs)
+  {
+    std::cerr << "Failed to open JSON output path: " << path << "\n";
+    return;
+  }
+
+  ofs << "{\n";
+  ofs << "  \"schema_version\": 1,\n";
+  ofs << "  \"hardware_concurrency\": " << std::thread::hardware_concurrency() << ",\n";
+  ofs << "  \"benchmarks\": [\n";
+  for (std::size_t i = 0; i < results.size(); ++i)
+  {
+    const auto &r = results[i];
+    ofs << "    {\n";
+    ofs << "      \"name\": \"" << r.name << "\",\n";
+    ofs << "      \"backend\": \"" << r.backend << "\",\n";
+    ofs << "      \"width\": " << r.width << ",\n";
+    ofs << "      \"height\": " << r.height << ",\n";
+    ofs << "      \"triangles\": " << r.triangles << ",\n";
+    ofs << std::fixed << std::setprecision(4);
+    ofs << "      \"median_ms\": " << r.median_ms << ",\n";
+    ofs << "      \"mean_ms\": " << r.mean_ms << ",\n";
+    ofs << "      \"p95_ms\": " << r.p95_ms << ",\n";
+    ofs << "      \"min_ms\": " << r.min_ms << ",\n";
+    ofs << "      \"mpix_per_s\": " << r.mpix_per_s << ",\n";
+    ofs << "      \"samples\": " << r.samples << "\n";
+    ofs << "    }" << (i + 1 < results.size() ? "," : "") << "\n";
+  }
+  ofs << "  ]\n";
+  ofs << "}\n";
+}
+
+void print_table(const std::vector<BenchResult> &results)
+{
+  std::cout << std::left << std::setw(34) << "Benchmark"
+            << std::right << std::setw(12) << "Median(ms)"
+            << std::setw(12) << "p95(ms)"
+            << std::setw(12) << "Min(ms)"
+            << std::setw(12) << "Mpix/s"
+            << "\n";
+  std::cout << std::string(82, '-') << "\n";
+  std::cout << std::fixed;
+  for (const auto &r : results)
+  {
+    std::cout << std::left << std::setw(34) << r.name
+              << std::right << std::setprecision(3) << std::setw(12) << r.median_ms
+              << std::setw(12) << r.p95_ms
+              << std::setw(12) << r.min_ms
+              << std::setprecision(1) << std::setw(12) << r.mpix_per_s
+              << "\n";
+  }
+}
+
+} // namespace
+
+int main(int argc, char **argv)
+{
+  std::string json_path;
+  std::string filter;
+  std::string backend = "all";
+  int warmup = 3;
+  int samples = 15;
+
+  for (int i = 1; i < argc; ++i)
+  {
+    const std::string_view arg = argv[i];
+    if (arg == "--json" && i + 1 < argc)
+      json_path = argv[++i];
+    else if (arg == "--filter" && i + 1 < argc)
+      filter = argv[++i];
+    else if (arg == "--backend" && i + 1 < argc)
+      backend = argv[++i];
+    else if (arg == "--warmup" && i + 1 < argc)
+      warmup = std::max(0, std::stoi(argv[++i]));
+    else if (arg == "--samples" && i + 1 < argc)
+      samples = std::max(1, std::stoi(argv[++i]));
+    else if (arg == "--help" || arg == "-h")
+    {
+      std::cout << "Usage: barygrad_bench [--backend all|cpu|d3d12] [--filter substr] "
+                   "[--warmup N] [--samples N] [--json out.json]\n";
+      return 0;
+    }
+  }
+
+  auto should_run = [&](std::string_view name, std::string_view be) -> bool
+  {
+    if (backend != "all" && backend != be)
+      return false;
+    if (!filter.empty() && name.find(filter) == std::string_view::npos)
+      return false;
+    return true;
+  };
+
+  // Scenes: ~1.1k tris (24x24 grid) and ~10.4k tris (72x72 grid)
+  auto scene_1k = make_grid_scene(24);
+  auto scene_10k = make_grid_scene(72);
+
+  constexpr Resolution res_256{256, 256};
+  constexpr Resolution res_512{512, 512};
+
+  std::vector<BenchResult> results;
+
+  // ── CPU Benchmarks ────────────────────────────────────────────────────────
+  if (backend == "all" || backend == "cpu")
+  {
+    const MeshView mesh_1k{scene_1k.positions, scene_1k.indices};
+    const MeshView mesh_10k{scene_10k.positions, scene_10k.indices};
+    const VertexAttrView col_1k{scene_1k.colors, 3};
+    const VertexAttrView col_10k{scene_10k.colors, 3};
+    const VertexAttrView uv_10k{scene_10k.uvs, 2};
+    const TextureView tex_10k{scene_10k.tex_data, scene_10k.tex_res, 3};
+
+    GeometryBuffer geom_256, geom_512;
+    ImageBuffer img_256, img_512, uv_img_512, tex_out_512, aa_256, aa_512;
+
+    (void)cpu::rasterize(mesh_1k, scene_1k.mvp, res_256, geom_256);
+    (void)cpu::interpolate(mesh_1k, scene_1k.mvp, geom_256, col_1k, img_256);
+    (void)cpu::rasterize(mesh_10k, scene_10k.mvp, res_512, geom_512);
+    (void)cpu::interpolate(mesh_10k, scene_10k.mvp, geom_512, col_10k, img_512);
+    (void)cpu::interpolate(mesh_10k, scene_10k.mvp, geom_512, uv_10k, uv_img_512);
+
+    if (should_run("cpu/rasterize_256_1k", "cpu"))
+    {
+      results.push_back(measure_case(
+          "cpu/rasterize_256_1k", "cpu", res_256, mesh_1k.num_triangles(), warmup, samples, 1,
+          [&]() { (void)cpu::rasterize(mesh_1k, scene_1k.mvp, res_256, geom_256); }));
+    }
+
+    if (should_run("cpu/rasterize_512_10k", "cpu"))
+    {
+      results.push_back(measure_case(
+          "cpu/rasterize_512_10k", "cpu", res_512, mesh_10k.num_triangles(), warmup, samples, 1,
+          [&]() { (void)cpu::rasterize(mesh_10k, scene_10k.mvp, res_512, geom_512); }));
+    }
+
+    if (should_run("cpu/interpolate_512_10k", "cpu"))
+    {
+      results.push_back(measure_case(
+          "cpu/interpolate_512_10k", "cpu", res_512, mesh_10k.num_triangles(), warmup, samples, 1,
+          [&]() { (void)cpu::interpolate(mesh_10k, scene_10k.mvp, geom_512, col_10k, img_512); }));
+    }
+
+    if (should_run("cpu/texture_512_bilinear", "cpu"))
+    {
+      TextureOptions opts{};
+      results.push_back(measure_case(
+          "cpu/texture_512_bilinear", "cpu", res_512, mesh_10k.num_triangles(), warmup, samples, 1,
+          [&]() { (void)cpu::texture(tex_10k, uv_img_512, geom_512, tex_out_512, opts); }));
+    }
+
+    if (should_run("cpu/antialias_512_10k", "cpu"))
+    {
+      results.push_back(measure_case(
+          "cpu/antialias_512_10k", "cpu", res_512, mesh_10k.num_triangles(), warmup, samples, 1,
+          [&]() { (void)cpu::antialias(mesh_10k, scene_10k.mvp, geom_512, img_512, aa_512); }));
+    }
+
+    if (should_run("cpu/backward_256_1k", "cpu"))
+    {
+      const std::size_t n_pix = res_256.num_pixels();
+      std::vector<float> dL_d_aa(n_pix * 3, 0.01f);
+      std::vector<float> dL_d_img(n_pix * 3, 0.0f);
+      std::vector<float> dL_d_uv(n_pix * 2, 0.0f);
+      std::vector<float> dL_d_depth(n_pix, 0.01f);
+      std::vector<float> dL_d_w(mesh_1k.num_vertices(), 0.0f);
+      std::vector<float> dL_d_pos(scene_1k.positions.size(), 0.0f);
+
+      results.push_back(measure_case(
+          "cpu/backward_256_1k", "cpu", res_256, mesh_1k.num_triangles(), warmup, samples, 1,
+          [&]()
+          {
+            std::fill(dL_d_uv.begin(), dL_d_uv.end(), 0.0f);
+            std::fill(dL_d_w.begin(), dL_d_w.end(), 0.0f);
+            std::fill(dL_d_pos.begin(), dL_d_pos.end(), 0.0f);
+            (void)cpu::antialias_backward(mesh_1k, scene_1k.mvp, geom_256, img_256, dL_d_aa, dL_d_img, dL_d_pos);
+            (void)cpu::interpolate_backward(mesh_1k, scene_1k.mvp, geom_256, col_1k, dL_d_img, {}, dL_d_uv, dL_d_w);
+            (void)cpu::rasterize_backward(mesh_1k, scene_1k.mvp, geom_256, {dL_d_uv, dL_d_depth, dL_d_w}, dL_d_pos);
+          }));
+    }
+
+    if (should_run("cpu/opt_step_256_1k", "cpu"))
+    {
+      auto pos = scene_1k.positions;
+      const std::size_t n_pix = res_256.num_pixels();
+      std::vector<float> dL_d_aa(n_pix * 3, 0.001f);
+      std::vector<float> dL_d_img(n_pix * 3, 0.0f);
+      std::vector<float> dL_d_uv(n_pix * 2, 0.0f);
+      std::vector<float> dL_d_w(mesh_1k.num_vertices(), 0.0f);
+      std::vector<float> dL_d_pos(pos.size(), 0.0f);
+      Adam adam(pos.size(), {.lr = 1e-4f});
+
+      results.push_back(measure_case(
+          "cpu/opt_step_256_1k", "cpu", res_256, mesh_1k.num_triangles(), warmup, samples, 1,
+          [&]()
+          {
+            const MeshView m{pos, scene_1k.indices};
+            (void)cpu::rasterize(m, scene_1k.mvp, res_256, geom_256);
+            (void)cpu::interpolate(m, scene_1k.mvp, geom_256, col_1k, img_256);
+            (void)cpu::antialias(m, scene_1k.mvp, geom_256, img_256, aa_256);
+            std::fill(dL_d_uv.begin(), dL_d_uv.end(), 0.0f);
+            std::fill(dL_d_w.begin(), dL_d_w.end(), 0.0f);
+            std::fill(dL_d_pos.begin(), dL_d_pos.end(), 0.0f);
+            (void)cpu::antialias_backward(m, scene_1k.mvp, geom_256, img_256, dL_d_aa, dL_d_img, dL_d_pos);
+            (void)cpu::interpolate_backward(m, scene_1k.mvp, geom_256, col_1k, dL_d_img, {}, dL_d_uv, dL_d_w);
+            (void)cpu::rasterize_backward(m, scene_1k.mvp, geom_256, {dL_d_uv, {}, dL_d_w}, dL_d_pos);
+            (void)adam.step(pos, dL_d_pos);
+          }));
+    }
+  }
+
+  // ── D3D12 Benchmarks (Windows only) ───────────────────────────────────────
+#ifdef BARYGRAD_HAS_D3D12
+  if (backend == "all" || backend == "d3d12")
+  {
+    auto ctx_res = d3d12::Context::create();
+    if (!ctx_res)
+    {
+      std::cerr << "Skipping D3D12 benchmarks: " << ctx_res.error().message << "\n";
+    }
+    else
+    {
+      auto &ctx = *ctx_res;
+      const MeshView mesh_1k{scene_1k.positions, scene_1k.indices};
+      const MeshView mesh_10k{scene_10k.positions, scene_10k.indices};
+      const VertexAttrView col_1k{scene_1k.colors, 3};
+      const VertexAttrView col_10k{scene_10k.colors, 3};
+      const VertexAttrView uv_10k{scene_10k.uvs, 2};
+      const TextureView tex_10k{scene_10k.tex_data, scene_10k.tex_res, 3};
+
+      GeometryBuffer geom_512;
+      ImageBuffer img_512, uv_img_512, tex_out_512, aa_512;
+      (void)d3d12::rasterize(ctx, mesh_10k, scene_10k.mvp, res_512, geom_512);
+      (void)d3d12::interpolate(ctx, mesh_10k, scene_10k.mvp, geom_512, col_10k, img_512);
+      (void)d3d12::interpolate(ctx, mesh_10k, scene_10k.mvp, geom_512, uv_10k, uv_img_512);
+
+      if (should_run("d3d12/rasterize_512_10k", "d3d12"))
+      {
+        results.push_back(measure_case(
+            "d3d12/rasterize_512_10k", "d3d12", res_512, mesh_10k.num_triangles(), warmup, samples, 1,
+            [&]() { (void)d3d12::rasterize(ctx, mesh_10k, scene_10k.mvp, res_512, geom_512); }));
+      }
+
+      if (should_run("d3d12/interpolate_512_10k", "d3d12"))
+      {
+        results.push_back(measure_case(
+            "d3d12/interpolate_512_10k", "d3d12", res_512, mesh_10k.num_triangles(), warmup, samples, 1,
+            [&]() { (void)d3d12::interpolate(ctx, mesh_10k, scene_10k.mvp, geom_512, col_10k, img_512); }));
+      }
+
+      if (should_run("d3d12/texture_512_bilinear", "d3d12"))
+      {
+        TextureOptions opts{};
+        results.push_back(measure_case(
+            "d3d12/texture_512_bilinear", "d3d12", res_512, mesh_10k.num_triangles(), warmup, samples, 1,
+            [&]() { (void)d3d12::texture(ctx, tex_10k, uv_img_512, geom_512, tex_out_512, opts); }));
+      }
+
+      if (should_run("d3d12/antialias_512_10k", "d3d12"))
+      {
+        results.push_back(measure_case(
+            "d3d12/antialias_512_10k", "d3d12", res_512, mesh_10k.num_triangles(), warmup, samples, 1,
+            [&]() { (void)d3d12::antialias(ctx, mesh_10k, scene_10k.mvp, geom_512, img_512, aa_512); }));
+      }
+
+      if (should_run("d3d12/opt_iter_256_1k", "d3d12"))
+      {
+        auto opt_res = d3d12::Optimizer::create(ctx, res_256, 3);
+        if (opt_res)
+        {
+          auto &opt = *opt_res;
+          std::vector<float> target(res_256.num_pixels() * 3, 0.5f);
+          (void)opt.set_scene(mesh_1k, col_1k, scene_1k.mvp);
+          (void)opt.set_target_image(target);
+          constexpr int kBatch = 50;
+          results.push_back(measure_case(
+              "d3d12/opt_iter_256_1k", "d3d12", res_256, mesh_1k.num_triangles(), 1, std::max(3, samples / 3), kBatch,
+              [&]() { (void)opt.run(kBatch, 1e-4f); }));
+        }
+      }
+
+      if (should_run("d3d12/opt_iter_512_10k", "d3d12"))
+      {
+        auto opt_res = d3d12::Optimizer::create(ctx, res_512, 3);
+        if (opt_res)
+        {
+          auto &opt = *opt_res;
+          std::vector<float> target(res_512.num_pixels() * 3, 0.5f);
+          (void)opt.set_scene(mesh_10k, col_10k, scene_10k.mvp);
+          (void)opt.set_target_image(target);
+          constexpr int kBatch = 20;
+          results.push_back(measure_case(
+              "d3d12/opt_iter_512_10k", "d3d12", res_512, mesh_10k.num_triangles(), 1, std::max(3, samples / 3), kBatch,
+              [&]() { (void)opt.run(kBatch, 1e-4f); }));
+        }
+      }
+    }
+  }
+#endif
+
+  print_table(results);
+  if (!json_path.empty())
+    write_json_report(json_path, results);
+
+  return 0;
+}

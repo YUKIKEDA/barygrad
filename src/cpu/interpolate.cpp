@@ -51,25 +51,22 @@ Result<void> interpolate(
       const float v = gp.v;
       const float b0 = 1.0f - u - v;
 
-      const float w0 = proj.clip[i0][3];
-      const float w1 = proj.clip[i1][3];
-      const float w2 = proj.clip[i2][3];
+      const float rw0 = b0 / proj.clip[i0][3];
+      const float rw1 = u / proj.clip[i1][3];
+      const float rw2 = v / proj.clip[i2][3];
+      const float w_interp = 1.0f / (rw0 + rw1 + rw2);
+      const float tw0 = rw0 * w_interp;
+      const float tw1 = rw1 * w_interp;
+      const float tw2 = rw2 * w_interp;
 
-      const float inv_w = b0 / w0 + u / w1 + v / w2;
-      const float w_interp = 1.0f / inv_w;
-
-      const std::size_t base0 = static_cast<std::size_t>(i0) * static_cast<std::size_t>(C);
-      const std::size_t base1 = static_cast<std::size_t>(i1) * static_cast<std::size_t>(C);
-      const std::size_t base2 = static_cast<std::size_t>(i2) * static_cast<std::size_t>(C);
-      const std::size_t out_base = idx * static_cast<std::size_t>(C);
+      const float *a0 = vtx_attr.data.data() + static_cast<std::size_t>(i0) * static_cast<std::size_t>(C);
+      const float *a1 = vtx_attr.data.data() + static_cast<std::size_t>(i1) * static_cast<std::size_t>(C);
+      const float *a2 = vtx_attr.data.data() + static_cast<std::size_t>(i2) * static_cast<std::size_t>(C);
+      float *dst = out_image.data.data() + idx * static_cast<std::size_t>(C);
 
       for (int c = 0; c < C; ++c)
       {
-        const float A0 = vtx_attr.data[base0 + static_cast<std::size_t>(c)];
-        const float A1 = vtx_attr.data[base1 + static_cast<std::size_t>(c)];
-        const float A2 = vtx_attr.data[base2 + static_cast<std::size_t>(c)];
-        out_image.data[out_base + static_cast<std::size_t>(c)] =
-            (b0 * A0 / w0 + u * A1 / w1 + v * A2 / w2) * w_interp;
+        dst[c] = tw0 * a0[c] + tw1 * a1[c] + tw2 * a2[c];
       }
     }
   });
