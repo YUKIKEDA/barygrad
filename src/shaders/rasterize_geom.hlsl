@@ -34,7 +34,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
   uint64_t packed = depth_id_buf[idx];
   uint tri_id = (uint)(packed & 0xFFFFFFFFull);
 
-  if (tri_id == 0)
+  if (tri_id == 0 || tri_id > num_triangles)
   {
     GeometryPixel bg;
     bg.u = 0.0f;

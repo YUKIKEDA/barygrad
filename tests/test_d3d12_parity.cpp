@@ -34,7 +34,8 @@ TEST(D3D12ParityTest, RasterizeInterpolateAntialiasMatchesCpu)
 
   GeometryBuffer geom_cpu, geom_gpu;
   ASSERT_TRUE(cpu::rasterize(mesh, mvp, res, geom_cpu).has_value());
-  ASSERT_TRUE(d3d12::rasterize(ctx, mesh, mvp, res, geom_gpu).has_value());
+  auto r_gpu = d3d12::rasterize(ctx, mesh, mvp, res, geom_gpu);
+  ASSERT_TRUE(r_gpu.has_value()) << r_gpu.error().message;
 
   int tri_mismatch = 0;
   for (std::size_t i = 0; i < res.num_pixels(); ++i)
@@ -55,13 +56,15 @@ TEST(D3D12ParityTest, RasterizeInterpolateAntialiasMatchesCpu)
 
   ImageBuffer img_cpu, img_gpu;
   ASSERT_TRUE(cpu::interpolate(mesh, mvp, geom_cpu, attr, img_cpu).has_value());
-  ASSERT_TRUE(d3d12::interpolate(ctx, mesh, mvp, geom_cpu, attr, img_gpu).has_value());
+  auto i_gpu = d3d12::interpolate(ctx, mesh, mvp, geom_cpu, attr, img_gpu);
+  ASSERT_TRUE(i_gpu.has_value()) << i_gpu.error().message;
   for (std::size_t i = 0; i < img_cpu.data.size(); ++i)
     EXPECT_NEAR(img_cpu.data[i], img_gpu.data[i], 1e-4f);
 
   ImageBuffer aa_cpu, aa_gpu;
   ASSERT_TRUE(cpu::antialias(mesh, mvp, geom_cpu, img_cpu, aa_cpu).has_value());
-  ASSERT_TRUE(d3d12::antialias(ctx, mesh, mvp, geom_cpu, img_cpu, aa_gpu).has_value());
+  auto a_gpu = d3d12::antialias(ctx, mesh, mvp, geom_cpu, img_cpu, aa_gpu);
+  ASSERT_TRUE(a_gpu.has_value()) << a_gpu.error().message;
   for (std::size_t i = 0; i < aa_cpu.data.size(); ++i)
     EXPECT_NEAR(aa_cpu.data[i], aa_gpu.data[i], 1e-3f);
 }
@@ -102,9 +105,9 @@ TEST(D3D12ParityTest, OptimizerReducesLoss)
   ASSERT_TRUE(opt.set_target_image(target_aa.data).has_value());
 
   auto loss1 = opt.run(1, 0.02f);
-  ASSERT_TRUE(loss1.has_value());
+  ASSERT_TRUE(loss1.has_value()) << loss1.error().message;
   auto loss30 = opt.run(30, 0.02f);
-  ASSERT_TRUE(loss30.has_value());
+  ASSERT_TRUE(loss30.has_value()) << loss30.error().message;
   EXPECT_LT(*loss30, *loss1);
 }
 

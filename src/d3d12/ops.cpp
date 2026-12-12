@@ -142,7 +142,7 @@ Result<void> rasterize(
   const UINT64 depth_id_bytes = n_pixels * sizeof(uint64_t);
   const UINT64 geom_bytes = n_pixels * sizeof(GeometryPixel);
 
-  std::vector<uint64_t> clear_depth_id(static_cast<std::size_t>(n_pixels), 0xFFFFFFFFFFFFFFFFULL);
+  std::vector<uint64_t> clear_depth_id(static_cast<std::size_t>(n_pixels), 0xFFFFFFFF00000000ULL);
 
   auto up_pos = create_upload_buffer(dev, mesh.positions.data(), pos_bytes);
   auto up_idx = create_upload_buffer(dev, mesh.indices.data(), idx_bytes);

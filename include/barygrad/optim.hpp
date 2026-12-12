@@ -74,7 +74,7 @@ namespace barygrad
         /// @brief 勾配を用いてパラメータを 1 ステップ更新する。
         /// @param[in,out] params 更新対象パラメータ配列（要素数は構築時の `num_params` と一致すること）。
         /// @param[in] grads 対応する勾配配列（要素数は `num_params` 以上）。
-        /// @return 成功時は空の値、サイズ不一致時は @ref Error。
+        /// @return 成功時は空の値、サイズ不一致時は `Error`。
         [[nodiscard]] Result<void> step(std::span<float> params, std::span<const float> grads)
         {
             if (params.size() != m_.size() || grads.size() < m_.size())

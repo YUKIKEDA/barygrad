@@ -183,7 +183,7 @@ Result<Optimizer> Optimizer::create(Context &ctx, Resolution res, int attr_chann
   const UINT64 geom_bytes = n_pixels * sizeof(GeometryPixel);
   const UINT64 uv_bytes = n_pixels * 2 * sizeof(float);
 
-  std::vector<uint64_t> clear_di(static_cast<std::size_t>(n_pixels), 0xFFFFFFFFFFFFFFFFULL);
+  std::vector<uint64_t> clear_di(static_cast<std::size_t>(n_pixels), 0xFFFFFFFF00000000ULL);
   std::vector<float> zero_uv(static_cast<std::size_t>(n_pixels * 2), 0.0f);
   const uint32_t zero_u32 = 0u;
 

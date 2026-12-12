@@ -30,7 +30,7 @@ namespace barygrad::cpu
     /// @param[in] res 出力画像解像度。
     /// @param[out] out_geom 出力ジオメトリバッファ（内部で `res` にリサイズされる）。
     /// @param[in] opts カリング・深度範囲・ニアプレーンクリッピング等の設定。
-    /// @return 成功時は空の値、引数不正時は @ref barygrad::Error。
+    /// @return 成功時は空の値、引数不正時は `barygrad::Error`。
     [[nodiscard]] Result<void> rasterize(
         const MeshView &mesh,
         const Mat4 &mvp,
@@ -47,7 +47,7 @@ namespace barygrad::cpu
     /// @param[in] vtx_attr 補間対象の頂点属性ビュー。
     /// @param[out] out_image 出力マルチチャンネル画像バッファ（内部でリサイズされる）。
     /// @param[in] background_value 背景ピクセルの塗りつぶし値。
-    /// @return 成功時は空の値、サイズ不一致や引数不正時は @ref barygrad::Error。
+    /// @return 成功時は空の値、サイズ不一致や引数不正時は `barygrad::Error`。
     [[nodiscard]] Result<void> interpolate(
         const MeshView &mesh,
         const Mat4 &mvp,
@@ -64,7 +64,7 @@ namespace barygrad::cpu
     /// @param[in] geom 前景・背景マスクとして参照するジオメトリバッファ。
     /// @param[out] out_image サンプリング結果の出力画像バッファ（内部でリサイズされる）。
     /// @param[in] opts フィルタモード・境界アドレッシング・背景値の設定。
-    /// @return 成功時は空の値、解像度やチャンネル数の不一致時は @ref barygrad::Error。
+    /// @return 成功時は空の値、解像度やチャンネル数の不一致時は `barygrad::Error`。
     [[nodiscard]] Result<void> texture(
         const TextureView &tex,
         const ImageBuffer &uv_image,
@@ -81,7 +81,7 @@ namespace barygrad::cpu
     /// @param[in] geom ジオメトリバッファ。
     /// @param[in] image アンチエイリアス適用前の任意チャンネル数画像。
     /// @param[out] out_aa アンチエイリアス適用後の出力画像バッファ。
-    /// @return 成功時は空の値、サイズ不一致や引数不正時は @ref barygrad::Error。
+    /// @return 成功時は空の値、サイズ不一致や引数不正時は `barygrad::Error`。
     [[nodiscard]] Result<void> antialias(
         const MeshView &mesh,
         const Mat4 &mvp,
@@ -99,7 +99,7 @@ namespace barygrad::cpu
     /// @param[in] geom 順伝播時に生成されたジオメトリバッファ。
     /// @param[in] grad_in 上流勾配（`dL_d_uv`, `dL_d_depth`, `dL_d_clip_w` の任意の組み合わせ）。
     /// @param[in,out] dL_d_positions 頂点座標勾配の加算先スパン（要素数は `3 * mesh.num_vertices()`）。
-    /// @return 成功時は空の値、サイズ不一致や引数不正時は @ref barygrad::Error。
+    /// @return 成功時は空の値、サイズ不一致や引数不正時は `barygrad::Error`。
     [[nodiscard]] Result<void> rasterize_backward(
         const MeshView &mesh,
         const Mat4 &mvp,
@@ -118,7 +118,7 @@ namespace barygrad::cpu
     /// @param[in,out] dL_d_vtx_attr 頂点属性勾配の加算先ビュー（不要なら空スパン）。
     /// @param[in,out] dL_d_uv ピクセル重心座標勾配の加算先スパン（要素数は `H * W * 2`、不要なら空スパン）。
     /// @param[in,out] dL_d_clip_w 頂点ごとのクリップ空間 `w` 勾配の加算先スパン（要素数は `num_vertices`、任意）。
-    /// @return 成功時は空の値、サイズ不一致や引数不正時は @ref barygrad::Error。
+    /// @return 成功時は空の値、サイズ不一致や引数不正時は `barygrad::Error`。
     [[nodiscard]] Result<void> interpolate_backward(
         const MeshView &mesh,
         const Mat4 &mvp,
@@ -139,7 +139,7 @@ namespace barygrad::cpu
     /// @param[in,out] dL_d_tex テクセル勾配の加算先ビュー（不要なら空スパン）。
     /// @param[in,out] dL_d_uv_image UV 座標勾配の加算先スパン（要素数は `H * W * 2`、不要なら空スパン）。
     /// @param[in] opts 順伝播時と同一のテクスチャサンプリング設定。
-    /// @return 成功時は空の値、サイズ不一致や引数不正時は @ref barygrad::Error。
+    /// @return 成功時は空の値、サイズ不一致や引数不正時は `barygrad::Error`。
     [[nodiscard]] Result<void> texture_backward(
         const TextureView &tex,
         const ImageBuffer &uv_image,
@@ -159,7 +159,7 @@ namespace barygrad::cpu
     /// @param[in] dL_d_aa アンチエイリアス出力画像に対する上流損失勾配。
     /// @param[in,out] dL_d_image アンチエイリアス前画像に対する勾配出力スパン。
     /// @param[in,out] dL_d_positions シルエットエッジ経由の頂点座標勾配加算先スパン。
-    /// @return 成功時は空の値、サイズ不一致や引数不正時は @ref barygrad::Error。
+    /// @return 成功時は空の値、サイズ不一致や引数不正時は `barygrad::Error`。
     [[nodiscard]] Result<void> antialias_backward(
         const MeshView &mesh,
         const Mat4 &mvp,
@@ -178,7 +178,7 @@ namespace barygrad::cpu
     /// @param[in] res 出力解像度。
     /// @param[out] out_tri_id 出力三角形 ID バッファ。
     /// @param[in] opts ラスタライズ設定。
-    /// @return 成功時は空の値、引数不正時は @ref barygrad::Error。
+    /// @return 成功時は空の値、引数不正時は `barygrad::Error`。
     [[nodiscard]] Result<void> pix2tri(
         const MeshView &mesh,
         const Mat4 &mvp,
@@ -193,7 +193,7 @@ namespace barygrad::cpu
     /// @param[in] res 出力解像度。
     /// @param[out] out_depth 出力深度バッファ。
     /// @param[in] opts ラスタライズ設定。
-    /// @return 成功時は空の値、引数不正時は @ref barygrad::Error。
+    /// @return 成功時は空の値、引数不正時は `barygrad::Error`。
     [[nodiscard]] Result<void> pix2depth(
         const MeshView &mesh,
         const Mat4 &mvp,
@@ -205,7 +205,7 @@ namespace barygrad::cpu
     /// @brief 既存のジオメトリバッファから再ラスタライズなしで三角形 ID マップを抽出する。
     /// @param[in] geom 入力ジオメトリバッファ。
     /// @param[out] out_tri_id 出力三角形 ID バッファ。
-    /// @return 成功時は空の値、バッファ不整合時は @ref barygrad::Error。
+    /// @return 成功時は空の値、バッファ不整合時は `barygrad::Error`。
     [[nodiscard]] Result<void> extract_tri_id(
         const GeometryBuffer &geom,
         ScalarBuffer<uint32_t> &out_tri_id);
@@ -214,7 +214,7 @@ namespace barygrad::cpu
     /// @brief 既存のジオメトリバッファから再ラスタライズなしで NDC 深度マップを抽出する。
     /// @param[in] geom 入力ジオメトリバッファ。
     /// @param[out] out_depth 出力深度バッファ。
-    /// @return 成功時は空の値、バッファ不整合時は @ref barygrad::Error。
+    /// @return 成功時は空の値、バッファ不整合時は `barygrad::Error`。
     [[nodiscard]] Result<void> extract_depth(
         const GeometryBuffer &geom,
         ScalarBuffer<float> &out_depth);

@@ -27,7 +27,7 @@ namespace barygrad::d3d12
     /// @param[in] res 出力画像解像度。
     /// @param[out] out_geom 出力ジオメトリバッファ。
     /// @param[in] opts ラスタライズ設定。
-    /// @return 成功時は空の値、失敗時は @ref barygrad::Error。
+    /// @return 成功時は空の値、失敗時は `barygrad::Error`。
     [[nodiscard]] Result<void> rasterize(
         Context &ctx,
         const MeshView &mesh,
@@ -44,7 +44,7 @@ namespace barygrad::d3d12
     /// @param[in] vtx_attr 補間対象の頂点属性ビュー。
     /// @param[out] out_image 出力画像バッファ。
     /// @param[in] background_value 背景ピクセルの塗りつぶし値。
-    /// @return 成功時は空の値、失敗時は @ref barygrad::Error。
+    /// @return 成功時は空の値、失敗時は `barygrad::Error`。
     [[nodiscard]] Result<void> interpolate(
         Context &ctx,
         const MeshView &mesh,
@@ -61,7 +61,7 @@ namespace barygrad::d3d12
     /// @param[in] geom 前景・背景マスク用ジオメトリバッファ。
     /// @param[out] out_image 出力画像バッファ。
     /// @param[in] opts テクスチャサンプリング設定。
-    /// @return 成功時は空の値、失敗時は @ref barygrad::Error。
+    /// @return 成功時は空の値、失敗時は `barygrad::Error`。
     [[nodiscard]] Result<void> texture(
         Context &ctx,
         const TextureView &tex,
@@ -77,7 +77,7 @@ namespace barygrad::d3d12
     /// @param[in] geom ジオメトリバッファ。
     /// @param[in] image 適用前の入力画像。
     /// @param[out] out_aa 適用後の出力画像バッファ。
-    /// @return 成功時は空の値、失敗時は @ref barygrad::Error。
+    /// @return 成功時は空の値、失敗時は `barygrad::Error`。
     [[nodiscard]] Result<void> antialias(
         Context &ctx,
         const MeshView &mesh,
@@ -95,7 +95,7 @@ namespace barygrad::d3d12
     /// @param[in] geom ジオメトリバッファ。
     /// @param[in] grad_in 上流勾配集合。
     /// @param[in,out] dL_d_positions 頂点座標勾配の加算先スパン。
-    /// @return 成功時は空の値、失敗時は @ref barygrad::Error。
+    /// @return 成功時は空の値、失敗時は `barygrad::Error`。
     [[nodiscard]] Result<void> rasterize_backward(
         Context &ctx,
         const MeshView &mesh,
@@ -114,7 +114,7 @@ namespace barygrad::d3d12
     /// @param[in,out] dL_d_vtx_attr 頂点属性勾配の加算先ビュー。
     /// @param[in,out] dL_d_uv 重心座標勾配の加算先スパン。
     /// @param[in,out] dL_d_clip_w クリップ空間 `w` 勾配の加算先スパン（任意）。
-    /// @return 成功時は空の値、失敗時は @ref barygrad::Error。
+    /// @return 成功時は空の値、失敗時は `barygrad::Error`。
     [[nodiscard]] Result<void> interpolate_backward(
         Context &ctx,
         const MeshView &mesh,
@@ -135,7 +135,7 @@ namespace barygrad::d3d12
     /// @param[in,out] dL_d_tex テクセル勾配の加算先ビュー。
     /// @param[in,out] dL_d_uv_image UV 座標勾配の加算先スパン。
     /// @param[in] opts テクスチャサンプリング設定。
-    /// @return 成功時は空の値、失敗時は @ref barygrad::Error。
+    /// @return 成功時は空の値、失敗時は `barygrad::Error`。
     [[nodiscard]] Result<void> texture_backward(
         Context &ctx,
         const TextureView &tex,
@@ -155,7 +155,7 @@ namespace barygrad::d3d12
     /// @param[in] dL_d_aa アンチエイリアス出力画像に対する上流勾配。
     /// @param[in,out] dL_d_image 入力画像に対する勾配出力スパン。
     /// @param[in,out] dL_d_positions シルエット頂点座標勾配の加算先スパン。
-    /// @return 成功時は空の値、失敗時は @ref barygrad::Error。
+    /// @return 成功時は空の値、失敗時は `barygrad::Error`。
     [[nodiscard]] Result<void> antialias_backward(
         Context &ctx,
         const MeshView &mesh,
@@ -175,7 +175,7 @@ namespace barygrad::d3d12
     /// @param[in] res 出力解像度。
     /// @param[out] out_tri_id 出力三角形 ID バッファ。
     /// @param[in] opts ラスタライズ設定。
-    /// @return 成功時は空の値、失敗時は @ref barygrad::Error。
+    /// @return 成功時は空の値、失敗時は `barygrad::Error`。
     [[nodiscard]] Result<void> pix2tri(
         Context &ctx,
         const MeshView &mesh,
@@ -191,7 +191,7 @@ namespace barygrad::d3d12
     /// @param[in] res 出力解像度。
     /// @param[out] out_depth 出力深度バッファ。
     /// @param[in] opts ラスタライズ設定。
-    /// @return 成功時は空の値、失敗時は @ref barygrad::Error。
+    /// @return 成功時は空の値、失敗時は `barygrad::Error`。
     [[nodiscard]] Result<void> pix2depth(
         Context &ctx,
         const MeshView &mesh,
@@ -203,7 +203,7 @@ namespace barygrad::d3d12
     /// @brief 既存のジオメトリバッファから再ラスタライズなしで三角形 ID マップを抽出する。
     /// @param[in] geom 入力ジオメトリバッファ。
     /// @param[out] out_tri_id 出力三角形 ID バッファ。
-    /// @return 成功時は空の値、失敗時は @ref barygrad::Error。
+    /// @return 成功時は空の値、失敗時は `barygrad::Error`。
     [[nodiscard]] Result<void> extract_tri_id(
         const GeometryBuffer &geom,
         ScalarBuffer<uint32_t> &out_tri_id);
@@ -211,7 +211,7 @@ namespace barygrad::d3d12
     /// @brief 既存のジオメトリバッファから再ラスタライズなしで NDC 深度マップを抽出する。
     /// @param[in] geom 入力ジオメトリバッファ。
     /// @param[out] out_depth 出力深度バッファ。
-    /// @return 成功時は空の値、失敗時は @ref barygrad::Error。
+    /// @return 成功時は空の値、失敗時は `barygrad::Error`。
     [[nodiscard]] Result<void> extract_depth(
         const GeometryBuffer &geom,
         ScalarBuffer<float> &out_depth);

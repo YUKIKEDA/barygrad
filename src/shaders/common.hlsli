@@ -38,7 +38,7 @@ float ordered_uint_to_float(uint u)
 // Eliminates fixed-point GRAD_SCALE overflow and underflow completely.
 void atomicAddFloat(RWStructuredBuffer<uint> buf, uint idx, float value)
 {
-  if (value == 0.0f)
+  if (value == 0.0f || !isfinite(value))
     return;
 
   uint expected = buf[idx];

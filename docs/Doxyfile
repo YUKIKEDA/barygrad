@@ -2,6 +2,7 @@
 # The XML output is consumed by Sphinx through Breathe.
 PROJECT_NAME           = barygrad
 INPUT                  = include/barygrad
+STRIP_FROM_PATH        = include/barygrad
 FILE_PATTERNS          = *.hpp
 RECURSIVE              = YES
 OUTPUT_DIRECTORY       = out/docs/doxygen

@@ -90,7 +90,7 @@ namespace barygrad
     /// @brief ラスタライズ処理の動作を制御するオプション構造体。
     struct RasterizeOptions
     {
-        /// @brief 面カリングモード。既定は @ref CullMode::None。
+        /// @brief 面カリングモード。既定は `CullMode::None`。
         CullMode cull_mode = CullMode::None;
         /// @brief 背景ピクセルに書き込まれる初期深度値。既定は 1.0。
         float clear_depth = 1.0f;
@@ -110,9 +110,9 @@ namespace barygrad
     /// @brief テクスチャサンプリング処理の動作を制御するオプション構造体。
     struct TextureOptions
     {
-        /// @brief 補間フィルタモード。既定は @ref TextureFilterMode::Bilinear。
+        /// @brief 補間フィルタモード。既定は `TextureFilterMode::Bilinear`。
         TextureFilterMode filter_mode = TextureFilterMode::Bilinear;
-        /// @brief 境界アドレッシングモード。既定は @ref TextureBoundaryMode::Clamp。
+        /// @brief 境界アドレッシングモード。既定は `TextureBoundaryMode::Clamp`。
         TextureBoundaryMode boundary_mode = TextureBoundaryMode::Clamp;
         /// @brief 背景ピクセル（`tri_id == 0`）に書き込まれる出力値。
         float background_value = 0.0f;

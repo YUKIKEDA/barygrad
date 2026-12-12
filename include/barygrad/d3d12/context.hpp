@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 /// @file context.hpp
-/// @brief Direct3D 12 デバイスおよびコンピュートパイプライン状態を所有する @ref barygrad::d3d12::Context。
+/// @brief Direct3D 12 デバイスおよびコンピュートパイプライン状態を所有する `barygrad::d3d12::Context`。
 /// @details Windows 環境でビルド時に埋め込まれた DXIL バイトコードから全コンピュート PSO を構築する。
 
 #pragma once
@@ -25,7 +25,7 @@ namespace barygrad::d3d12
     {
     public:
         /// @brief Direct3D 12 実行コンテキストを生成し、全コンピュート PSO を初期化する。
-        /// @return 初期化済み @ref Context、または失敗時は @ref barygrad::Error。
+        /// @return 初期化済み `Context`、または失敗時は `barygrad::Error`。
         [[nodiscard]] static Result<Context> create();
 
         /// @brief 所有する D3D12 リソースおよび同期イベントを解放する。
