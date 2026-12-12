@@ -11,17 +11,12 @@
 #include <cstdint>
 #include <span>
 
-/// @defgroup barygrad_cpu CPU バックエンド演算
-/// @brief クロスプラットフォームかつ外部依存ゼロの CPU 微分可能レンダリング演算群。
-/// @{
-
 /// @brief CPU バックエンド演算を提供する名前空間。
 namespace barygrad::cpu
 {
 
     // ── 1. コアプリミティブ（順伝播） ──────────────────────────────────────────
 
-    /// @ingroup barygrad_cpu
     /// @brief 三角形メッシュをラスタライズし、各ピクセルの重心座標・深度・三角形 ID を出力する。
     /// @details Z バッファによる隠面消去を行い、各ピクセルの最近接三角形を `out_geom` に記録する。
     /// `opts.clip_near_plane` が true の場合はホモジニアス近平面クリッピングを適用する。
@@ -38,7 +33,6 @@ namespace barygrad::cpu
         GeometryBuffer &out_geom,
         const RasterizeOptions &opts = {});
 
-    /// @ingroup barygrad_cpu
     /// @brief 頂点属性（任意チャンネル数 `C`）を透視補正（`1/w`）補間する。
     /// @details 背景ピクセル（`tri_id == 0`）には `background_value` が書き込まれる。
     /// @param[in] mesh 入力三角形メッシュビュー。
@@ -56,7 +50,6 @@ namespace barygrad::cpu
         ImageBuffer &out_image,
         float background_value = 0.0f);
 
-    /// @ingroup barygrad_cpu
     /// @brief ピクセルごとの UV 座標画像を用いて 2D テクスチャを微分可能にサンプリングする。
     /// @details 背景ピクセル（`geom.pixels[i].tri_id == 0`）には `opts.background_value` が書き込まれる。
     /// @param[in] tex 入力 2D テクスチャビュー（`H * W * C`）。
@@ -72,7 +65,6 @@ namespace barygrad::cpu
         ImageBuffer &out_image,
         const TextureOptions &opts = {});
 
-    /// @ingroup barygrad_cpu
     /// @brief シルエット境界に対する解析的アンチエイリアスを適用する。
     /// @details 隣接ピクセル間で三角形 ID が異なるペアからシルエットエッジを検出し、
     /// エッジ交点位置に応じたカバレッジ重みで色を線形ブレンドする。
@@ -91,7 +83,6 @@ namespace barygrad::cpu
 
     // ── 2. コアプリミティブ（逆伝播） ──────────────────────────────────────────
 
-    /// @ingroup barygrad_cpu
     /// @brief 重心座標・深度・クリップ空間 `w` の上流勾配をモデル空間頂点座標へ逆伝播する。
     /// @details `dL_d_positions` に対して勾配を加算（accumulate）する。呼び出し前に必要に応じて 0 初期化すること。
     /// @param[in] mesh 入力三角形メッシュビュー。
@@ -107,7 +98,6 @@ namespace barygrad::cpu
         const RasterizeBackwardInput &grad_in,
         std::span<float> dL_d_positions);
 
-    /// @ingroup barygrad_cpu
     /// @brief 補間画像に対する勾配を頂点属性・重心座標 `(u, v)`・クリップ空間 `w` へ逆伝播する。
     /// @details すべての出力スパンは加算（accumulate）更新される。不要な出力には空スパンを渡せる。
     /// @param[in] mesh 入力三角形メッシュビュー。
@@ -129,7 +119,6 @@ namespace barygrad::cpu
         std::span<float> dL_d_uv,
         std::span<float> dL_d_clip_w = {});
 
-    /// @ingroup barygrad_cpu
     /// @brief テクスチャサンプリング結果の勾配をテクセル配列および UV 座標画像へ逆伝播する。
     /// @details `dL_d_tex` と `dL_d_uv_image` はいずれも加算（accumulate）更新される。
     /// @param[in] tex 順伝播時の 2D テクスチャビュー。
@@ -149,7 +138,6 @@ namespace barygrad::cpu
         std::span<float> dL_d_uv_image,
         const TextureOptions &opts = {});
 
-    /// @ingroup barygrad_cpu
     /// @brief アンチエイリアス画像の勾配を入力画像およびシルエット頂点座標へ逆伝播する。
     /// @details `dL_d_positions` は加算（accumulate）更新される。
     /// @param[in] mesh 入力三角形メッシュビュー。
@@ -171,7 +159,6 @@ namespace barygrad::cpu
 
     // ── 3. pix2tri / pix2depth およびゼロ再ラスタライズ抽出 ────────────────────
 
-    /// @ingroup barygrad_cpu
     /// @brief 各ピクセルの 1 始まり三角形 ID（背景は 0）を直接計算する。
     /// @param[in] mesh 入力三角形メッシュビュー。
     /// @param[in] mvp 列優先 4x4 モデルビュー射影行列。
@@ -186,7 +173,6 @@ namespace barygrad::cpu
         ScalarBuffer<uint32_t> &out_tri_id,
         const RasterizeOptions &opts = {});
 
-    /// @ingroup barygrad_cpu
     /// @brief 各ピクセルの NDC 深度マップ（背景は `opts.clear_depth`）を直接計算する。
     /// @param[in] mesh 入力三角形メッシュビュー。
     /// @param[in] mvp 列優先 4x4 モデルビュー射影行列。
@@ -201,7 +187,6 @@ namespace barygrad::cpu
         ScalarBuffer<float> &out_depth,
         const RasterizeOptions &opts = {});
 
-    /// @ingroup barygrad_cpu
     /// @brief 既存のジオメトリバッファから再ラスタライズなしで三角形 ID マップを抽出する。
     /// @param[in] geom 入力ジオメトリバッファ。
     /// @param[out] out_tri_id 出力三角形 ID バッファ。
@@ -210,7 +195,6 @@ namespace barygrad::cpu
         const GeometryBuffer &geom,
         ScalarBuffer<uint32_t> &out_tri_id);
 
-    /// @ingroup barygrad_cpu
     /// @brief 既存のジオメトリバッファから再ラスタライズなしで NDC 深度マップを抽出する。
     /// @param[in] geom 入力ジオメトリバッファ。
     /// @param[out] out_depth 出力深度バッファ。
@@ -220,5 +204,3 @@ namespace barygrad::cpu
         ScalarBuffer<float> &out_depth);
 
 } // namespace barygrad::cpu
-
-/// @}

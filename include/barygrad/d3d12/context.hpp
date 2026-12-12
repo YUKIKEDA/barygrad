@@ -9,15 +9,10 @@
 
 #include <memory>
 
-/// @defgroup barygrad_d3d12 Direct3D 12 バックエンド
-/// @brief Windows 向け Shader Model 6.6 コンピュートシェーダによる GPU 微分可能レンダリング基盤。
-/// @{
-
 /// @brief Direct3D 12 バックエンドを提供する名前空間。
 namespace barygrad::d3d12
 {
 
-    /// @ingroup barygrad_d3d12
     /// @brief Direct3D 12 デバイス、コマンドキュー、およびコンパイル済みコンピュート PSO を所有する実行コンテキスト。
     /// @details 高性能ハードウェア GPU（Shader Model 6.6 対応）を優先的に選択し、利用できない場合や環境変数
     /// `BARYGRAD_D3D12_WARP=1` が指定された場合は Microsoft WARP ソフトウェアアダプタへ自動フォールバックする。
@@ -56,5 +51,3 @@ namespace barygrad::d3d12
     };
 
 } // namespace barygrad::d3d12
-
-/// @}

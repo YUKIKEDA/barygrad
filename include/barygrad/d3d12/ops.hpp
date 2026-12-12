@@ -12,9 +12,6 @@
 #include <cstdint>
 #include <span>
 
-/// @addtogroup barygrad_d3d12
-/// @{
-
 namespace barygrad::d3d12
 {
 
@@ -217,5 +214,3 @@ namespace barygrad::d3d12
         ScalarBuffer<float> &out_depth);
 
 } // namespace barygrad::d3d12
-
-/// @}

@@ -15,13 +15,9 @@
 #include <string>
 #include <vector>
 
-/// @addtogroup barygrad_d3d12
-/// @{
-
 namespace barygrad::d3d12
 {
 
-    /// @ingroup barygrad_d3d12
     /// @brief D3D12 GPU タイムスタンプクエリで計測した 1 パスあたりの実行時間。
     struct PassTiming
     {
@@ -29,7 +25,6 @@ namespace barygrad::d3d12
         double gpu_ms = 0.0; ///< 1 イテレーションあたりの平均 GPU 実行時間 [ms]。
     };
 
-    /// @ingroup barygrad_d3d12
     /// @brief GPU 完結型の微分可能レンダリング頂点オプティマイザ（バイアス補正付き Adam）。
     /// @details 1 回の @ref run 呼び出しで指定回数分の順伝播・損失計算・逆伝播・Adam 頂点更新を
     /// 単一の D3D12 コマンドリストに記録して実行する。
@@ -110,5 +105,3 @@ namespace barygrad::d3d12
     };
 
 } // namespace barygrad::d3d12
-
-/// @}

@@ -15,14 +15,9 @@
 #include <span>
 #include <vector>
 
-/// @defgroup barygrad_optim 最適化アルゴリズム
-/// @brief バイアス補正付き Adam の設定型とホスト側パラメータ更新器。
-/// @{
-
 namespace barygrad
 {
 
-    /// @ingroup barygrad_optim
     /// @brief Adam オプティマイザのハイパーパラメータ。
     struct AdamOptions
     {
@@ -36,7 +31,6 @@ namespace barygrad
         float eps = 1e-8f;
     };
 
-    /// @ingroup barygrad_optim
     /// @brief CPU 向けバイアス補正付き Adam パラメータ更新器。
     /// @details 頂点座標・頂点属性・テクセル配列など任意の `std::span<float>` に対して
     /// 1 次・2 次モーメントを保持しながら勾配更新を行う。非有限勾配（NaN / Inf）は安全に無視する。
@@ -118,5 +112,3 @@ namespace barygrad
     };
 
 } // namespace barygrad
-
-/// @}

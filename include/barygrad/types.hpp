@@ -14,9 +14,6 @@
 #include <string>
 #include <vector>
 
-/// @addtogroup barygrad_core
-/// @{
-
 namespace barygrad
 {
 
@@ -359,5 +356,3 @@ namespace barygrad
     }
 
 } // namespace barygrad
-
-/// @}
