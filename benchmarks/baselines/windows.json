@@ -8,11 +8,11 @@
       "width": 256,
       "height": 256,
       "triangles": 1152,
-      "median_ms": 0.142,
-      "mean_ms": 0.15,
-      "p95_ms": 0.207,
-      "min_ms": 0.134,
-      "mpix_per_s": 461.5,
+      "median_ms": 0.135,
+      "mean_ms": 0.14,
+      "p95_ms": 0.172,
+      "min_ms": 0.131,
+      "mpix_per_s": 486.2,
       "samples": 15
     },
     {
@@ -151,11 +151,11 @@
       "width": 256,
       "height": 256,
       "triangles": 1152,
-      "median_ms": 0.942,
-      "mean_ms": 0.97,
-      "p95_ms": 1.096,
-      "min_ms": 0.932,
-      "mpix_per_s": 69.5,
+      "median_ms": 0.233,
+      "mean_ms": 0.235,
+      "p95_ms": 0.242,
+      "min_ms": 0.213,
+      "mpix_per_s": 281.5,
       "samples": 5
     },
     {
@@ -164,11 +164,11 @@
       "width": 512,
       "height": 512,
       "triangles": 10368,
-      "median_ms": 1.279,
-      "mean_ms": 1.285,
-      "p95_ms": 1.298,
-      "min_ms": 1.263,
-      "mpix_per_s": 205.0,
+      "median_ms": 0.548,
+      "mean_ms": 0.555,
+      "p95_ms": 0.579,
+      "min_ms": 0.529,
+      "mpix_per_s": 478.7,
       "samples": 5
     },
     {
@@ -177,11 +177,11 @@
       "width": 1920,
       "height": 1080,
       "triangles": 51200,
-      "median_ms": 14.393,
-      "mean_ms": 14.6,
-      "p95_ms": 16.053,
-      "min_ms": 14.203,
-      "mpix_per_s": 144.1,
+      "median_ms": 3.892,
+      "mean_ms": 3.91,
+      "p95_ms": 3.962,
+      "min_ms": 3.836,
+      "mpix_per_s": 532.8,
       "samples": 5
     }
   ]
