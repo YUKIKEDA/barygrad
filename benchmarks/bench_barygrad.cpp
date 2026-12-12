@@ -471,6 +471,26 @@ int main(int argc, char **argv)
               [&]() { (void)opt.run(kBatch, 1e-4f); }));
         }
       }
+
+      if (should_run("d3d12/opt_iter_1080p_50k", "d3d12"))
+      {
+        auto scene_50k = make_grid_scene(160);
+        constexpr Resolution res_1080p{1920, 1080};
+        const MeshView mesh_50k{scene_50k.positions, scene_50k.indices};
+        const VertexAttrView col_50k{scene_50k.colors, 3};
+        auto opt_res = d3d12::Optimizer::create(ctx, res_1080p, 3);
+        if (opt_res)
+        {
+          auto &opt = *opt_res;
+          std::vector<float> target(res_1080p.num_pixels() * 3, 0.5f);
+          (void)opt.set_scene(mesh_50k, col_50k, scene_50k.mvp);
+          (void)opt.set_target_image(target);
+          constexpr int kBatch = 10;
+          results.push_back(measure_case(
+              "d3d12/opt_iter_1080p_50k", "d3d12", res_1080p, mesh_50k.num_triangles(), 1, std::max(3, samples / 3), kBatch,
+              [&]() { (void)opt.run(kBatch, 1e-4f); }));
+        }
+      }
     }
   }
 #endif

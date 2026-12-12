@@ -1,4 +1,5 @@
-// antialias_bwd.hlsl — Analytical silhouette antialiasing backward pass (CAS float atomics, arbitrary channels)
+// antialias_bwd.hlsl — Lock-free image-gradient gather + canonical position-gradient scatter
+// Eliminates both pre-copy of dL_d_aa -> dL_d_image and all CAS atomics on dL_d_image.
 #include "common.hlsli"
 
 cbuffer Constants : register(b0)
@@ -15,8 +16,7 @@ StructuredBuffer<GeometryPixel> geometry_buffer : register(t2);
 StructuredBuffer<float> in_image : register(t3);
 StructuredBuffer<float> dL_d_aa : register(t4);
 
-// dL_d_image_u32 initialized to bit-cast copy of dL_d_aa before dispatch
-RWStructuredBuffer<uint> dL_d_image_u32 : register(u0);
+RWStructuredBuffer<float> dL_d_image : register(u0);
 RWStructuredBuffer<uint> dL_d_positions_u32 : register(u1);
 
 float2 compute_screen_pos(uint vi)
@@ -68,6 +68,11 @@ void try_edge_candidate(
 EdgeInfo find_silhouette_edge(float px, float py, float qx, float qy, uint tri_p, uint tri_q)
 {
   EdgeInfo best;
+  best.va = 0;
+  best.vb = 0;
+  best.f_p = 0.0f;
+  best.f_q = 0.0f;
+  best.edge_len = 0.0f;
   best.valid = 0;
   float best_score = 1e30f;
 
@@ -88,14 +93,16 @@ EdgeInfo find_silhouette_edge(float px, float py, float qx, float qy, uint tri_p
   return best;
 }
 
-void process_pair_bwd(uint idx_p, uint idx_q, float fpx, float fpy, float fqx, float fqy)
+void process_pair_bwd(
+    uint self_base, uint base_lo, uint base_hi,
+    uint tri_lo, uint tri_hi,
+    float lx, float ly, float hx, float hy,
+    bool self_is_lo)
 {
-  uint tri_p = geometry_buffer[idx_p].tri_id;
-  uint tri_q = geometry_buffer[idx_q].tri_id;
-  if (tri_p == tri_q)
+  if (tri_lo == tri_hi)
     return;
 
-  EdgeInfo edge = find_silhouette_edge(fpx, fpy, fqx, fqy, tri_p, tri_q);
+  EdgeInfo edge = find_silhouette_edge(lx, ly, hx, hy, tri_lo, tri_hi);
   if (!edge.valid)
     return;
 
@@ -104,29 +111,29 @@ void process_pair_bwd(uint idx_p, uint idx_q, float fpx, float fpy, float fqx, f
   float alpha_p = max(0.0f, 0.5f - t);
   float alpha_q = max(0.0f, t - 0.5f);
 
-  uint base_p = idx_p * num_channels;
-  uint base_q = idx_q * num_channels;
-
   float dL_d_alpha_p = 0.0f;
   float dL_d_alpha_q = 0.0f;
 
   for (uint c = 0; c < num_channels; ++c)
   {
-    float dLp = dL_d_aa[base_p + c];
-    float dLq = dL_d_aa[base_q + c];
+    float dLp = dL_d_aa[base_lo + c];
+    float dLq = dL_d_aa[base_hi + c];
     float delta = -alpha_p * dLp + alpha_q * dLq;
-    if (delta != 0.0f)
-    {
-      atomicAddFloat(dL_d_image_u32, base_p + c, delta);
-      atomicAddFloat(dL_d_image_u32, base_q + c, -delta);
-    }
+    dL_d_image[self_base + c] += self_is_lo ? delta : -delta;
 
-    float vp = in_image[base_p + c];
-    float vq = in_image[base_q + c];
-    float diff = vq - vp;
-    dL_d_alpha_p += diff * dLp;
-    dL_d_alpha_q += -diff * dLq;
+    if (self_is_lo)
+    {
+      float vp = in_image[base_lo + c];
+      float vq = in_image[base_hi + c];
+      float diff = vq - vp;
+      dL_d_alpha_p += diff * dLp;
+      dL_d_alpha_q += -diff * dLq;
+    }
   }
+
+  // Only the canonical lower pixel emits position gradients for the pair (counted once)
+  if (!self_is_lo)
+    return;
 
   float inv_s2 = 1.0f / (s * s);
   float dL_d_fp = 0.0f, dL_d_fq = 0.0f;
@@ -149,15 +156,15 @@ void process_pair_bwd(uint idx_p, uint idx_q, float fpx, float fpy, float fqx, f
   float inv_L = 1.0f / edge.edge_len;
   float inv_L2 = inv_L * inv_L;
 
-  float dfp_dax = (fpy - sb.y) * inv_L + edge.f_p * ex * inv_L2;
-  float dfp_day = (sb.x - fpx) * inv_L + edge.f_p * ey * inv_L2;
-  float dfp_dbx = (sa.y - fpy) * inv_L - edge.f_p * ex * inv_L2;
-  float dfp_dby = (fpx - sa.x) * inv_L - edge.f_p * ey * inv_L2;
+  float dfp_dax = (ly - sb.y) * inv_L + edge.f_p * ex * inv_L2;
+  float dfp_day = (sb.x - lx) * inv_L + edge.f_p * ey * inv_L2;
+  float dfp_dbx = (sa.y - ly) * inv_L - edge.f_p * ex * inv_L2;
+  float dfp_dby = (lx - sa.x) * inv_L - edge.f_p * ey * inv_L2;
 
-  float dfq_dax = (fqy - sb.y) * inv_L + edge.f_q * ex * inv_L2;
-  float dfq_day = (sb.x - fqx) * inv_L + edge.f_q * ey * inv_L2;
-  float dfq_dbx = (sa.y - fqy) * inv_L - edge.f_q * ex * inv_L2;
-  float dfq_dby = (fqx - sa.x) * inv_L - edge.f_q * ey * inv_L2;
+  float dfq_dax = (hy - sb.y) * inv_L + edge.f_q * ex * inv_L2;
+  float dfq_day = (sb.x - hx) * inv_L + edge.f_q * ey * inv_L2;
+  float dfq_dbx = (sa.y - hy) * inv_L - edge.f_q * ex * inv_L2;
+  float dfq_dby = (hx - sa.x) * inv_L - edge.f_q * ey * inv_L2;
 
   float half_w = 0.5f * (float)resolution.x;
   float half_h = 0.5f * (float)resolution.y;
@@ -193,9 +200,33 @@ void main(uint3 dtid : SV_DispatchThreadID)
   if (px >= resolution.x || py >= resolution.y)
     return;
 
-  uint idx_p = py * resolution.x + px;
+  uint idx = py * resolution.x + px;
+  uint base_p = idx * num_channels;
+  for (uint c = 0; c < num_channels; ++c)
+    dL_d_image[base_p + c] = dL_d_aa[base_p + c];
+
+  uint tri_p = geometry_buffer[idx].tri_id;
+  float fpx = (float)px;
+  float fpy = (float)py;
+
   if (px + 1 < resolution.x)
-    process_pair_bwd(idx_p, idx_p + 1, (float)px, (float)py, (float)(px + 1), (float)py);
+  {
+    uint idx_r = idx + 1;
+    process_pair_bwd(base_p, base_p, idx_r * num_channels, tri_p, geometry_buffer[idx_r].tri_id, fpx, fpy, fpx + 1.0f, fpy, true);
+  }
+  if (px > 0)
+  {
+    uint idx_l = idx - 1;
+    process_pair_bwd(base_p, idx_l * num_channels, base_p, geometry_buffer[idx_l].tri_id, tri_p, fpx - 1.0f, fpy, fpx, fpy, false);
+  }
   if (py + 1 < resolution.y)
-    process_pair_bwd(idx_p, idx_p + resolution.x, (float)px, (float)py, (float)px, (float)(py + 1));
+  {
+    uint idx_d = idx + resolution.x;
+    process_pair_bwd(base_p, base_p, idx_d * num_channels, tri_p, geometry_buffer[idx_d].tri_id, fpx, fpy, fpx, fpy + 1.0f, true);
+  }
+  if (py > 0)
+  {
+    uint idx_u = idx - resolution.x;
+    process_pair_bwd(base_p, idx_u * num_channels, base_p, geometry_buffer[idx_u].tri_id, tri_p, fpx, fpy - 1.0f, fpx, fpy, false);
+  }
 }

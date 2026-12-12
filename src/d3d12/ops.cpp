@@ -450,8 +450,7 @@ Result<void> antialias(
 
   copy_to_default(cmd, *d_pos, *up_pos, pos_bytes);
   copy_to_default(cmd, *d_idx, *up_idx, idx_bytes);
-  // Seed out_aa directly from up_img; geom and in_image are bound directly from UPLOAD heap
-  copy_to_default(cmd, *d_out, *up_img, img_bytes);
+  // Lock-free gather antialias_fwd writes out_aa directly (zero pre-copy needed)
 
   transition(cmd, *d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_idx, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -953,14 +952,11 @@ Result<void> antialias_backward(
 
   auto d_pos = impl->scratch.acquire_default_uav(dev, pos_bytes);
   auto d_idx = impl->scratch.acquire_default_uav(dev, idx_bytes);
-  auto d_geom = impl->scratch.acquire_default_uav(dev, geom_bytes);
-  auto d_img = impl->scratch.acquire_default_uav(dev, img_bytes);
-  auto d_gaa = impl->scratch.acquire_default_uav(dev, img_bytes);
   auto d_gimg = impl->scratch.acquire_default_uav(dev, img_bytes);
   auto d_gpos = impl->scratch.acquire_default_uav(dev, pos_bytes);
 
-  auto rb_gimg = impl->scratch.acquire_readback(dev, img_bytes);
-  auto rb_gpos = impl->scratch.acquire_readback(dev, pos_bytes);
+  auto rb_gimg = write_img ? impl->scratch.acquire_readback(dev, img_bytes) : nullptr;
+  auto rb_gpos = write_pos ? impl->scratch.acquire_readback(dev, pos_bytes) : nullptr;
 
   InterpAaCb cb_data{};
   cb_data.mvp = to_hlsl_mat4(mvp);
@@ -970,7 +966,8 @@ Result<void> antialias_backward(
   auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
 
   if (!up_pos || !up_idx || !up_geom || !up_img || !up_gaa || !up_zpos ||
-      !d_pos || !d_idx || !d_geom || !d_img || !d_gaa || !d_gimg || !d_gpos || !rb_gimg || !rb_gpos || !cb)
+      !d_pos || !d_idx || !d_gimg || !d_gpos ||
+      (write_img && !rb_gimg) || (write_pos && !rb_gpos) || !cb)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 antialias_backward buffers"});
 
   if (auto ok = impl->begin_commands(); !ok)
@@ -979,18 +976,10 @@ Result<void> antialias_backward(
 
   copy_to_default(cmd, *d_pos, *up_pos, pos_bytes);
   copy_to_default(cmd, *d_idx, *up_idx, idx_bytes);
-  copy_to_default(cmd, *d_geom, *up_geom, geom_bytes);
-  copy_to_default(cmd, *d_img, *up_img, img_bytes);
-  copy_to_default(cmd, *d_gaa, *up_gaa, img_bytes);
-  // Pre-seed dL_d_image with dL_d_aa before atomic edge delta accumulation
-  copy_to_default(cmd, *d_gimg, *up_gaa, img_bytes);
   copy_to_default(cmd, *d_gpos, *up_zpos, pos_bytes);
 
   transition(cmd, *d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_idx, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-  transition(cmd, *d_geom, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-  transition(cmd, *d_img, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-  transition(cmd, *d_gaa, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_gimg, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   transition(cmd, *d_gpos, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
@@ -998,9 +987,9 @@ Result<void> antialias_backward(
   cmd->SetComputeRootConstantBufferView(kRootCbv0, cb->gpu_va());
   cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos->gpu_va());
   cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx->gpu_va());
-  cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom->gpu_va());
-  cmd->SetComputeRootShaderResourceView(kRootSrv3, d_img->gpu_va());
-  cmd->SetComputeRootShaderResourceView(kRootSrv4, d_gaa->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv2, up_geom->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv3, up_img->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv4, up_gaa->gpu_va());
   cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_gimg->gpu_va());
   cmd->SetComputeRootUnorderedAccessView(kRootUav1, d_gpos->gpu_va());
   cmd->Dispatch(
@@ -1018,10 +1007,11 @@ Result<void> antialias_backward(
 
   if (write_img)
   {
-    std::vector<uint32_t> tmp(img_elems);
+    std::vector<float> tmp(img_elems);
     if (auto ok = readback_copy(*rb_gimg, tmp.data(), img_bytes); !ok)
       return ok;
-    accumulate_bitcast_u32(tmp, dL_d_image);
+    for (std::size_t i = 0; i < img_elems; ++i)
+      dL_d_image[i] += tmp[i];
   }
   if (write_pos)
   {

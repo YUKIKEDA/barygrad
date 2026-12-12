@@ -14,7 +14,9 @@ function(barygrad_compile_shaders TARGET_NAME OUT_HEADER_DIR)
   set(_shader_list
     rasterize_depth_id
     rasterize_geom
+    rasterize_geom_interp
     rasterize_bwd
+    interp_raster_bwd
     interpolate_fwd
     interpolate_bwd
     antialias_fwd

@@ -49,7 +49,9 @@ enum class ShaderId : std::size_t
 {
   RasterizeDepthId = 0,
   RasterizeGeom,
+  RasterizeGeomInterp,
   RasterizeBwd,
+  InterpRasterBwd,
   InterpolateFwd,
   InterpolateBwd,
   AntialiasFwd,
