@@ -7,12 +7,15 @@
 // Embedded DXIL bytecodes generated at build time via DXC -Fh
 #include "antialias_bwd_dxil.h"
 #include "antialias_fwd_dxil.h"
-#include "interpolate_bwd_dxil.h"
+#include "antialias_loss_fwd_dxil.h"
 #include "interp_raster_bwd_dxil.h"
+#include "interpolate_bwd_dxil.h"
 #include "interpolate_fwd_dxil.h"
 #include "loss_mse_dxil.h"
+#include "project_vertices_dxil.h"
 #include "rasterize_bwd_dxil.h"
 #include "rasterize_depth_id_dxil.h"
+#include "rasterize_depth_id_proj_dxil.h"
 #include "rasterize_geom_dxil.h"
 #include "rasterize_geom_interp_dxil.h"
 #include "texture_bwd_dxil.h"
@@ -213,7 +216,9 @@ Result<Context> Context::create()
     const char *name;
   };
   const std::array<ShaderEntry, static_cast<std::size_t>(ShaderId::Count)> shaders = {{
+      {ShaderId::ProjectVertices, g_project_vertices_dxil, sizeof(g_project_vertices_dxil), "project_vertices"},
       {ShaderId::RasterizeDepthId, g_rasterize_depth_id_dxil, sizeof(g_rasterize_depth_id_dxil), "rasterize_depth_id"},
+      {ShaderId::RasterizeDepthIdProj, g_rasterize_depth_id_proj_dxil, sizeof(g_rasterize_depth_id_proj_dxil), "rasterize_depth_id_proj"},
       {ShaderId::RasterizeGeom, g_rasterize_geom_dxil, sizeof(g_rasterize_geom_dxil), "rasterize_geom"},
       {ShaderId::RasterizeGeomInterp, g_rasterize_geom_interp_dxil, sizeof(g_rasterize_geom_interp_dxil), "rasterize_geom_interp"},
       {ShaderId::RasterizeBwd, g_rasterize_bwd_dxil, sizeof(g_rasterize_bwd_dxil), "rasterize_bwd"},
@@ -221,6 +226,7 @@ Result<Context> Context::create()
       {ShaderId::InterpolateFwd, g_interpolate_fwd_dxil, sizeof(g_interpolate_fwd_dxil), "interpolate_fwd"},
       {ShaderId::InterpolateBwd, g_interpolate_bwd_dxil, sizeof(g_interpolate_bwd_dxil), "interpolate_bwd"},
       {ShaderId::AntialiasFwd, g_antialias_fwd_dxil, sizeof(g_antialias_fwd_dxil), "antialias_fwd"},
+      {ShaderId::AntialiasLossFwd, g_antialias_loss_fwd_dxil, sizeof(g_antialias_loss_fwd_dxil), "antialias_loss_fwd"},
       {ShaderId::AntialiasBwd, g_antialias_bwd_dxil, sizeof(g_antialias_bwd_dxil), "antialias_bwd"},
       {ShaderId::TextureFwd, g_texture_fwd_dxil, sizeof(g_texture_fwd_dxil), "texture_fwd"},
       {ShaderId::TextureBwd, g_texture_bwd_dxil, sizeof(g_texture_bwd_dxil), "texture_bwd"},

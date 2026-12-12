@@ -47,7 +47,9 @@ inline constexpr UINT kRootParamCount = 10;
 
 enum class ShaderId : std::size_t
 {
-  RasterizeDepthId = 0,
+  ProjectVertices = 0,
+  RasterizeDepthId,
+  RasterizeDepthIdProj,
   RasterizeGeom,
   RasterizeGeomInterp,
   RasterizeBwd,
@@ -55,6 +57,7 @@ enum class ShaderId : std::size_t
   InterpolateFwd,
   InterpolateBwd,
   AntialiasFwd,
+  AntialiasLossFwd,
   AntialiasBwd,
   TextureFwd,
   TextureBwd,

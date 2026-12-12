@@ -10,6 +10,15 @@ struct GeometryPixel
   uint tri_id;
 };
 
+// Pre-projected vertex cache (32 bytes/vertex, fits in L2 cache across all passes)
+struct ProjectedVertex
+{
+  float4 clip;
+  float2 scr;
+  float inv_w;
+  float depth;
+};
+
 static const float kEpsDegen = 1e-7f;
 static const float kEpsSilhouette = 1e-7f;
 

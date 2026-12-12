@@ -1,6 +1,6 @@
-// rasterize_geom_interp.hlsl — Fused RasterizeGeom + InterpolateFwd for Optimizer::run
-// Computes GeometryPixel and perspective-correct interpolated attributes in a single pass,
-// sharing projected clip coordinates (c0, c1, c2) and eliminating a 4 MB geom read + barrier.
+// rasterize_geom_interp.hlsl — Fused RasterizeGeom + InterpolateFwd + self-clearing depth_id_buf
+// Reads pre-projected ProjectedVertex cache (zero MVP multiplies/divides) and resets occupied
+// depth_id_buf slots back to 0xFFFFFFFF00000000ull in place so subsequent iterations need zero clear copies.
 #include "common.hlsli"
 
 cbuffer Constants : register(b0)
@@ -15,18 +15,13 @@ cbuffer Constants : register(b0)
   float _pad;
 };
 
-StructuredBuffer<float> positions : register(t0);
+StructuredBuffer<ProjectedVertex> proj_verts : register(t0);
 StructuredBuffer<uint> indices : register(t1);
-StructuredBuffer<uint64_t> depth_id_buf : register(t2);
-StructuredBuffer<float> vtx_attr : register(t3);
+StructuredBuffer<float> vtx_attr : register(t2);
 
 RWStructuredBuffer<GeometryPixel> geometry_buffer : register(u0);
 RWStructuredBuffer<float> out_image : register(u1);
-
-float3 load_pos(uint vi)
-{
-  return float3(positions[3 * vi + 0], positions[3 * vi + 1], positions[3 * vi + 2]);
-}
+RWStructuredBuffer<uint64_t> depth_id_buf : register(u2);
 
 [numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
@@ -39,8 +34,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
   uint idx = pj * resolution.x + pi;
   uint img_base = idx * num_channels;
   uint64_t packed = depth_id_buf[idx];
-  uint tri_id = (uint)(packed & 0xFFFFFFFFull);
+  if (packed != 0xFFFFFFFF00000000ull)
+    depth_id_buf[idx] = 0xFFFFFFFF00000000ull;
 
+  uint tri_id = (uint)(packed & 0xFFFFFFFFull);
   if (tri_id == 0 || tri_id > num_triangles)
   {
     GeometryPixel bg;
@@ -59,17 +56,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
   uint i1 = indices[3 * tri + 1];
   uint i2 = indices[3 * tri + 2];
 
-  float4 c0 = mul(float4(load_pos(i0), 1.0f), model_view_proj);
-  float4 c1 = mul(float4(load_pos(i1), 1.0f), model_view_proj);
-  float4 c2 = mul(float4(load_pos(i2), 1.0f), model_view_proj);
+  ProjectedVertex p0 = proj_verts[i0];
+  ProjectedVertex p1 = proj_verts[i1];
+  ProjectedVertex p2 = proj_verts[i2];
 
-  float inv_w0 = 1.0f / c0.w;
-  float inv_w1 = 1.0f / c1.w;
-  float inv_w2 = 1.0f / c2.w;
-
-  float2 s0 = ndc_to_screen(c0.xy * inv_w0, resolution);
-  float2 s1 = ndc_to_screen(c1.xy * inv_w1, resolution);
-  float2 s2 = ndc_to_screen(c2.xy * inv_w2, resolution);
+  float2 s0 = p0.scr;
+  float2 s1 = p1.scr;
+  float2 s2 = p2.scr;
 
   float two_a = (s0.x - s1.x) * (s2.y - s1.y) - (s0.y - s1.y) * (s2.x - s1.x);
   float inv_two_a = 1.0f / two_a;
@@ -90,9 +83,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
   geometry_buffer[idx] = gp;
 
   float b0 = 1.0f - u - v;
-  float bw0 = b0 * inv_w0;
-  float uw1 = u * inv_w1;
-  float vw2 = v * inv_w2;
+  float bw0 = b0 * p0.inv_w;
+  float uw1 = u * p1.inv_w;
+  float vw2 = v * p2.inv_w;
   float w_interp = 1.0f / (bw0 + uw1 + vw2);
 
   uint base0 = i0 * num_channels;

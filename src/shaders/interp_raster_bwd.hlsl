@@ -1,6 +1,7 @@
 // interp_raster_bwd.hlsl — Fused InterpolateBwd + RasterizeBwd for Optimizer::run (depth_weight == 0)
-// Uses SM 6.6 wave-coalesced scalarization (WaveReadLaneFirst + WaveActiveSum) to merge
-// per-pixel vertex gradients across lanes hitting the same triangle before issuing global CAS atomics.
+// Reads pre-projected ProjectedVertex cache (zero forward MVP multiplies/divides) and performs
+// SM 6.6 wave-coalesced reduction in clip-gradient space BEFORE the transpose MVP multiply
+// so only WaveIsFirstLane() executes mul(model_view_proj, ...) and global CAS atomics.
 #include "common.hlsli"
 
 cbuffer Constants : register(b0)
@@ -11,18 +12,13 @@ cbuffer Constants : register(b0)
   uint _pad;
 };
 
-StructuredBuffer<float> positions : register(t0);
+StructuredBuffer<ProjectedVertex> proj_verts : register(t0);
 StructuredBuffer<uint> indices : register(t1);
 StructuredBuffer<GeometryPixel> geometry_buffer : register(t2);
 StructuredBuffer<float> vtx_attr : register(t3);
 StructuredBuffer<float> dL_d_image : register(t4);
 
 RWStructuredBuffer<uint> dL_d_positions_u32 : register(u0);
-
-float3 load_pos(uint vi)
-{
-  return float3(positions[3 * vi + 0], positions[3 * vi + 1], positions[3 * vi + 2]);
-}
 
 [numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
@@ -55,13 +51,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
   uint i1 = indices[3 * tri + 1];
   uint i2 = indices[3 * tri + 2];
 
-  float4 c0 = mul(float4(load_pos(i0), 1.0f), model_view_proj);
-  float4 c1 = mul(float4(load_pos(i1), 1.0f), model_view_proj);
-  float4 c2 = mul(float4(load_pos(i2), 1.0f), model_view_proj);
+  ProjectedVertex p0 = proj_verts[i0];
+  ProjectedVertex p1 = proj_verts[i1];
+  ProjectedVertex p2 = proj_verts[i2];
 
-  float inv_w0 = 1.0f / c0.w;
-  float inv_w1 = 1.0f / c1.w;
-  float inv_w2 = 1.0f / c2.w;
+  float inv_w0 = p0.inv_w;
+  float inv_w1 = p1.inv_w;
+  float inv_w2 = p2.inv_w;
 
   float u = gp.u;
   float v = gp.v;
@@ -104,9 +100,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
   if (dL_du == 0.0f && dL_dv == 0.0f)
     return;
 
-  float2 s0 = ndc_to_screen(c0.xy * inv_w0, resolution);
-  float2 s1 = ndc_to_screen(c1.xy * inv_w1, resolution);
-  float2 s2 = ndc_to_screen(c2.xy * inv_w2, resolution);
+  float2 s0 = p0.scr;
+  float2 s1 = p1.scr;
+  float2 s2 = p2.scr;
 
   float two_a = (s0.x - s1.x) * (s2.y - s1.y) - (s0.y - s1.y) * (s2.x - s1.x);
   if (abs(two_a) < kEpsDegen)
@@ -126,9 +122,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
   float half_w = 0.5f * (float)resolution.x;
   float half_h = 0.5f * (float)resolution.y;
 
-  float4 clips[3] = {c0, c1, c2};
+  float4 clips[3] = {p0.clip, p1.clip, p2.clip};
   float inv_ws[3] = {inv_w0, inv_w1, inv_w2};
-  float3 gm[3];
+  float3 dclip[3];
 
   [unroll] for (int k = 0; k < 3; ++k)
   {
@@ -145,28 +141,29 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float inv_cw = inv_ws[k];
     float inv_cw2 = inv_cw * inv_cw;
 
-    float4 dL_dclip = float4(
+    dclip[k] = float3(
         dL_dsx * half_w * inv_cw,
         dL_dsy * half_h * inv_cw,
-        0.0f,
         dL_dsx * half_w * (-cx * inv_cw2) + dL_dsy * half_h * (-cy * inv_cw2));
-
-    gm[k] = mul(model_view_proj, dL_dclip).xyz;
   }
 
-  // Wave-coalesced reduction: all active lanes sharing the same triangle sum
-  // in registers and emit a single atomicAddFloat per vertex component.
+  // Wave-coalesced reduction in clip-gradient space (before transpose MVP multiply):
+  // All active lanes sharing the same triangle sum 3-component clip gradients in registers,
+  // and only the single leader lane performs mul(model_view_proj, ...) + global CAS atomics.
   bool done = false;
   while (!done)
   {
     uint leader_tri = WaveReadLaneFirst(tri);
     if (tri == leader_tri)
     {
-      float3 g0 = WaveActiveSum(gm[0]);
-      float3 g1 = WaveActiveSum(gm[1]);
-      float3 g2 = WaveActiveSum(gm[2]);
+      float3 c0_sum = WaveActiveSum(dclip[0]);
+      float3 c1_sum = WaveActiveSum(dclip[1]);
+      float3 c2_sum = WaveActiveSum(dclip[2]);
       if (WaveIsFirstLane())
       {
+        float3 g0 = mul(model_view_proj, float4(c0_sum.x, c0_sum.y, 0.0f, c0_sum.z)).xyz;
+        float3 g1 = mul(model_view_proj, float4(c1_sum.x, c1_sum.y, 0.0f, c1_sum.z)).xyz;
+        float3 g2 = mul(model_view_proj, float4(c2_sum.x, c2_sum.y, 0.0f, c2_sum.z)).xyz;
         atomicAddFloat(dL_d_positions_u32, 3 * i0 + 0, g0.x);
         atomicAddFloat(dL_d_positions_u32, 3 * i0 + 1, g0.y);
         atomicAddFloat(dL_d_positions_u32, 3 * i0 + 2, g0.z);

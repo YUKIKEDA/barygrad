@@ -12,7 +12,9 @@ function(barygrad_compile_shaders TARGET_NAME OUT_HEADER_DIR)
 
   file(MAKE_DIRECTORY "${OUT_HEADER_DIR}")
   set(_shader_list
+    project_vertices
     rasterize_depth_id
+    rasterize_depth_id_proj
     rasterize_geom
     rasterize_geom_interp
     rasterize_bwd
@@ -20,6 +22,7 @@ function(barygrad_compile_shaders TARGET_NAME OUT_HEADER_DIR)
     interpolate_fwd
     interpolate_bwd
     antialias_fwd
+    antialias_loss_fwd
     antialias_bwd
     texture_fwd
     texture_bwd
