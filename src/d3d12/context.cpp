@@ -30,8 +30,13 @@ namespace
 
 [[nodiscard]] bool env_force_warp() noexcept
 {
-  const char *val = std::getenv("BARYGRAD_D3D12_WARP");
-  return val != nullptr && (std::strcmp(val, "1") == 0 || std::strcmp(val, "true") == 0);
+  char *val = nullptr;
+  std::size_t len = 0;
+  if (_dupenv_s(&val, &len, "BARYGRAD_D3D12_WARP") != 0 || val == nullptr)
+    return false;
+  const bool force = (std::strcmp(val, "1") == 0 || std::strcmp(val, "true") == 0);
+  std::free(val);
+  return force;
 }
 
 [[nodiscard]] Result<ComPtr<ID3D12RootSignature>> create_shared_root_signature(ID3D12Device *device)
@@ -51,8 +56,8 @@ namespace
     params[kRootSrv0 + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
   }
 
-  // u0..u2: UAVs
-  for (UINT i = 0; i < 3; ++i)
+  // u0..u3: UAVs
+  for (UINT i = 0; i < 4; ++i)
   {
     params[kRootUav0 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
     params[kRootUav0 + i].Descriptor = {i, 0, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};

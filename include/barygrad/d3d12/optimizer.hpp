@@ -2,11 +2,12 @@
 /// @file optimizer.hpp
 /// @brief 単一 D3D12 コマンドリスト上で N イテレーションのメッシュ最適化を実行する @ref barygrad::d3d12::Optimizer。
 /// @details イテレーション間の CPU-GPU 同期や PCIe リードバックを排除し、
-/// Rasterize -> Interpolate -> Antialias -> Loss -> Backward -> SGD Update を GPU 内で完結させる。
+/// Rasterize -> Interpolate -> Antialias -> Loss -> Backward -> Adam Update を GPU 内で完結させる。
 
 #pragma once
 
 #include "barygrad/d3d12/context.hpp"
+#include "barygrad/optim.hpp"
 #include "barygrad/types.hpp"
 
 #include <memory>
@@ -19,8 +20,8 @@ namespace barygrad::d3d12
 {
 
     /// @ingroup barygrad_d3d12
-    /// @brief GPU 完結型の微分可能レンダリング頂点オプティマイザ。
-    /// @details 1 回の @ref run 呼び出しで指定回数分の順伝播・損失計算・逆伝播・頂点更新を
+    /// @brief GPU 完結型の微分可能レンダリング頂点オプティマイザ（バイアス補正付き Adam）。
+    /// @details 1 回の @ref run 呼び出しで指定回数分の順伝播・損失計算・逆伝播・Adam 頂点更新を
     /// 単一の D3D12 コマンドリストに記録して実行する。
     class Optimizer
     {
@@ -43,6 +44,14 @@ namespace barygrad::d3d12
 
         Optimizer(const Optimizer &) = delete;
         Optimizer &operator=(const Optimizer &) = delete;
+
+        /// @brief Adam のハイパーパラメータ（`lr`, `beta1`, `beta2`, `eps`）を設定する。
+        /// @param[in] opts Adam ハイパーパラメータ。
+        void set_adam_options(const AdamOptions &opts) noexcept;
+
+        /// @brief Adam の 1 次・2 次モーメントバッファおよびステップカウンタを 0 にリセットする。
+        /// @return 成功時は空の値、失敗時は @ref barygrad::Error。
+        [[nodiscard]] Result<void> reset_state();
 
         /// @brief 最適化対象の初期メッシュ・頂点属性・カメラ行列を GPU バッファへ転送する。
         /// @param[in] mesh 初期メッシュビュー。
@@ -67,11 +76,11 @@ namespace barygrad::d3d12
         /// @return 成功時は空の値、サイズ不一致や転送失敗時は @ref barygrad::Error。
         [[nodiscard]] Result<void> set_target_depth(std::span<const float> target_depth, float depth_weight = 1.0f);
 
-        /// @brief 指定イテレーション数だけ GPU 上で SGD 頂点更新を実行する。
+        /// @brief 指定イテレーション数だけ GPU 上で Adam 頂点更新を実行する。
         /// @param[in] num_iterations 実行する反復回数。
-        /// @param[in] learning_rate SGD 学習率。
+        /// @param[in] learning_rate 学習率（0 以下の場合は @ref AdamOptions::lr を使用）。
         /// @return 最終イテレーションの損失値、または失敗時は @ref barygrad::Error。
-        [[nodiscard]] Result<float> run(int num_iterations, float learning_rate);
+        [[nodiscard]] Result<float> run(int num_iterations, float learning_rate = -1.0f);
 
         /// @brief 最適化後の頂点座標を GPU からホストメモリへ読み戻す。
         /// @param[out] out_positions 読み戻し先スパン（要素数は `3 * num_vertices`）。

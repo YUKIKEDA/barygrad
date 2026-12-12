@@ -210,4 +210,30 @@ TEST(RasterizeClipTest, NearPlaneClippingProducesValidPixels)
   EXPECT_GT(hits_clip, 20);
 }
 
+
+TEST(AdamCpuTest, ConvergesAndMatchesBiasCorrectedStep)
+{
+  std::vector<float> params = {2.0f, -3.0f};
+  Adam adam(params.size(), AdamOptions{0.1f, 0.9f, 0.999f, 1e-8f});
+
+  // Step 1 on f(x, y) = 0.5 * (x^2 + y^2): grad = (2, -3)
+  // Bias-corrected step 1 has m_hat = g, v_hat = g^2 -> delta = -lr * sign(g)
+  ASSERT_TRUE(adam.step(params, std::vector<float>{2.0f, -3.0f}).has_value());
+  EXPECT_EQ(adam.step_count(), 1u);
+  EXPECT_NEAR(params[0], 1.9f, 1e-5f);
+  EXPECT_NEAR(params[1], -2.9f, 1e-5f);
+
+  for (int i = 0; i < 150; ++i)
+  {
+    std::vector<float> grads = {params[0], params[1]};
+    ASSERT_TRUE(adam.step(params, grads).has_value());
+  }
+  EXPECT_NEAR(params[0], 0.0f, 1e-2f);
+  EXPECT_NEAR(params[1], 0.0f, 1e-2f);
+
+  adam.reset();
+  EXPECT_EQ(adam.step_count(), 0u);
+}
+
 } // namespace
+

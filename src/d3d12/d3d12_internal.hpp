@@ -41,7 +41,8 @@ inline constexpr UINT kRootSrv4 = 5;
 inline constexpr UINT kRootUav0 = 6;
 inline constexpr UINT kRootUav1 = 7;
 inline constexpr UINT kRootUav2 = 8;
-inline constexpr UINT kRootParamCount = 9;
+inline constexpr UINT kRootUav3 = 9;
+inline constexpr UINT kRootParamCount = 10;
 
 enum class ShaderId : std::size_t
 {

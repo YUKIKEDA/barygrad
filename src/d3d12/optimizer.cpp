@@ -4,6 +4,7 @@
 
 #include "d3d12/d3d12_internal.hpp"
 
+#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -81,7 +82,11 @@ struct alignas(16) VertexUpdateCb
   uint32_t num_floats;
   float learning_rate;
   uint32_t zero_grad;
-  uint32_t pad;
+  float eps;
+  float beta1;
+  float beta2;
+  float inv_bc1;
+  float inv_bc2;
 };
 
 } // namespace
@@ -97,6 +102,8 @@ struct Optimizer::Impl
   Mat4 mvp{};
   RasterizeOptions opts{};
   float depth_weight = 0.0f;
+  AdamOptions adam_opts{};
+  uint64_t adam_step = 0;
   bool scene_ready = false;
   bool target_ready = false;
 
@@ -117,6 +124,8 @@ struct Optimizer::Impl
   GpuBuffer d_dL_d_attr;
   GpuBuffer d_dL_d_clip_w;
   GpuBuffer d_dL_d_pos;
+  GpuBuffer d_adam_m;
+  GpuBuffer d_adam_v;
   GpuBuffer d_loss_accum;
 
   // Reusable clear upload buffers
@@ -132,6 +141,27 @@ Optimizer::Optimizer(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl
 Optimizer::~Optimizer() = default;
 Optimizer::Optimizer(Optimizer &&) noexcept = default;
 Optimizer &Optimizer::operator=(Optimizer &&) noexcept = default;
+
+void Optimizer::set_adam_options(const AdamOptions &opts) noexcept
+{
+  impl_->adam_opts = opts;
+}
+
+Result<void> Optimizer::reset_state()
+{
+  impl_->adam_step = 0;
+  if (!impl_->scene_ready)
+    return {};
+
+  auto *cimpl = impl_->ctx->impl();
+  const UINT64 pos_bytes = impl_->num_vertices * 3 * sizeof(float);
+  if (auto ok = cimpl->begin_commands(); !ok)
+    return ok;
+  auto *cmd = cimpl->cmd_list.Get();
+  copy_to_default(cmd, impl_->d_adam_m, impl_->up_zero_pos, pos_bytes);
+  copy_to_default(cmd, impl_->d_adam_v, impl_->up_zero_pos, pos_bytes);
+  return cimpl->submit_and_wait();
+}
 
 Result<Optimizer> Optimizer::create(Context &ctx, Resolution res, int attr_channels)
 {
@@ -205,6 +235,7 @@ Result<void> Optimizer::set_scene(
   impl_->num_triangles = mesh.num_triangles();
   impl_->mvp = mvp;
   impl_->opts = opts;
+  impl_->adam_step = 0;
 
   const UINT64 pos_bytes = mesh.positions.size_bytes();
   const UINT64 idx_bytes = mesh.indices.size_bytes();
@@ -222,6 +253,8 @@ Result<void> Optimizer::set_scene(
   auto d_idx = create_default_uav_buffer(dev, idx_bytes);
   auto d_attr = create_default_uav_buffer(dev, attr_bytes);
   auto d_gpos = create_default_uav_buffer(dev, pos_bytes);
+  auto d_adam_m = create_default_uav_buffer(dev, pos_bytes);
+  auto d_adam_v = create_default_uav_buffer(dev, pos_bytes);
   auto d_gattr = create_default_uav_buffer(dev, attr_bytes);
   auto d_gw = create_default_uav_buffer(dev, w_bytes);
   auto up_z_pos = create_upload_buffer(dev, z_pos.data(), pos_bytes);
@@ -229,13 +262,15 @@ Result<void> Optimizer::set_scene(
   auto up_z_w = create_upload_buffer(dev, z_w.data(), w_bytes);
 
   if (!up_pos || !up_idx || !up_attr || !d_pos || !d_idx || !d_attr ||
-      !d_gpos || !d_gattr || !d_gw || !up_z_pos || !up_z_attr || !up_z_w)
+      !d_gpos || !d_adam_m || !d_adam_v || !d_gattr || !d_gw || !up_z_pos || !up_z_attr || !up_z_w)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer scene buffers"});
 
   impl_->d_pos = std::move(*d_pos);
   impl_->d_idx = std::move(*d_idx);
   impl_->d_attr = std::move(*d_attr);
   impl_->d_dL_d_pos = std::move(*d_gpos);
+  impl_->d_adam_m = std::move(*d_adam_m);
+  impl_->d_adam_v = std::move(*d_adam_v);
   impl_->d_dL_d_attr = std::move(*d_gattr);
   impl_->d_dL_d_clip_w = std::move(*d_gw);
   impl_->up_zero_pos = std::move(*up_z_pos);
@@ -249,6 +284,8 @@ Result<void> Optimizer::set_scene(
   copy_to_default(cmd, impl_->d_idx, *up_idx, idx_bytes);
   copy_to_default(cmd, impl_->d_attr, *up_attr, attr_bytes);
   copy_to_default(cmd, impl_->d_dL_d_pos, impl_->up_zero_pos, pos_bytes);
+  copy_to_default(cmd, impl_->d_adam_m, impl_->up_zero_pos, pos_bytes);
+  copy_to_default(cmd, impl_->d_adam_v, impl_->up_zero_pos, pos_bytes);
 
   if (auto ok = cimpl->submit_and_wait(); !ok)
     return ok;
@@ -369,10 +406,25 @@ Result<float> Optimizer::run(int num_iterations, float learning_rate)
   rast_bwd_cb.num_triangles = static_cast<uint32_t>(impl_->num_triangles);
   rast_bwd_cb.flags = 1u | (impl_->depth_weight > 0.0f ? 2u : 0u);
 
-  VertexUpdateCb upd_cb{};
-  upd_cb.num_floats = static_cast<uint32_t>(impl_->num_vertices * 3);
-  upd_cb.learning_rate = learning_rate;
-  upd_cb.zero_grad = 1u;
+  const float effective_lr = (learning_rate > 0.0f) ? learning_rate : impl_->adam_opts.lr;
+
+  // Single 256-byte-aligned CBV ring buffer holding per-iteration Adam bias correction constants
+  constexpr UINT64 kCbStride = 256;
+  std::vector<uint8_t> upd_cb_blob(static_cast<std::size_t>(num_iterations) * kCbStride, 0u);
+  for (int iter = 0; iter < num_iterations; ++iter)
+  {
+    VertexUpdateCb upd{};
+    upd.num_floats = static_cast<uint32_t>(impl_->num_vertices * 3);
+    upd.learning_rate = effective_lr;
+    upd.zero_grad = 1u;
+    upd.eps = impl_->adam_opts.eps;
+    upd.beta1 = impl_->adam_opts.beta1;
+    upd.beta2 = impl_->adam_opts.beta2;
+    const double t = static_cast<double>(impl_->adam_step + static_cast<uint64_t>(iter) + 1u);
+    upd.inv_bc1 = static_cast<float>(1.0 / (1.0 - std::pow(static_cast<double>(upd.beta1), t)));
+    upd.inv_bc2 = static_cast<float>(1.0 / (1.0 - std::pow(static_cast<double>(upd.beta2), t)));
+    std::memcpy(upd_cb_blob.data() + static_cast<std::size_t>(iter) * kCbStride, &upd, sizeof(upd));
+  }
 
   auto cb_depth = create_cbv_buffer(dev, &depth_cb, sizeof(depth_cb));
   auto cb_geom = create_cbv_buffer(dev, &geom_cb, sizeof(geom_cb));
@@ -380,14 +432,14 @@ Result<float> Optimizer::run(int num_iterations, float learning_rate)
   auto cb_aa = create_cbv_buffer(dev, &aa_cb, sizeof(aa_cb));
   auto cb_loss = create_cbv_buffer(dev, &loss_cb, sizeof(loss_cb));
   auto cb_rbwd = create_cbv_buffer(dev, &rast_bwd_cb, sizeof(rast_bwd_cb));
-  auto cb_upd = create_cbv_buffer(dev, &upd_cb, sizeof(upd_cb));
+  auto cb_upd = create_upload_buffer(dev, upd_cb_blob.data(), upd_cb_blob.size());
   auto rb_loss = create_readback_buffer(dev, sizeof(uint32_t));
 
   if (!cb_depth || !cb_geom || !cb_ifwd || !cb_aa || !cb_loss || !cb_rbwd || !cb_upd || !rb_loss)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer CBVs"});
 
   if (auto ok = cimpl->begin_commands(); !ok)
-    return ok;
+    return std::unexpected(ok.error());
   auto *cmd = cimpl->cmd_list.Get();
 
   // Record all N iterations into a single command list (zero per-iteration CPU-GPU sync!)
@@ -518,13 +570,17 @@ Result<float> Optimizer::run(int num_iterations, float learning_rate)
     cmd->SetComputeRootUnorderedAccessView(kRootUav0, impl_->d_dL_d_pos.gpu_va());
     cmd->Dispatch(gx, gy, 1);
 
-    // 10. SGD Vertex Update
+    // 10. SGD / Adam Vertex Update
     uav_barrier(cmd, impl_->d_dL_d_pos.resource.Get());
     transition(cmd, impl_->d_pos, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    transition(cmd, impl_->d_adam_m, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    transition(cmd, impl_->d_adam_v, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     cmd->SetPipelineState(cimpl->pso(ShaderId::VertexUpdate));
-    cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_upd->gpu_va());
+    cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_upd->gpu_va() + static_cast<UINT64>(iter) * kCbStride);
     cmd->SetComputeRootUnorderedAccessView(kRootUav0, impl_->d_pos.gpu_va());
     cmd->SetComputeRootUnorderedAccessView(kRootUav1, impl_->d_dL_d_pos.gpu_va());
+    cmd->SetComputeRootUnorderedAccessView(kRootUav2, impl_->d_adam_m.gpu_va());
+    cmd->SetComputeRootUnorderedAccessView(kRootUav3, impl_->d_adam_v.gpu_va());
     cmd->Dispatch(div_ceil(static_cast<UINT>(impl_->num_vertices * 3), 64), 1, 1);
     uav_barrier(cmd, impl_->d_pos.resource.Get());
   }
@@ -532,6 +588,8 @@ Result<float> Optimizer::run(int num_iterations, float learning_rate)
   copy_to_readback(cmd, *rb_loss, impl_->d_loss_accum, sizeof(uint32_t));
   if (auto ok = cimpl->submit_and_wait(); !ok)
     return std::unexpected(ok.error());
+
+  impl_->adam_step += static_cast<uint64_t>(num_iterations);
 
   uint32_t loss_u32 = 0;
   if (auto ok = readback_copy(*rb_loss, &loss_u32, sizeof(uint32_t)); !ok)

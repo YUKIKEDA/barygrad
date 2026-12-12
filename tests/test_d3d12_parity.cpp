@@ -101,12 +101,13 @@ TEST(D3D12ParityTest, OptimizerReducesLoss)
   ASSERT_TRUE(opt.set_scene(MeshView{init_pos, indices}, VertexAttrView{colors, 3}, mvp).has_value());
   ASSERT_TRUE(opt.set_target_image(target_aa.data).has_value());
 
-  auto loss1 = opt.run(1, 0.05f);
+  auto loss1 = opt.run(1, 0.02f);
   ASSERT_TRUE(loss1.has_value());
-  auto loss30 = opt.run(30, 0.05f);
+  auto loss30 = opt.run(30, 0.02f);
   ASSERT_TRUE(loss30.has_value());
   EXPECT_LT(*loss30, *loss1);
 }
+
 
 } // namespace
 

@@ -1,5 +1,4 @@
 # CompilerPolicy.cmake — Enforces C++23, std::expected, and deterministic FP semantics
-# Modeled after YUKIKEDA/cxxgpr-lite.
 
 include_guard(GLOBAL)
 include(CheckCXXCompilerFlag)
@@ -54,7 +53,6 @@ function(barygrad_apply_target_options TARGET_NAME)
   target_compile_features(${TARGET_NAME} PUBLIC cxx_std_23)
   if(MSVC)
     target_compile_options(${TARGET_NAME} PRIVATE
-      ${BARYGRAD_CXX_STD_FLAG}
       ${BARYGRAD_FP_FLAGS}
       /W4
       /utf-8
