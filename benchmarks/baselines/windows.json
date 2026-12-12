@@ -164,11 +164,24 @@
       "width": 512,
       "height": 512,
       "triangles": 10368,
-      "median_ms": 1.42,
-      "mean_ms": 1.43,
-      "p95_ms": 1.455,
-      "min_ms": 1.4,
-      "mpix_per_s": 184.6,
+      "median_ms": 1.279,
+      "mean_ms": 1.285,
+      "p95_ms": 1.298,
+      "min_ms": 1.263,
+      "mpix_per_s": 205.0,
+      "samples": 5
+    },
+    {
+      "name": "d3d12/opt_iter_1080p_50k",
+      "backend": "d3d12",
+      "width": 1920,
+      "height": 1080,
+      "triangles": 51200,
+      "median_ms": 14.393,
+      "mean_ms": 14.6,
+      "p95_ms": 16.053,
+      "min_ms": 14.203,
+      "mpix_per_s": 144.1,
       "samples": 5
     }
   ]

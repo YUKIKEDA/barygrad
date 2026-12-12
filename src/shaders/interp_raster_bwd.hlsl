@@ -1,6 +1,6 @@
 // interp_raster_bwd.hlsl — Fused InterpolateBwd + RasterizeBwd for Optimizer::run (depth_weight == 0)
-// Keeps (dL_du, dL_dv) in registers, shares clip projections (c0, c1, c2), and eliminates
-// the entire intermediate dL_d_uv buffer write/read and an extra full-screen dispatch + barrier.
+// Uses SM 6.6 wave-coalesced scalarization (WaveReadLaneFirst + WaveActiveSum) to merge
+// per-pixel vertex gradients across lanes hitting the same triangle before issuing global CAS atomics.
 #include "common.hlsli"
 
 cbuffer Constants : register(b0)
@@ -126,9 +126,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
   float half_w = 0.5f * (float)resolution.x;
   float half_h = 0.5f * (float)resolution.y;
 
-  uint vids[3] = {i0, i1, i2};
   float4 clips[3] = {c0, c1, c2};
   float inv_ws[3] = {inv_w0, inv_w1, inv_w2};
+  float3 gm[3];
 
   [unroll] for (int k = 0; k < 3; ++k)
   {
@@ -151,10 +151,33 @@ void main(uint3 dtid : SV_DispatchThreadID)
         0.0f,
         dL_dsx * half_w * (-cx * inv_cw2) + dL_dsy * half_h * (-cy * inv_cw2));
 
-    float4 gm = mul(model_view_proj, dL_dclip);
-    uint vi = vids[k];
-    atomicAddFloat(dL_d_positions_u32, 3 * vi + 0, gm.x);
-    atomicAddFloat(dL_d_positions_u32, 3 * vi + 1, gm.y);
-    atomicAddFloat(dL_d_positions_u32, 3 * vi + 2, gm.z);
+    gm[k] = mul(model_view_proj, dL_dclip).xyz;
+  }
+
+  // Wave-coalesced reduction: all active lanes sharing the same triangle sum
+  // in registers and emit a single atomicAddFloat per vertex component.
+  bool done = false;
+  while (!done)
+  {
+    uint leader_tri = WaveReadLaneFirst(tri);
+    if (tri == leader_tri)
+    {
+      float3 g0 = WaveActiveSum(gm[0]);
+      float3 g1 = WaveActiveSum(gm[1]);
+      float3 g2 = WaveActiveSum(gm[2]);
+      if (WaveIsFirstLane())
+      {
+        atomicAddFloat(dL_d_positions_u32, 3 * i0 + 0, g0.x);
+        atomicAddFloat(dL_d_positions_u32, 3 * i0 + 1, g0.y);
+        atomicAddFloat(dL_d_positions_u32, 3 * i0 + 2, g0.z);
+        atomicAddFloat(dL_d_positions_u32, 3 * i1 + 0, g1.x);
+        atomicAddFloat(dL_d_positions_u32, 3 * i1 + 1, g1.y);
+        atomicAddFloat(dL_d_positions_u32, 3 * i1 + 2, g1.z);
+        atomicAddFloat(dL_d_positions_u32, 3 * i2 + 0, g2.x);
+        atomicAddFloat(dL_d_positions_u32, 3 * i2 + 1, g2.y);
+        atomicAddFloat(dL_d_positions_u32, 3 * i2 + 2, g2.z);
+      }
+      done = true;
+    }
   }
 }

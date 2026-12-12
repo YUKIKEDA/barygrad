@@ -1,5 +1,5 @@
 // antialias_bwd.hlsl — Lock-free image-gradient gather + canonical position-gradient scatter
-// Eliminates both pre-copy of dL_d_aa -> dL_d_image and all CAS atomics on dL_d_image.
+// Uses a 10x10 groupshared tri_id tile so interior pixels exit immediately with 1 LDS read.
 #include "common.hlsli"
 
 cbuffer Constants : register(b0)
@@ -18,6 +18,8 @@ StructuredBuffer<float> dL_d_aa : register(t4);
 
 RWStructuredBuffer<float> dL_d_image : register(u0);
 RWStructuredBuffer<uint> dL_d_positions_u32 : register(u1);
+
+groupshared uint gs_tri[10][10];
 
 float2 compute_screen_pos(uint vi)
 {
@@ -131,7 +133,6 @@ void process_pair_bwd(
     }
   }
 
-  // Only the canonical lower pixel emits position gradients for the pair (counted once)
   if (!self_is_lo)
     return;
 
@@ -194,8 +195,24 @@ void process_pair_bwd(
 }
 
 [numthreads(8, 8, 1)]
-void main(uint3 dtid : SV_DispatchThreadID)
+void main(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
 {
+  int base_x = (int)(gid.x * 8) - 1;
+  int base_y = (int)(gid.y * 8) - 1;
+  uint flat_tid = gtid.y * 8 + gtid.x;
+  for (uint i = flat_tid; i < 100u; i += 64u)
+  {
+    uint lx = i % 10u;
+    uint ly = i / 10u;
+    int gx = base_x + (int)lx;
+    int gy = base_y + (int)ly;
+    uint tid_val = 0u;
+    if (gx >= 0 && gx < (int)resolution.x && gy >= 0 && gy < (int)resolution.y)
+      tid_val = geometry_buffer[(uint)gy * resolution.x + (uint)gx].tri_id;
+    gs_tri[ly][lx] = tid_val;
+  }
+  GroupMemoryBarrierWithGroupSync();
+
   uint px = dtid.x, py = dtid.y;
   if (px >= resolution.x || py >= resolution.y)
     return;
@@ -205,28 +222,26 @@ void main(uint3 dtid : SV_DispatchThreadID)
   for (uint c = 0; c < num_channels; ++c)
     dL_d_image[base_p + c] = dL_d_aa[base_p + c];
 
-  uint tri_p = geometry_buffer[idx].tri_id;
+  uint sx = gtid.x + 1u;
+  uint sy = gtid.y + 1u;
+  uint tri_p = gs_tri[sy][sx];
+  uint tri_r = (px + 1 < resolution.x) ? gs_tri[sy][sx + 1u] : tri_p;
+  uint tri_l = (px > 0) ? gs_tri[sy][sx - 1u] : tri_p;
+  uint tri_d = (py + 1 < resolution.y) ? gs_tri[sy + 1u][sx] : tri_p;
+  uint tri_u = (py > 0) ? gs_tri[sy - 1u][sx] : tri_p;
+
+  if (tri_p == tri_r && tri_p == tri_l && tri_p == tri_d && tri_p == tri_u)
+    return;
+
   float fpx = (float)px;
   float fpy = (float)py;
 
-  if (px + 1 < resolution.x)
-  {
-    uint idx_r = idx + 1;
-    process_pair_bwd(base_p, base_p, idx_r * num_channels, tri_p, geometry_buffer[idx_r].tri_id, fpx, fpy, fpx + 1.0f, fpy, true);
-  }
-  if (px > 0)
-  {
-    uint idx_l = idx - 1;
-    process_pair_bwd(base_p, idx_l * num_channels, base_p, geometry_buffer[idx_l].tri_id, tri_p, fpx - 1.0f, fpy, fpx, fpy, false);
-  }
-  if (py + 1 < resolution.y)
-  {
-    uint idx_d = idx + resolution.x;
-    process_pair_bwd(base_p, base_p, idx_d * num_channels, tri_p, geometry_buffer[idx_d].tri_id, fpx, fpy, fpx, fpy + 1.0f, true);
-  }
-  if (py > 0)
-  {
-    uint idx_u = idx - resolution.x;
-    process_pair_bwd(base_p, idx_u * num_channels, base_p, geometry_buffer[idx_u].tri_id, tri_p, fpx, fpy - 1.0f, fpx, fpy, false);
-  }
+  if (tri_p != tri_r)
+    process_pair_bwd(base_p, base_p, (idx + 1) * num_channels, tri_p, tri_r, fpx, fpy, fpx + 1.0f, fpy, true);
+  if (tri_p != tri_l)
+    process_pair_bwd(base_p, (idx - 1) * num_channels, base_p, tri_l, tri_p, fpx - 1.0f, fpy, fpx, fpy, false);
+  if (tri_p != tri_d)
+    process_pair_bwd(base_p, base_p, (idx + resolution.x) * num_channels, tri_p, tri_d, fpx, fpy, fpx, fpy + 1.0f, true);
+  if (tri_p != tri_u)
+    process_pair_bwd(base_p, (idx - resolution.x) * num_channels, base_p, tri_u, tri_p, fpx, fpy - 1.0f, fpx, fpy, false);
 }
