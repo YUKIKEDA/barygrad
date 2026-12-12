@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: MIT
-param(
-    [Parameter(Position = 0, ValueFromRemainingArguments = $true)]
-    [string[]]$InvocationArgs
-)
+$InvocationArgs = $args
 
 $ErrorActionPreference = 'Stop'
 
@@ -26,6 +23,7 @@ if (-not (Test-Path $vsDevCmd)) {
 }
 
 $savedVcpkg = $env:VCPKG_ROOT
+$savedVenv = $env:VIRTUAL_ENV
 if (-not $savedVcpkg) {
     $vsVcpkg = Join-Path $vsPath 'VC\vcpkg'
     if (Test-Path (Join-Path $vsVcpkg 'scripts\buildsystems\vcpkg.cmake')) {
@@ -54,6 +52,12 @@ if ($savedVcpkg) {
 }
 
 $extraPaths = @()
+if ($savedVenv) {
+    $venvScripts = Join-Path $savedVenv 'Scripts'
+    if (Test-Path $venvScripts) {
+        $extraPaths += $venvScripts
+    }
+}
 $vsNinja = Join-Path $vsPath 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja'
 if (Test-Path $vsNinja) {
     $extraPaths += $vsNinja

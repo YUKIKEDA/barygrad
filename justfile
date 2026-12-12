@@ -109,7 +109,7 @@ format-check:
 
 [unix]
 py-install:
-    python3 -m pip install --no-build-isolation -e ".[dev]"
+    python3 -m pip install --no-build-isolation --editable ".[dev]"
 
 [unix]
 py-test:
@@ -117,7 +117,7 @@ py-test:
 
 [windows]
 py-install:
-    powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 python -m pip install --no-build-isolation -e ".[dev]"
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 python -m pip install --no-build-isolation --editable ".[dev]"
 
 [windows]
 py-test:
