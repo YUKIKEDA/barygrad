@@ -1,5 +1,6 @@
 #include "barygrad/cpu/ops.hpp"
 #include "core/math_internal.hpp"
+#include "core/parallel.hpp"
 
 #include <algorithm>
 #include <array>
@@ -319,12 +320,21 @@ Result<void> rasterize_backward(
 
     if (has_uv || has_depth)
     {
-        for (int pj = 0; pj < res.height; ++pj)
+        const std::size_t n_threads = parallel_num_threads();
+        std::vector<std::vector<Vec4>> tl_clip(n_threads);
+        for (auto &b : tl_clip)
+            b.assign(num_verts, Vec4{0.0f, 0.0f, 0.0f, 0.0f});
+
+        parallel_for_indexed(static_cast<std::size_t>(res.height), [&](std::size_t y_begin, std::size_t y_end, std::size_t tid)
         {
-            const float qy = static_cast<float>(pj);
-            const std::size_t row_off = static_cast<std::size_t>(pj) * static_cast<std::size_t>(res.width);
-            for (int pi = 0; pi < res.width; ++pi)
+            auto &acc = tl_clip[tid];
+            for (std::size_t pj_u = y_begin; pj_u < y_end; ++pj_u)
             {
+                const int pj = static_cast<int>(pj_u);
+                const float qy = static_cast<float>(pj);
+                const std::size_t row_off = pj_u * static_cast<std::size_t>(res.width);
+                for (int pi = 0; pi < res.width; ++pi)
+                {
                 const std::size_t idx = row_off + static_cast<std::size_t>(pi);
                 const GeometryPixel &gp = geom.pixels[idx];
                 if (gp.tri_id == 0)
@@ -367,8 +377,8 @@ Result<void> rasterize_backward(
                             const uint32_t vi = vids[k];
                             const float cw = proj.clip[vi][3];
                             const float cz = proj.clip[vi][2];
-                            dL_dclip_acc[vi][2] += g_d * bary[k] / cw;
-                            dL_dclip_acc[vi][3] += -g_d * bary[k] * cz / (cw * cw);
+                            acc[vi][2] += g_d * bary[k] / cw;
+                            acc[vi][3] += -g_d * bary[k] * cz / (cw * cw);
                         }
                     }
                 }
@@ -412,11 +422,24 @@ Result<void> rasterize_backward(
                     const float cw = proj.clip[vi][3];
                     const float cw2 = cw * cw;
 
-                    dL_dclip_acc[vi][0] += dL_dsx * half_w / cw;
-                    dL_dclip_acc[vi][1] += dL_dsy * half_h / cw;
-                    dL_dclip_acc[vi][3] += dL_dsx * half_w * (-cx / cw2) +
+                    acc[vi][0] += dL_dsx * half_w / cw;
+                    acc[vi][1] += dL_dsy * half_h / cw;
+                    acc[vi][3] += dL_dsx * half_w * (-cx / cw2) +
                                            dL_dsy * half_h * (-cy / cw2);
                 }
+            }
+        }
+        }, 16);
+
+        for (std::size_t t = 0; t < n_threads; ++t)
+        {
+            const auto &acc = tl_clip[t];
+            for (std::size_t vi = 0; vi < num_verts; ++vi)
+            {
+                dL_dclip_acc[vi][0] += acc[vi][0];
+                dL_dclip_acc[vi][1] += acc[vi][1];
+                dL_dclip_acc[vi][2] += acc[vi][2];
+                dL_dclip_acc[vi][3] += acc[vi][3];
             }
         }
     }

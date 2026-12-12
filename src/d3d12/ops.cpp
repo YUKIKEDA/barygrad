@@ -136,6 +136,7 @@ Result<void> rasterize(
 
   auto *impl = ctx.impl();
   auto *dev = impl->device.Get();
+  impl->scratch.reset_cursors();
   const UINT64 pos_bytes = mesh.positions.size_bytes();
   const UINT64 idx_bytes = mesh.indices.size_bytes();
   const UINT64 n_pixels = res.num_pixels();
@@ -144,14 +145,14 @@ Result<void> rasterize(
 
   std::vector<uint64_t> clear_depth_id(static_cast<std::size_t>(n_pixels), 0xFFFFFFFF00000000ULL);
 
-  auto up_pos = create_upload_buffer(dev, mesh.positions.data(), pos_bytes);
-  auto up_idx = create_upload_buffer(dev, mesh.indices.data(), idx_bytes);
-  auto up_clr = create_upload_buffer(dev, clear_depth_id.data(), depth_id_bytes);
-  auto d_pos = create_default_uav_buffer(dev, pos_bytes);
-  auto d_idx = create_default_uav_buffer(dev, idx_bytes);
-  auto d_depth_id = create_default_uav_buffer(dev, depth_id_bytes);
-  auto d_geom = create_default_uav_buffer(dev, geom_bytes);
-  auto rb_geom = create_readback_buffer(dev, geom_bytes);
+  auto up_pos = impl->scratch.acquire_upload(dev, mesh.positions.data(), pos_bytes);
+  auto up_idx = impl->scratch.acquire_upload(dev, mesh.indices.data(), idx_bytes);
+  auto up_clr = impl->scratch.acquire_upload(dev, clear_depth_id.data(), depth_id_bytes);
+  auto d_pos = impl->scratch.acquire_default_uav(dev, pos_bytes);
+  auto d_idx = impl->scratch.acquire_default_uav(dev, idx_bytes);
+  auto d_depth_id = impl->scratch.acquire_default_uav(dev, depth_id_bytes);
+  auto d_geom = impl->scratch.acquire_default_uav(dev, geom_bytes);
+  auto rb_geom = impl->scratch.acquire_readback(dev, geom_bytes);
 
   RasterDepthCb depth_cb{};
   depth_cb.mvp = to_hlsl_mat4(mvp);
@@ -163,7 +164,7 @@ Result<void> rasterize(
   depth_cb.edge_epsilon = opts.edge_epsilon;
   depth_cb.min_depth = opts.min_depth;
   depth_cb.max_depth = opts.max_depth;
-  auto cb_depth = create_cbv_buffer(dev, &depth_cb, sizeof(depth_cb));
+  auto cb_depth = impl->scratch.acquire_cbv(dev, &depth_cb, sizeof(depth_cb));
 
   RasterGeomCb geom_cb{};
   geom_cb.mvp = to_hlsl_mat4(mvp);
@@ -172,7 +173,7 @@ Result<void> rasterize(
   geom_cb.num_vertices = static_cast<uint32_t>(mesh.num_vertices());
   geom_cb.num_triangles = static_cast<uint32_t>(nt);
   geom_cb.clear_depth = opts.clear_depth;
-  auto cb_geom = create_cbv_buffer(dev, &geom_cb, sizeof(geom_cb));
+  auto cb_geom = impl->scratch.acquire_cbv(dev, &geom_cb, sizeof(geom_cb));
 
   if (!up_pos || !up_idx || !up_clr || !d_pos || !d_idx || !d_depth_id || !d_geom || !rb_geom || !cb_depth || !cb_geom)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 rasterize buffers"});
@@ -240,22 +241,23 @@ Result<void> interpolate(
 
   auto *impl = ctx.impl();
   auto *dev = impl->device.Get();
+  impl->scratch.reset_cursors();
   const UINT64 pos_bytes = mesh.positions.size_bytes();
   const UINT64 idx_bytes = mesh.indices.size_bytes();
   const UINT64 geom_bytes = geom.pixels.size() * sizeof(GeometryPixel);
   const UINT64 attr_bytes = vtx_attr.data.size_bytes();
   const UINT64 out_bytes = out_image.data.size() * sizeof(float);
 
-  auto up_pos = create_upload_buffer(dev, mesh.positions.data(), pos_bytes);
-  auto up_idx = create_upload_buffer(dev, mesh.indices.data(), idx_bytes);
-  auto up_geom = create_upload_buffer(dev, geom.pixels.data(), geom_bytes);
-  auto up_attr = create_upload_buffer(dev, vtx_attr.data.data(), attr_bytes);
-  auto d_pos = create_default_uav_buffer(dev, pos_bytes);
-  auto d_idx = create_default_uav_buffer(dev, idx_bytes);
-  auto d_geom = create_default_uav_buffer(dev, geom_bytes);
-  auto d_attr = create_default_uav_buffer(dev, attr_bytes);
-  auto d_out = create_default_uav_buffer(dev, out_bytes);
-  auto rb_out = create_readback_buffer(dev, out_bytes);
+  auto up_pos = impl->scratch.acquire_upload(dev, mesh.positions.data(), pos_bytes);
+  auto up_idx = impl->scratch.acquire_upload(dev, mesh.indices.data(), idx_bytes);
+  auto up_geom = impl->scratch.acquire_upload(dev, geom.pixels.data(), geom_bytes);
+  auto up_attr = impl->scratch.acquire_upload(dev, vtx_attr.data.data(), attr_bytes);
+  auto d_pos = impl->scratch.acquire_default_uav(dev, pos_bytes);
+  auto d_idx = impl->scratch.acquire_default_uav(dev, idx_bytes);
+  auto d_geom = impl->scratch.acquire_default_uav(dev, geom_bytes);
+  auto d_attr = impl->scratch.acquire_default_uav(dev, attr_bytes);
+  auto d_out = impl->scratch.acquire_default_uav(dev, out_bytes);
+  auto rb_out = impl->scratch.acquire_readback(dev, out_bytes);
 
   InterpFwdCb cb_data{};
   cb_data.mvp = to_hlsl_mat4(mvp);
@@ -263,7 +265,7 @@ Result<void> interpolate(
   cb_data.res_y = static_cast<uint32_t>(geom.resolution.height);
   cb_data.num_channels = static_cast<uint32_t>(C);
   cb_data.background_value = background_value;
-  auto cb = create_cbv_buffer(dev, &cb_data, sizeof(cb_data));
+  auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
 
   if (!up_pos || !up_idx || !up_geom || !up_attr || !d_pos || !d_idx || !d_geom || !d_attr || !d_out || !rb_out || !cb)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 interpolate buffers"});
@@ -324,19 +326,20 @@ Result<void> texture(
 
   auto *impl = ctx.impl();
   auto *dev = impl->device.Get();
+  impl->scratch.reset_cursors();
   const UINT64 tex_bytes = tex.data.size_bytes();
   const UINT64 uv_bytes = uv_image.data.size() * sizeof(float);
   const UINT64 geom_bytes = geom.pixels.size() * sizeof(GeometryPixel);
   const UINT64 out_bytes = out_image.data.size() * sizeof(float);
 
-  auto up_tex = create_upload_buffer(dev, tex.data.data(), tex_bytes);
-  auto up_uv = create_upload_buffer(dev, uv_image.data.data(), uv_bytes);
-  auto up_geom = create_upload_buffer(dev, geom.pixels.data(), geom_bytes);
-  auto d_tex = create_default_uav_buffer(dev, tex_bytes);
-  auto d_uv = create_default_uav_buffer(dev, uv_bytes);
-  auto d_geom = create_default_uav_buffer(dev, geom_bytes);
-  auto d_out = create_default_uav_buffer(dev, out_bytes);
-  auto rb_out = create_readback_buffer(dev, out_bytes);
+  auto up_tex = impl->scratch.acquire_upload(dev, tex.data.data(), tex_bytes);
+  auto up_uv = impl->scratch.acquire_upload(dev, uv_image.data.data(), uv_bytes);
+  auto up_geom = impl->scratch.acquire_upload(dev, geom.pixels.data(), geom_bytes);
+  auto d_tex = impl->scratch.acquire_default_uav(dev, tex_bytes);
+  auto d_uv = impl->scratch.acquire_default_uav(dev, uv_bytes);
+  auto d_geom = impl->scratch.acquire_default_uav(dev, geom_bytes);
+  auto d_out = impl->scratch.acquire_default_uav(dev, out_bytes);
+  auto rb_out = impl->scratch.acquire_readback(dev, out_bytes);
 
   TextureFwdCb cb_data{};
   cb_data.res_x = static_cast<uint32_t>(geom.resolution.width);
@@ -347,7 +350,7 @@ Result<void> texture(
   cb_data.filter_mode = static_cast<uint32_t>(opts.filter_mode);
   cb_data.boundary_mode = static_cast<uint32_t>(opts.boundary_mode);
   cb_data.background_value = opts.background_value;
-  auto cb = create_cbv_buffer(dev, &cb_data, sizeof(cb_data));
+  auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
 
   if (!up_tex || !up_uv || !up_geom || !d_tex || !d_uv || !d_geom || !d_out || !rb_out || !cb)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 texture buffers"});
@@ -407,28 +410,29 @@ Result<void> antialias(
 
   auto *impl = ctx.impl();
   auto *dev = impl->device.Get();
+  impl->scratch.reset_cursors();
   const UINT64 pos_bytes = mesh.positions.size_bytes();
   const UINT64 idx_bytes = mesh.indices.size_bytes();
   const UINT64 geom_bytes = geom.pixels.size() * sizeof(GeometryPixel);
   const UINT64 img_bytes = image.data.size() * sizeof(float);
 
-  auto up_pos = create_upload_buffer(dev, mesh.positions.data(), pos_bytes);
-  auto up_idx = create_upload_buffer(dev, mesh.indices.data(), idx_bytes);
-  auto up_geom = create_upload_buffer(dev, geom.pixels.data(), geom_bytes);
-  auto up_img = create_upload_buffer(dev, image.data.data(), img_bytes);
-  auto d_pos = create_default_uav_buffer(dev, pos_bytes);
-  auto d_idx = create_default_uav_buffer(dev, idx_bytes);
-  auto d_geom = create_default_uav_buffer(dev, geom_bytes);
-  auto d_img = create_default_uav_buffer(dev, img_bytes);
-  auto d_out = create_default_uav_buffer(dev, img_bytes);
-  auto rb_out = create_readback_buffer(dev, img_bytes);
+  auto up_pos = impl->scratch.acquire_upload(dev, mesh.positions.data(), pos_bytes);
+  auto up_idx = impl->scratch.acquire_upload(dev, mesh.indices.data(), idx_bytes);
+  auto up_geom = impl->scratch.acquire_upload(dev, geom.pixels.data(), geom_bytes);
+  auto up_img = impl->scratch.acquire_upload(dev, image.data.data(), img_bytes);
+  auto d_pos = impl->scratch.acquire_default_uav(dev, pos_bytes);
+  auto d_idx = impl->scratch.acquire_default_uav(dev, idx_bytes);
+  auto d_geom = impl->scratch.acquire_default_uav(dev, geom_bytes);
+  auto d_img = impl->scratch.acquire_default_uav(dev, img_bytes);
+  auto d_out = impl->scratch.acquire_default_uav(dev, img_bytes);
+  auto rb_out = impl->scratch.acquire_readback(dev, img_bytes);
 
   InterpAaCb cb_data{};
   cb_data.mvp = to_hlsl_mat4(mvp);
   cb_data.res_x = static_cast<uint32_t>(geom.resolution.width);
   cb_data.res_y = static_cast<uint32_t>(geom.resolution.height);
   cb_data.num_channels = static_cast<uint32_t>(image.num_channels);
-  auto cb = create_cbv_buffer(dev, &cb_data, sizeof(cb_data));
+  auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
 
   if (!up_pos || !up_idx || !up_geom || !up_img || !d_pos || !d_idx || !d_geom || !d_img || !d_out || !rb_out || !cb)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 antialias buffers"});
@@ -521,6 +525,7 @@ Result<void> rasterize_backward(
 
   auto *impl = ctx.impl();
   auto *dev = impl->device.Get();
+  impl->scratch.reset_cursors();
   const UINT64 pos_bytes = mesh.positions.size_bytes();
   const UINT64 idx_bytes = mesh.indices.size_bytes();
   const UINT64 geom_bytes = n_pixels * sizeof(GeometryPixel);
@@ -530,20 +535,20 @@ Result<void> rasterize_backward(
   std::vector<uint32_t> zeros(mesh.positions.size(), 0u);
   const float dummy_zero[2] = {0.0f, 0.0f};
 
-  auto up_pos = create_upload_buffer(dev, mesh.positions.data(), pos_bytes);
-  auto up_idx = create_upload_buffer(dev, mesh.indices.data(), idx_bytes);
-  auto up_geom = create_upload_buffer(dev, geom.pixels.data(), geom_bytes);
-  auto up_uv = create_upload_buffer(dev, has_uv ? grad_in.dL_d_uv.data() : dummy_zero, uv_bytes);
-  auto up_dep = create_upload_buffer(dev, has_depth ? grad_in.dL_d_depth.data() : dummy_zero, depth_bytes);
-  auto up_z = create_upload_buffer(dev, zeros.data(), pos_bytes);
+  auto up_pos = impl->scratch.acquire_upload(dev, mesh.positions.data(), pos_bytes);
+  auto up_idx = impl->scratch.acquire_upload(dev, mesh.indices.data(), idx_bytes);
+  auto up_geom = impl->scratch.acquire_upload(dev, geom.pixels.data(), geom_bytes);
+  auto up_uv = impl->scratch.acquire_upload(dev, has_uv ? grad_in.dL_d_uv.data() : dummy_zero, uv_bytes);
+  auto up_dep = impl->scratch.acquire_upload(dev, has_depth ? grad_in.dL_d_depth.data() : dummy_zero, depth_bytes);
+  auto up_z = impl->scratch.acquire_upload(dev, zeros.data(), pos_bytes);
 
-  auto d_pos = create_default_uav_buffer(dev, pos_bytes);
-  auto d_idx = create_default_uav_buffer(dev, idx_bytes);
-  auto d_geom = create_default_uav_buffer(dev, geom_bytes);
-  auto d_uv = create_default_uav_buffer(dev, uv_bytes);
-  auto d_dep = create_default_uav_buffer(dev, depth_bytes);
-  auto d_gpos = create_default_uav_buffer(dev, pos_bytes);
-  auto rb_gpos = create_readback_buffer(dev, pos_bytes);
+  auto d_pos = impl->scratch.acquire_default_uav(dev, pos_bytes);
+  auto d_idx = impl->scratch.acquire_default_uav(dev, idx_bytes);
+  auto d_geom = impl->scratch.acquire_default_uav(dev, geom_bytes);
+  auto d_uv = impl->scratch.acquire_default_uav(dev, uv_bytes);
+  auto d_dep = impl->scratch.acquire_default_uav(dev, depth_bytes);
+  auto d_gpos = impl->scratch.acquire_default_uav(dev, pos_bytes);
+  auto rb_gpos = impl->scratch.acquire_readback(dev, pos_bytes);
 
   RasterBwdCb cb_data{};
   cb_data.mvp = to_hlsl_mat4(mvp);
@@ -552,7 +557,7 @@ Result<void> rasterize_backward(
   cb_data.num_vertices = static_cast<uint32_t>(mesh.num_vertices());
   cb_data.num_triangles = static_cast<uint32_t>(mesh.num_triangles());
   cb_data.flags = (has_uv ? 1u : 0u) | (has_depth ? 2u : 0u);
-  auto cb = create_cbv_buffer(dev, &cb_data, sizeof(cb_data));
+  auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
 
   if (!up_pos || !up_idx || !up_geom || !up_uv || !up_dep || !up_z ||
       !d_pos || !d_idx || !d_geom || !d_uv || !d_dep || !d_gpos || !rb_gpos || !cb)
@@ -642,6 +647,7 @@ Result<void> interpolate_backward(
 
   auto *impl = ctx.impl();
   auto *dev = impl->device.Get();
+  impl->scratch.reset_cursors();
   const UINT64 pos_bytes = mesh.positions.size_bytes();
   const UINT64 idx_bytes = mesh.indices.size_bytes();
   const UINT64 geom_bytes = n_pixels * sizeof(GeometryPixel);
@@ -654,34 +660,34 @@ Result<void> interpolate_backward(
   std::vector<float> zeros_uv(n_pixels * 2, 0.0f);
   std::vector<uint32_t> zeros_w(nv, 0u);
 
-  auto up_pos = create_upload_buffer(dev, mesh.positions.data(), pos_bytes);
-  auto up_idx = create_upload_buffer(dev, mesh.indices.data(), idx_bytes);
-  auto up_geom = create_upload_buffer(dev, geom.pixels.data(), geom_bytes);
-  auto up_attr = create_upload_buffer(dev, vtx_attr.data.data(), attr_bytes);
-  auto up_gimg = create_upload_buffer(dev, dL_d_image.data(), gimg_bytes);
-  auto up_z_attr = create_upload_buffer(dev, zeros_attr.data(), attr_bytes);
-  auto up_z_uv = create_upload_buffer(dev, zeros_uv.data(), guv_bytes);
-  auto up_z_w = create_upload_buffer(dev, zeros_w.data(), gw_bytes);
+  auto up_pos = impl->scratch.acquire_upload(dev, mesh.positions.data(), pos_bytes);
+  auto up_idx = impl->scratch.acquire_upload(dev, mesh.indices.data(), idx_bytes);
+  auto up_geom = impl->scratch.acquire_upload(dev, geom.pixels.data(), geom_bytes);
+  auto up_attr = impl->scratch.acquire_upload(dev, vtx_attr.data.data(), attr_bytes);
+  auto up_gimg = impl->scratch.acquire_upload(dev, dL_d_image.data(), gimg_bytes);
+  auto up_z_attr = impl->scratch.acquire_upload(dev, zeros_attr.data(), attr_bytes);
+  auto up_z_uv = impl->scratch.acquire_upload(dev, zeros_uv.data(), guv_bytes);
+  auto up_z_w = impl->scratch.acquire_upload(dev, zeros_w.data(), gw_bytes);
 
-  auto d_pos = create_default_uav_buffer(dev, pos_bytes);
-  auto d_idx = create_default_uav_buffer(dev, idx_bytes);
-  auto d_geom = create_default_uav_buffer(dev, geom_bytes);
-  auto d_attr = create_default_uav_buffer(dev, attr_bytes);
-  auto d_gimg = create_default_uav_buffer(dev, gimg_bytes);
-  auto d_gattr = create_default_uav_buffer(dev, attr_bytes);
-  auto d_guv = create_default_uav_buffer(dev, guv_bytes);
-  auto d_gw = create_default_uav_buffer(dev, gw_bytes);
+  auto d_pos = impl->scratch.acquire_default_uav(dev, pos_bytes);
+  auto d_idx = impl->scratch.acquire_default_uav(dev, idx_bytes);
+  auto d_geom = impl->scratch.acquire_default_uav(dev, geom_bytes);
+  auto d_attr = impl->scratch.acquire_default_uav(dev, attr_bytes);
+  auto d_gimg = impl->scratch.acquire_default_uav(dev, gimg_bytes);
+  auto d_gattr = impl->scratch.acquire_default_uav(dev, attr_bytes);
+  auto d_guv = impl->scratch.acquire_default_uav(dev, guv_bytes);
+  auto d_gw = impl->scratch.acquire_default_uav(dev, gw_bytes);
 
-  auto rb_gattr = create_readback_buffer(dev, attr_bytes);
-  auto rb_guv = create_readback_buffer(dev, guv_bytes);
-  auto rb_gw = create_readback_buffer(dev, gw_bytes);
+  auto rb_gattr = impl->scratch.acquire_readback(dev, attr_bytes);
+  auto rb_guv = impl->scratch.acquire_readback(dev, guv_bytes);
+  auto rb_gw = impl->scratch.acquire_readback(dev, gw_bytes);
 
   InterpAaCb cb_data{};
   cb_data.mvp = to_hlsl_mat4(mvp);
   cb_data.res_x = static_cast<uint32_t>(geom.resolution.width);
   cb_data.res_y = static_cast<uint32_t>(geom.resolution.height);
   cb_data.num_channels = static_cast<uint32_t>(C);
-  auto cb = create_cbv_buffer(dev, &cb_data, sizeof(cb_data));
+  auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
 
   if (!up_pos || !up_idx || !up_geom || !up_attr || !up_gimg || !up_z_attr || !up_z_uv || !up_z_w ||
       !d_pos || !d_idx || !d_geom || !d_attr || !d_gimg || !d_gattr || !d_guv || !d_gw ||
@@ -795,6 +801,7 @@ Result<void> texture_backward(
 
   auto *impl = ctx.impl();
   auto *dev = impl->device.Get();
+  impl->scratch.reset_cursors();
   const UINT64 tex_bytes = tex.data.size_bytes();
   const UINT64 uv_bytes = n_pixels * 2 * sizeof(float);
   const UINT64 geom_bytes = n_pixels * sizeof(GeometryPixel);
@@ -803,21 +810,21 @@ Result<void> texture_backward(
   std::vector<uint32_t> zeros_tex(tex.data.size(), 0u);
   std::vector<float> zeros_uv(n_pixels * 2, 0.0f);
 
-  auto up_tex = create_upload_buffer(dev, tex.data.data(), tex_bytes);
-  auto up_uv = create_upload_buffer(dev, uv_image.data.data(), uv_bytes);
-  auto up_geom = create_upload_buffer(dev, geom.pixels.data(), geom_bytes);
-  auto up_gimg = create_upload_buffer(dev, dL_d_image.data(), gimg_bytes);
-  auto up_z_tex = create_upload_buffer(dev, zeros_tex.data(), tex_bytes);
-  auto up_z_uv = create_upload_buffer(dev, zeros_uv.data(), uv_bytes);
+  auto up_tex = impl->scratch.acquire_upload(dev, tex.data.data(), tex_bytes);
+  auto up_uv = impl->scratch.acquire_upload(dev, uv_image.data.data(), uv_bytes);
+  auto up_geom = impl->scratch.acquire_upload(dev, geom.pixels.data(), geom_bytes);
+  auto up_gimg = impl->scratch.acquire_upload(dev, dL_d_image.data(), gimg_bytes);
+  auto up_z_tex = impl->scratch.acquire_upload(dev, zeros_tex.data(), tex_bytes);
+  auto up_z_uv = impl->scratch.acquire_upload(dev, zeros_uv.data(), uv_bytes);
 
-  auto d_tex = create_default_uav_buffer(dev, tex_bytes);
-  auto d_uv = create_default_uav_buffer(dev, uv_bytes);
-  auto d_geom = create_default_uav_buffer(dev, geom_bytes);
-  auto d_gimg = create_default_uav_buffer(dev, gimg_bytes);
-  auto d_gtex = create_default_uav_buffer(dev, tex_bytes);
-  auto d_guv = create_default_uav_buffer(dev, uv_bytes);
-  auto rb_gtex = create_readback_buffer(dev, tex_bytes);
-  auto rb_guv = create_readback_buffer(dev, uv_bytes);
+  auto d_tex = impl->scratch.acquire_default_uav(dev, tex_bytes);
+  auto d_uv = impl->scratch.acquire_default_uav(dev, uv_bytes);
+  auto d_geom = impl->scratch.acquire_default_uav(dev, geom_bytes);
+  auto d_gimg = impl->scratch.acquire_default_uav(dev, gimg_bytes);
+  auto d_gtex = impl->scratch.acquire_default_uav(dev, tex_bytes);
+  auto d_guv = impl->scratch.acquire_default_uav(dev, uv_bytes);
+  auto rb_gtex = impl->scratch.acquire_readback(dev, tex_bytes);
+  auto rb_guv = impl->scratch.acquire_readback(dev, uv_bytes);
 
   TextureBwdCb cb_data{};
   cb_data.res_x = static_cast<uint32_t>(geom.resolution.width);
@@ -827,7 +834,7 @@ Result<void> texture_backward(
   cb_data.num_channels = static_cast<uint32_t>(tex.num_channels);
   cb_data.filter_mode = static_cast<uint32_t>(opts.filter_mode);
   cb_data.boundary_mode = static_cast<uint32_t>(opts.boundary_mode);
-  auto cb = create_cbv_buffer(dev, &cb_data, sizeof(cb_data));
+  auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
 
   if (!up_tex || !up_uv || !up_geom || !up_gimg || !up_z_tex || !up_z_uv ||
       !d_tex || !d_uv || !d_geom || !d_gimg || !d_gtex || !d_guv || !rb_gtex || !rb_guv || !cb)
@@ -924,6 +931,7 @@ Result<void> antialias_backward(
 
   auto *impl = ctx.impl();
   auto *dev = impl->device.Get();
+  impl->scratch.reset_cursors();
   const UINT64 pos_bytes = mesh.positions.size_bytes();
   const UINT64 idx_bytes = mesh.indices.size_bytes();
   const UINT64 geom_bytes = n_pixels * sizeof(GeometryPixel);
@@ -931,30 +939,30 @@ Result<void> antialias_backward(
 
   std::vector<uint32_t> zeros_pos(mesh.positions.size(), 0u);
 
-  auto up_pos = create_upload_buffer(dev, mesh.positions.data(), pos_bytes);
-  auto up_idx = create_upload_buffer(dev, mesh.indices.data(), idx_bytes);
-  auto up_geom = create_upload_buffer(dev, geom.pixels.data(), geom_bytes);
-  auto up_img = create_upload_buffer(dev, image.data.data(), img_bytes);
-  auto up_gaa = create_upload_buffer(dev, dL_d_aa.data(), img_bytes);
-  auto up_zpos = create_upload_buffer(dev, zeros_pos.data(), pos_bytes);
+  auto up_pos = impl->scratch.acquire_upload(dev, mesh.positions.data(), pos_bytes);
+  auto up_idx = impl->scratch.acquire_upload(dev, mesh.indices.data(), idx_bytes);
+  auto up_geom = impl->scratch.acquire_upload(dev, geom.pixels.data(), geom_bytes);
+  auto up_img = impl->scratch.acquire_upload(dev, image.data.data(), img_bytes);
+  auto up_gaa = impl->scratch.acquire_upload(dev, dL_d_aa.data(), img_bytes);
+  auto up_zpos = impl->scratch.acquire_upload(dev, zeros_pos.data(), pos_bytes);
 
-  auto d_pos = create_default_uav_buffer(dev, pos_bytes);
-  auto d_idx = create_default_uav_buffer(dev, idx_bytes);
-  auto d_geom = create_default_uav_buffer(dev, geom_bytes);
-  auto d_img = create_default_uav_buffer(dev, img_bytes);
-  auto d_gaa = create_default_uav_buffer(dev, img_bytes);
-  auto d_gimg = create_default_uav_buffer(dev, img_bytes);
-  auto d_gpos = create_default_uav_buffer(dev, pos_bytes);
+  auto d_pos = impl->scratch.acquire_default_uav(dev, pos_bytes);
+  auto d_idx = impl->scratch.acquire_default_uav(dev, idx_bytes);
+  auto d_geom = impl->scratch.acquire_default_uav(dev, geom_bytes);
+  auto d_img = impl->scratch.acquire_default_uav(dev, img_bytes);
+  auto d_gaa = impl->scratch.acquire_default_uav(dev, img_bytes);
+  auto d_gimg = impl->scratch.acquire_default_uav(dev, img_bytes);
+  auto d_gpos = impl->scratch.acquire_default_uav(dev, pos_bytes);
 
-  auto rb_gimg = create_readback_buffer(dev, img_bytes);
-  auto rb_gpos = create_readback_buffer(dev, pos_bytes);
+  auto rb_gimg = impl->scratch.acquire_readback(dev, img_bytes);
+  auto rb_gpos = impl->scratch.acquire_readback(dev, pos_bytes);
 
   InterpAaCb cb_data{};
   cb_data.mvp = to_hlsl_mat4(mvp);
   cb_data.res_x = static_cast<uint32_t>(geom.resolution.width);
   cb_data.res_y = static_cast<uint32_t>(geom.resolution.height);
   cb_data.num_channels = static_cast<uint32_t>(C);
-  auto cb = create_cbv_buffer(dev, &cb_data, sizeof(cb_data));
+  auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
 
   if (!up_pos || !up_idx || !up_geom || !up_img || !up_gaa || !up_zpos ||
       !d_pos || !d_idx || !d_geom || !d_img || !d_gaa || !d_gimg || !d_gpos || !rb_gimg || !rb_gpos || !cb)

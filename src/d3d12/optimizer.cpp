@@ -75,6 +75,8 @@ struct alignas(16) LossMseCb
   uint32_t res_y;
   uint32_t num_channels;
   float depth_weight;
+  uint32_t accumulate_loss;
+  uint32_t pad[3];
 };
 
 struct alignas(16) VertexUpdateCb
@@ -392,11 +394,15 @@ Result<float> Optimizer::run(int num_iterations, float learning_rate)
   aa_cb.res_y = h;
   aa_cb.num_channels = static_cast<uint32_t>(impl_->attr_channels);
 
-  LossMseCb loss_cb{};
-  loss_cb.res_x = w;
-  loss_cb.res_y = h;
-  loss_cb.num_channels = static_cast<uint32_t>(impl_->attr_channels);
-  loss_cb.depth_weight = impl_->depth_weight;
+  LossMseCb loss_cb_skip{};
+  loss_cb_skip.res_x = w;
+  loss_cb_skip.res_y = h;
+  loss_cb_skip.num_channels = static_cast<uint32_t>(impl_->attr_channels);
+  loss_cb_skip.depth_weight = impl_->depth_weight;
+  loss_cb_skip.accumulate_loss = 0u;
+
+  LossMseCb loss_cb_final = loss_cb_skip;
+  loss_cb_final.accumulate_loss = 1u;
 
   RasterBwdCb rast_bwd_cb{};
   rast_bwd_cb.mvp = to_hlsl_mat4(impl_->mvp);
@@ -430,12 +436,13 @@ Result<float> Optimizer::run(int num_iterations, float learning_rate)
   auto cb_geom = create_cbv_buffer(dev, &geom_cb, sizeof(geom_cb));
   auto cb_ifwd = create_cbv_buffer(dev, &interp_fwd_cb, sizeof(interp_fwd_cb));
   auto cb_aa = create_cbv_buffer(dev, &aa_cb, sizeof(aa_cb));
-  auto cb_loss = create_cbv_buffer(dev, &loss_cb, sizeof(loss_cb));
+  auto cb_loss_skip = create_cbv_buffer(dev, &loss_cb_skip, sizeof(loss_cb_skip));
+  auto cb_loss_final = create_cbv_buffer(dev, &loss_cb_final, sizeof(loss_cb_final));
   auto cb_rbwd = create_cbv_buffer(dev, &rast_bwd_cb, sizeof(rast_bwd_cb));
   auto cb_upd = create_upload_buffer(dev, upd_cb_blob.data(), upd_cb_blob.size());
   auto rb_loss = create_readback_buffer(dev, sizeof(uint32_t));
 
-  if (!cb_depth || !cb_geom || !cb_ifwd || !cb_aa || !cb_loss || !cb_rbwd || !cb_upd || !rb_loss)
+  if (!cb_depth || !cb_geom || !cb_ifwd || !cb_aa || !cb_loss_skip || !cb_loss_final || !cb_rbwd || !cb_upd || !rb_loss)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer CBVs"});
 
   if (auto ok = cimpl->begin_commands(); !ok)
@@ -445,13 +452,14 @@ Result<float> Optimizer::run(int num_iterations, float learning_rate)
   // Record all N iterations into a single command list (zero per-iteration CPU-GPU sync!)
   for (int iter = 0; iter < num_iterations; ++iter)
   {
-    // 1. Clear depth_id, gradient accumulators, and loss accumulator
+    const bool is_last_iter = (iter + 1 == num_iterations);
+    // 1. Clear depth_id and per-iteration accumulators (d_dL_d_pos is zeroed by vertex_update)
     copy_to_default(cmd, impl_->d_depth_id, impl_->up_clear_depth_id, depth_id_bytes);
-    copy_to_default(cmd, impl_->d_dL_d_pos, impl_->up_zero_pos, pos_bytes);
-    copy_to_default(cmd, impl_->d_dL_d_attr, impl_->up_zero_attr, attr_bytes);
+    if (iter == 0)
+      copy_to_default(cmd, impl_->d_dL_d_pos, impl_->up_zero_pos, pos_bytes);
     copy_to_default(cmd, impl_->d_dL_d_uv, impl_->up_zero_uv, uv_bytes);
-    copy_to_default(cmd, impl_->d_dL_d_clip_w, impl_->up_zero_w, w_bytes);
-    copy_to_default(cmd, impl_->d_loss_accum, impl_->up_zero_loss, sizeof(uint32_t));
+    if (is_last_iter)
+      copy_to_default(cmd, impl_->d_loss_accum, impl_->up_zero_loss, sizeof(uint32_t));
 
     // 2. Rasterize Pass 1 (depth_id)
     transition(cmd, impl_->d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -511,7 +519,7 @@ Result<float> Optimizer::run(int num_iterations, float learning_rate)
     transition(cmd, impl_->d_dL_d_depth, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     transition(cmd, impl_->d_loss_accum, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     cmd->SetPipelineState(cimpl->pso(ShaderId::LossMse));
-    cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_loss->gpu_va());
+    cmd->SetComputeRootConstantBufferView(kRootCbv0, is_last_iter ? cb_loss_final->gpu_va() : cb_loss_skip->gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv0, impl_->d_aa.gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv1, impl_->d_target_img.gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv2, impl_->d_geom.gpu_va());

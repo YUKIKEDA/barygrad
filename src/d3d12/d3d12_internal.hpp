@@ -22,6 +22,7 @@
 #include <format>
 #include <string>
 #include <string_view>
+#include <deque>
 
 namespace barygrad::d3d12::detail
 {
@@ -31,7 +32,7 @@ using Microsoft::WRL::ComPtr;
 // Shared root parameter indices for all compute shaders:
 // 0: CBV (b0)
 // 1..5: SRV (t0..t4)
-// 6..8: UAV (u0..u2)
+// 6..9: UAV (u0..u3)
 inline constexpr UINT kRootCbv0 = 0;
 inline constexpr UINT kRootSrv0 = 1;
 inline constexpr UINT kRootSrv1 = 2;
@@ -133,6 +134,27 @@ struct GpuBuffer
       D3D12_RESOURCE_STATE_COMMON);
 }
 
+[[nodiscard]] inline Result<void> write_upload_buffer(
+    GpuBuffer &buf,
+    const void *data,
+    UINT64 size_bytes,
+    UINT64 zero_pad_to = 0)
+{
+  if (size_bytes == 0 && zero_pad_to == 0)
+    return {};
+  void *mapped = nullptr;
+  D3D12_RANGE read_range{0, 0};
+  const HRESULT hr = buf.resource->Map(0, &read_range, &mapped);
+  if (FAILED(hr))
+    return std::unexpected(make_hr_error("Upload buffer Map failed", hr));
+  if (zero_pad_to > size_bytes)
+    std::memset(mapped, 0, static_cast<std::size_t>(zero_pad_to));
+  if (data != nullptr && size_bytes > 0)
+    std::memcpy(mapped, data, static_cast<std::size_t>(size_bytes));
+  buf.resource->Unmap(0, nullptr);
+  return {};
+}
+
 [[nodiscard]] inline Result<GpuBuffer> create_upload_buffer(
     ID3D12Device *device,
     const void *data,
@@ -147,16 +169,8 @@ struct GpuBuffer
   if (!buf)
     return buf;
 
-  if (data != nullptr && size_bytes > 0)
-  {
-    void *mapped = nullptr;
-    D3D12_RANGE read_range{0, 0};
-    const HRESULT hr = buf->resource->Map(0, &read_range, &mapped);
-    if (FAILED(hr))
-      return std::unexpected(make_hr_error("Upload buffer Map failed", hr));
-    std::memcpy(mapped, data, static_cast<std::size_t>(size_bytes));
-    buf->resource->Unmap(0, nullptr);
-  }
+  if (auto ok = write_upload_buffer(*buf, data, size_bytes); !ok)
+    return std::unexpected(ok.error());
   return buf;
 }
 
@@ -175,15 +189,8 @@ struct GpuBuffer
   if (!buf)
     return buf;
 
-  void *mapped = nullptr;
-  D3D12_RANGE read_range{0, 0};
-  const HRESULT hr = buf->resource->Map(0, &read_range, &mapped);
-  if (FAILED(hr))
-    return std::unexpected(make_hr_error("CBV buffer Map failed", hr));
-  std::memset(mapped, 0, static_cast<std::size_t>(aligned));
-  if (data != nullptr && size_bytes > 0)
-    std::memcpy(mapped, data, static_cast<std::size_t>(size_bytes));
-  buf->resource->Unmap(0, nullptr);
+  if (auto ok = write_upload_buffer(*buf, data, size_bytes, aligned); !ok)
+    return std::unexpected(ok.error());
   return buf;
 }
 
@@ -263,9 +270,101 @@ inline void copy_to_readback(
   return (num + denom - 1) / denom;
 }
 
-// HLSL default cbuffer matrix packing is column-major, so copying row-major Mat4 verbatim
-// makes HLSL column r equal C++ row r. Thus mul(float4(p, 1.0f), model_view_proj) computes
-// Mat4 * p, and mul(model_view_proj, dL_dclip) computes Mat4^T * dL_dclip.
+// Reusable scratch buffer pool owned by Context::Impl to eliminate per-call
+// CreateCommittedResource / WDDM allocation overhead in standalone d3d12::* ops.
+struct ScratchPool
+{
+  std::deque<GpuBuffer> upload;
+  std::deque<GpuBuffer> default_uav;
+  std::deque<GpuBuffer> readback;
+  std::deque<GpuBuffer> cbv;
+  std::size_t upload_cursor = 0;
+  std::size_t default_cursor = 0;
+  std::size_t readback_cursor = 0;
+  std::size_t cbv_cursor = 0;
+
+  void reset_cursors() noexcept
+  {
+    upload_cursor = 0;
+    default_cursor = 0;
+    readback_cursor = 0;
+    cbv_cursor = 0;
+  }
+
+  [[nodiscard]] static UINT64 grow_size(UINT64 needed) noexcept
+  {
+    const UINT64 min_sz = needed < 256 ? 256 : needed;
+    return align_up(min_sz, 4096);
+  }
+
+  [[nodiscard]] GpuBuffer *acquire_default_uav(ID3D12Device *dev, UINT64 size_bytes)
+  {
+    const std::size_t idx = default_cursor++;
+    if (idx < default_uav.size() && default_uav[idx].size_bytes >= size_bytes)
+      return &default_uav[idx];
+    auto buf = create_default_uav_buffer(dev, grow_size(size_bytes));
+    if (!buf)
+      return nullptr;
+    if (idx >= default_uav.size())
+      default_uav.resize(idx + 1);
+    default_uav[idx] = std::move(*buf);
+    return &default_uav[idx];
+  }
+
+  [[nodiscard]] GpuBuffer *acquire_upload(ID3D12Device *dev, const void *data, UINT64 size_bytes)
+  {
+    const std::size_t idx = upload_cursor++;
+    if (idx >= upload.size() || upload[idx].size_bytes < size_bytes)
+    {
+      auto buf = create_buffer(
+          dev, grow_size(size_bytes), D3D12_HEAP_TYPE_UPLOAD,
+          D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+      if (!buf)
+        return nullptr;
+      if (idx >= upload.size())
+        upload.resize(idx + 1);
+      upload[idx] = std::move(*buf);
+    }
+    if (auto ok = write_upload_buffer(upload[idx], data, size_bytes); !ok)
+      return nullptr;
+    return &upload[idx];
+  }
+
+  [[nodiscard]] GpuBuffer *acquire_cbv(ID3D12Device *dev, const void *data, UINT64 size_bytes)
+  {
+    const UINT64 aligned = align_up(size_bytes, 256);
+    const std::size_t idx = cbv_cursor++;
+    if (idx >= cbv.size() || cbv[idx].size_bytes < aligned)
+    {
+      auto buf = create_buffer(
+          dev, aligned, D3D12_HEAP_TYPE_UPLOAD,
+          D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+      if (!buf)
+        return nullptr;
+      if (idx >= cbv.size())
+        cbv.resize(idx + 1);
+      cbv[idx] = std::move(*buf);
+    }
+    if (auto ok = write_upload_buffer(cbv[idx], data, size_bytes, aligned); !ok)
+      return nullptr;
+    return &cbv[idx];
+  }
+
+  [[nodiscard]] GpuBuffer *acquire_readback(ID3D12Device *dev, UINT64 size_bytes)
+  {
+    const std::size_t idx = readback_cursor++;
+    if (idx < readback.size() && readback[idx].size_bytes >= size_bytes)
+      return &readback[idx];
+    auto buf = create_readback_buffer(dev, grow_size(size_bytes));
+    if (!buf)
+      return nullptr;
+    if (idx >= readback.size())
+      readback.resize(idx + 1);
+    readback[idx] = std::move(*buf);
+    return &readback[idx];
+  }
+};
+
 struct alignas(16) HlslMat4
 {
   float m[16];
@@ -273,9 +372,6 @@ struct alignas(16) HlslMat4
 
 [[nodiscard]] inline HlslMat4 to_hlsl_mat4(const Mat4 &in) noexcept
 {
-  // Mat4 is column-major (in[col * 4 + row]). Storing its transpose into HLSL's
-  // default column-major float4x4 yields A = M^T, so mul(float4(p, 1.0f), A) == M * p
-  // and mul(A, dL_dclip) == M^T * dL_dclip.
   HlslMat4 out{};
   for (int r = 0; r < 4; ++r)
   {
@@ -305,6 +401,7 @@ struct Context::Impl
 
   detail::ComPtr<ID3D12RootSignature> root_sig;
   std::array<detail::ComPtr<ID3D12PipelineState>, static_cast<std::size_t>(detail::ShaderId::Count)> psos;
+  detail::ScratchPool scratch;
 
   ~Impl()
   {
