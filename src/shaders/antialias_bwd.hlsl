@@ -42,24 +42,24 @@ void try_edge_candidate(
     inout EdgeInfo best, inout float best_score)
 {
   float ex = sb.x - sa.x, ey = sb.y - sa.y;
-  float elen = sqrt(ex * ex + ey * ey);
-  if (elen < kEpsSilhouette)
+  float len2 = ex * ex + ey * ey;
+  if (len2 < kEpsSilhouette * kEpsSilhouette)
     return;
 
-  float fp = ((px - sa.x) * ey - (py - sa.y) * ex) / elen;
-  float fq = ((qx - sa.x) * ey - (qy - sa.y) * ex) / elen;
-  if (fp * fq >= 0.0f)
+  float fp_raw = (px - sa.x) * ey - (py - sa.y) * ex;
+  float fq_raw = (qx - sa.x) * ey - (qy - sa.y) * ex;
+  if (fp_raw * fq_raw >= 0.0f)
     return;
 
-  float mx = 0.5f * (px + qx), my = 0.5f * (py + qy);
-  float fm = abs(((mx - sa.x) * ey - (my - sa.y) * ex) / elen);
+  float inv_len = rsqrt(len2);
+  float fm = 0.5f * abs(fp_raw + fq_raw) * inv_len;
   if (fm < best_score)
   {
     best.va = va;
     best.vb = vb;
-    best.f_p = fp;
-    best.f_q = fq;
-    best.edge_len = elen;
+    best.f_p = fp_raw * inv_len;
+    best.f_q = fq_raw * inv_len;
+    best.edge_len = len2 * inv_len;
     best.valid = 1;
     best_score = fm;
   }
@@ -114,13 +114,18 @@ void process_pair_bwd(uint idx_p, uint idx_q, float fpx, float fpy, float fqx, f
   {
     float dLp = dL_d_aa[base_p + c];
     float dLq = dL_d_aa[base_q + c];
-    atomicAddFloat(dL_d_image_u32, base_p + c, -alpha_p * dLp + alpha_q * dLq);
-    atomicAddFloat(dL_d_image_u32, base_q + c, alpha_p * dLp - alpha_q * dLq);
+    float delta = -alpha_p * dLp + alpha_q * dLq;
+    if (delta != 0.0f)
+    {
+      atomicAddFloat(dL_d_image_u32, base_p + c, delta);
+      atomicAddFloat(dL_d_image_u32, base_q + c, -delta);
+    }
 
     float vp = in_image[base_p + c];
     float vq = in_image[base_q + c];
-    dL_d_alpha_p += (vq - vp) * dLp;
-    dL_d_alpha_q += (vp - vq) * dLq;
+    float diff = vq - vp;
+    dL_d_alpha_p += diff * dLp;
+    dL_d_alpha_q += -diff * dLq;
   }
 
   float inv_s2 = 1.0f / (s * s);
@@ -167,12 +172,13 @@ void process_pair_bwd(uint idx_p, uint idx_q, float fpx, float fpy, float fqx, f
     float4 clip = mul(float4(p, 1.0f), model_view_proj);
     if (clip.w <= 0.0f)
       continue;
-    float cw = clip.w, cw2 = cw * cw;
+    float inv_cw = 1.0f / clip.w;
+    float inv_cw2 = inv_cw * inv_cw;
     float4 dL_dclip = float4(
-        dL_dsx[k] * half_w / cw,
-        dL_dsy[k] * half_h / cw,
+        dL_dsx[k] * half_w * inv_cw,
+        dL_dsy[k] * half_h * inv_cw,
         0.0f,
-        dL_dsx[k] * half_w * (-clip.x / cw2) + dL_dsy[k] * half_h * (-clip.y / cw2));
+        dL_dsx[k] * half_w * (-clip.x * inv_cw2) + dL_dsy[k] * half_h * (-clip.y * inv_cw2));
     float4 gm = mul(model_view_proj, dL_dclip);
     atomicAddFloat(dL_d_positions_u32, 3 * vi + 0, gm.x);
     atomicAddFloat(dL_d_positions_u32, 3 * vi + 1, gm.y);

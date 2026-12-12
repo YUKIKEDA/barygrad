@@ -270,7 +270,6 @@ Result<void> interpolate(
   auto up_attr = impl->scratch.acquire_upload(dev, vtx_attr.data.data(), attr_bytes);
   auto d_pos = impl->scratch.acquire_default_uav(dev, pos_bytes);
   auto d_idx = impl->scratch.acquire_default_uav(dev, idx_bytes);
-  auto d_geom = impl->scratch.acquire_default_uav(dev, geom_bytes);
   auto d_attr = impl->scratch.acquire_default_uav(dev, attr_bytes);
   auto d_out = impl->scratch.acquire_default_uav(dev, out_bytes);
   auto rb_out = impl->scratch.acquire_readback(dev, out_bytes);
@@ -283,7 +282,7 @@ Result<void> interpolate(
   cb_data.background_value = background_value;
   auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
 
-  if (!up_pos || !up_idx || !up_geom || !up_attr || !d_pos || !d_idx || !d_geom || !d_attr || !d_out || !rb_out || !cb)
+  if (!up_pos || !up_idx || !up_geom || !up_attr || !d_pos || !d_idx || !d_attr || !d_out || !rb_out || !cb)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 interpolate buffers"});
 
   if (auto ok = impl->begin_commands(); !ok)
@@ -292,12 +291,10 @@ Result<void> interpolate(
 
   copy_to_default(cmd, *d_pos, *up_pos, pos_bytes);
   copy_to_default(cmd, *d_idx, *up_idx, idx_bytes);
-  copy_to_default(cmd, *d_geom, *up_geom, geom_bytes);
   copy_to_default(cmd, *d_attr, *up_attr, attr_bytes);
 
   transition(cmd, *d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_idx, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-  transition(cmd, *d_geom, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_attr, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
@@ -305,7 +302,8 @@ Result<void> interpolate(
   cmd->SetComputeRootConstantBufferView(kRootCbv0, cb->gpu_va());
   cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos->gpu_va());
   cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx->gpu_va());
-  cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom->gpu_va());
+  // Bind single-pass geom directly from UPLOAD heap (GENERIC_READ) to skip 4 MB VRAM copy
+  cmd->SetComputeRootShaderResourceView(kRootSrv2, up_geom->gpu_va());
   cmd->SetComputeRootShaderResourceView(kRootSrv3, d_attr->gpu_va());
   cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_out->gpu_va());
   cmd->Dispatch(
@@ -352,8 +350,6 @@ Result<void> texture(
   auto up_uv = impl->scratch.acquire_upload(dev, uv_image.data.data(), uv_bytes);
   auto up_geom = impl->scratch.acquire_upload(dev, geom.pixels.data(), geom_bytes);
   auto d_tex = impl->scratch.acquire_default_uav(dev, tex_bytes);
-  auto d_uv = impl->scratch.acquire_default_uav(dev, uv_bytes);
-  auto d_geom = impl->scratch.acquire_default_uav(dev, geom_bytes);
   auto d_out = impl->scratch.acquire_default_uav(dev, out_bytes);
   auto rb_out = impl->scratch.acquire_readback(dev, out_bytes);
 
@@ -368,7 +364,7 @@ Result<void> texture(
   cb_data.background_value = opts.background_value;
   auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
 
-  if (!up_tex || !up_uv || !up_geom || !d_tex || !d_uv || !d_geom || !d_out || !rb_out || !cb)
+  if (!up_tex || !up_uv || !up_geom || !d_tex || !d_out || !rb_out || !cb)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 texture buffers"});
 
   if (auto ok = impl->begin_commands(); !ok)
@@ -376,19 +372,16 @@ Result<void> texture(
   auto *cmd = impl->cmd_list.Get();
 
   copy_to_default(cmd, *d_tex, *up_tex, tex_bytes);
-  copy_to_default(cmd, *d_uv, *up_uv, uv_bytes);
-  copy_to_default(cmd, *d_geom, *up_geom, geom_bytes);
 
   transition(cmd, *d_tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-  transition(cmd, *d_uv, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-  transition(cmd, *d_geom, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
   cmd->SetPipelineState(impl->pso(ShaderId::TextureFwd));
   cmd->SetComputeRootConstantBufferView(kRootCbv0, cb->gpu_va());
   cmd->SetComputeRootShaderResourceView(kRootSrv0, d_tex->gpu_va());
-  cmd->SetComputeRootShaderResourceView(kRootSrv1, d_uv->gpu_va());
-  cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom->gpu_va());
+  // Bind single-pass uv and geom directly from UPLOAD heap (GENERIC_READ)
+  cmd->SetComputeRootShaderResourceView(kRootSrv1, up_uv->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv2, up_geom->gpu_va());
   cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_out->gpu_va());
   cmd->Dispatch(
       div_ceil(static_cast<UINT>(geom.resolution.width), 8),
@@ -438,8 +431,6 @@ Result<void> antialias(
   auto up_img = impl->scratch.acquire_upload(dev, image.data.data(), img_bytes);
   auto d_pos = impl->scratch.acquire_default_uav(dev, pos_bytes);
   auto d_idx = impl->scratch.acquire_default_uav(dev, idx_bytes);
-  auto d_geom = impl->scratch.acquire_default_uav(dev, geom_bytes);
-  auto d_img = impl->scratch.acquire_default_uav(dev, img_bytes);
   auto d_out = impl->scratch.acquire_default_uav(dev, img_bytes);
   auto rb_out = impl->scratch.acquire_readback(dev, img_bytes);
 
@@ -450,7 +441,7 @@ Result<void> antialias(
   cb_data.num_channels = static_cast<uint32_t>(image.num_channels);
   auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
 
-  if (!up_pos || !up_idx || !up_geom || !up_img || !d_pos || !d_idx || !d_geom || !d_img || !d_out || !rb_out || !cb)
+  if (!up_pos || !up_idx || !up_geom || !up_img || !d_pos || !d_idx || !d_out || !rb_out || !cb)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 antialias buffers"});
 
   if (auto ok = impl->begin_commands(); !ok)
@@ -459,23 +450,19 @@ Result<void> antialias(
 
   copy_to_default(cmd, *d_pos, *up_pos, pos_bytes);
   copy_to_default(cmd, *d_idx, *up_idx, idx_bytes);
-  copy_to_default(cmd, *d_geom, *up_geom, geom_bytes);
-  copy_to_default(cmd, *d_img, *up_img, img_bytes);
-  // Initialize out_aa with in_image via VRAM-to-VRAM copy before edge delta accumulation
-  copy_default_to_default(cmd, *d_out, *d_img, img_bytes);
+  // Seed out_aa directly from up_img; geom and in_image are bound directly from UPLOAD heap
+  copy_to_default(cmd, *d_out, *up_img, img_bytes);
 
   transition(cmd, *d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_idx, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-  transition(cmd, *d_geom, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-  transition(cmd, *d_img, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
   cmd->SetPipelineState(impl->pso(ShaderId::AntialiasFwd));
   cmd->SetComputeRootConstantBufferView(kRootCbv0, cb->gpu_va());
   cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos->gpu_va());
   cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx->gpu_va());
-  cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom->gpu_va());
-  cmd->SetComputeRootShaderResourceView(kRootSrv3, d_img->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv2, up_geom->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv3, up_img->gpu_va());
   cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_out->gpu_va());
   cmd->Dispatch(
       div_ceil(static_cast<UINT>(geom.resolution.width), 8),

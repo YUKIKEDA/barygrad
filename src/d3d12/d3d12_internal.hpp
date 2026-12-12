@@ -66,6 +66,7 @@ struct GpuBuffer
   ComPtr<ID3D12Resource> resource;
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
   UINT64 size_bytes = 0;
+  void *mapped = nullptr;
 
   [[nodiscard]] D3D12_GPU_VIRTUAL_ADDRESS gpu_va() const noexcept
   {
@@ -334,12 +335,15 @@ struct ScratchPool
           D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
       if (!buf)
         return nullptr;
+      D3D12_RANGE read_range{0, 0};
+      if (FAILED(buf->resource->Map(0, &read_range, &buf->mapped)))
+        return nullptr;
       if (idx >= upload.size())
         upload.resize(idx + 1);
       upload[idx] = std::move(*buf);
     }
-    if (auto ok = write_upload_buffer(upload[idx], data, size_bytes); !ok)
-      return nullptr;
+    if (data != nullptr && size_bytes > 0)
+      std::memcpy(upload[idx].mapped, data, static_cast<std::size_t>(size_bytes));
     return &upload[idx];
   }
 
@@ -354,12 +358,17 @@ struct ScratchPool
           D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
       if (!buf)
         return nullptr;
+      D3D12_RANGE read_range{0, 0};
+      if (FAILED(buf->resource->Map(0, &read_range, &buf->mapped)))
+        return nullptr;
       if (idx >= cbv.size())
         cbv.resize(idx + 1);
       cbv[idx] = std::move(*buf);
     }
-    if (auto ok = write_upload_buffer(cbv[idx], data, size_bytes, aligned); !ok)
-      return nullptr;
+    if (aligned > size_bytes)
+      std::memset(cbv[idx].mapped, 0, static_cast<std::size_t>(aligned));
+    if (data != nullptr && size_bytes > 0)
+      std::memcpy(cbv[idx].mapped, data, static_cast<std::size_t>(size_bytes));
     return &cbv[idx];
   }
 

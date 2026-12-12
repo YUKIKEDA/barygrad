@@ -40,24 +40,25 @@ void try_edge_candidate(
     inout EdgeInfo best, inout float best_score)
 {
   float ex = sb.x - sa.x, ey = sb.y - sa.y;
-  float elen = sqrt(ex * ex + ey * ey);
-  if (elen < kEpsSilhouette)
+  float len2 = ex * ex + ey * ey;
+  if (len2 < kEpsSilhouette * kEpsSilhouette)
     return;
 
-  float fp = ((px - sa.x) * ey - (py - sa.y) * ex) / elen;
-  float fq = ((qx - sa.x) * ey - (qy - sa.y) * ex) / elen;
-  if (fp * fq >= 0.0f)
+  // Unnormalized sign test before sqrt/div rejects ~80% of non-straddling edges
+  float fp_raw = (px - sa.x) * ey - (py - sa.y) * ex;
+  float fq_raw = (qx - sa.x) * ey - (qy - sa.y) * ex;
+  if (fp_raw * fq_raw >= 0.0f)
     return;
 
-  float mx = 0.5f * (px + qx), my = 0.5f * (py + qy);
-  float fm = abs(((mx - sa.x) * ey - (my - sa.y) * ex) / elen);
+  float inv_len = rsqrt(len2);
+  float fm = 0.5f * abs(fp_raw + fq_raw) * inv_len;
   if (fm < best_score)
   {
     best.va = va;
     best.vb = vb;
-    best.f_p = fp;
-    best.f_q = fq;
-    best.edge_len = elen;
+    best.f_p = fp_raw * inv_len;
+    best.f_q = fq_raw * inv_len;
+    best.edge_len = len2 * inv_len;
     best.valid = 1;
     best_score = fm;
   }
@@ -108,10 +109,13 @@ void process_pair(uint idx_p, uint idx_q, float fpx, float fpy, float fqx, float
   {
     float vp = in_image[base_p + c];
     float vq = in_image[base_q + c];
+    float diff = vq - vp;
+    if (diff == 0.0f)
+      continue;
     if (alpha_p > 0.0f)
-      atomicAddFloat(out_aa_u32, base_p + c, alpha_p * (vq - vp));
+      atomicAddFloat(out_aa_u32, base_p + c, alpha_p * diff);
     if (alpha_q > 0.0f)
-      atomicAddFloat(out_aa_u32, base_q + c, alpha_q * (vp - vq));
+      atomicAddFloat(out_aa_u32, base_q + c, -alpha_q * diff);
   }
 }
 

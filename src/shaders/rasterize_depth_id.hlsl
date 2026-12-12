@@ -43,9 +43,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
   if (c0.w <= 0.0f || c1.w <= 0.0f || c2.w <= 0.0f)
     return;
 
-  float2 s0 = ndc_to_screen(c0.xy / c0.w, resolution);
-  float2 s1 = ndc_to_screen(c1.xy / c1.w, resolution);
-  float2 s2 = ndc_to_screen(c2.xy / c2.w, resolution);
+  float inv_w0 = 1.0f / c0.w;
+  float inv_w1 = 1.0f / c1.w;
+  float inv_w2 = 1.0f / c2.w;
+
+  float2 s0 = ndc_to_screen(c0.xy * inv_w0, resolution);
+  float2 s1 = ndc_to_screen(c1.xy * inv_w1, resolution);
+  float2 s2 = ndc_to_screen(c2.xy * inv_w2, resolution);
 
   float two_a = (s0.x - s1.x) * (s2.y - s1.y) - (s0.y - s1.y) * (s2.x - s1.x);
   if (abs(two_a) < kEpsDegen)
@@ -55,28 +59,41 @@ void main(uint3 dtid : SV_DispatchThreadID)
   if (cull_mode == 2 && two_a < 0.0f)
     return;
 
-  float inv_two_a = 1.0f / two_a;
   int ixmin = max(0, (int)floor(min(s0.x, min(s1.x, s2.x))));
   int ixmax = min((int)resolution.x - 1, (int)ceil(max(s0.x, max(s1.x, s2.x))));
   int iymin = max(0, (int)floor(min(s0.y, min(s1.y, s2.y))));
   int iymax = min((int)resolution.y - 1, (int)ceil(max(s0.y, max(s1.y, s2.y))));
+  if (ixmin > ixmax || iymin > iymax)
+    return;
 
-  float d0 = c0.z / c0.w;
-  float d1 = c1.z / c1.w;
-  float d2 = c2.z / c2.w;
+  float inv_two_a = 1.0f / two_a;
+  float d0 = c0.z * inv_w0;
+  float d1 = c1.z * inv_w1;
+  float d2 = c2.z * inv_w2;
+
+  float du_dx = (s0.y - s2.y) * inv_two_a;
+  float du_dy = -(s0.x - s2.x) * inv_two_a;
+  float dv_dx = (s1.y - s0.y) * inv_two_a;
+  float dv_dy = -(s1.x - s0.x) * inv_two_a;
+
+  float qx0 = (float)ixmin;
+  float qy0 = (float)iymin;
+  float u_base = ((qx0 - s2.x) * (s0.y - s2.y) - (qy0 - s2.y) * (s0.x - s2.x)) * inv_two_a;
+  float v_base = ((qx0 - s0.x) * (s1.y - s0.y) - (qy0 - s0.y) * (s1.x - s0.x)) * inv_two_a;
+  uint64_t tri_low = (uint64_t)(tri + 1);
 
   for (int pj = iymin; pj <= iymax; ++pj)
   {
-    float qy = (float)pj;
+    float dy = (float)(pj - iymin);
+    float u_row = u_base + dy * du_dy;
+    float v_row = v_base + dy * dv_dy;
     uint row = (uint)pj * resolution.x;
+
     for (int pi = ixmin; pi <= ixmax; ++pi)
     {
-      float qx = (float)pi;
-      float e01 = (qx - s0.x) * (s1.y - s0.y) - (qy - s0.y) * (s1.x - s0.x);
-      float e20 = (qx - s2.x) * (s0.y - s2.y) - (qy - s2.y) * (s0.x - s2.x);
-
-      float u_bary = e20 * inv_two_a;
-      float v_bary = e01 * inv_two_a;
+      float dx = (float)(pi - ixmin);
+      float u_bary = u_row + dx * du_dx;
+      float v_bary = v_row + dx * dv_dx;
       float b0 = 1.0f - u_bary - v_bary;
       if (u_bary < -edge_epsilon || v_bary < -edge_epsilon || b0 < -edge_epsilon)
         continue;
@@ -85,8 +102,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
       if (depth < min_depth || depth > max_depth)
         continue;
 
-      uint64_t key = ((uint64_t)float_to_ordered_uint(depth) << 32) | (uint64_t)(tri + 1);
-      InterlockedMin(depth_id_buf[row + (uint)pi], key);
+      uint pix = row + (uint)pi;
+      uint64_t key = ((uint64_t)float_to_ordered_uint(depth) << 32) | tri_low;
+      // Early-Z pre-check avoids unnecessary 64-bit global atomic contention on occluded pixels
+      if (key < depth_id_buf[pix])
+      {
+        InterlockedMin(depth_id_buf[pix], key);
+      }
     }
   }
 }
