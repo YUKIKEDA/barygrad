@@ -151,11 +151,11 @@
       "width": 256,
       "height": 256,
       "triangles": 1152,
-      "median_ms": 0.221,
-      "mean_ms": 0.225,
-      "p95_ms": 0.254,
+      "median_ms": 0.216,
+      "mean_ms": 0.218,
+      "p95_ms": 0.229,
       "min_ms": 0.209,
-      "mpix_per_s": 296.8,
+      "mpix_per_s": 303.7,
       "samples": 5
     },
     {
@@ -164,11 +164,11 @@
       "width": 512,
       "height": 512,
       "triangles": 10368,
-      "median_ms": 0.524,
-      "mean_ms": 0.532,
-      "p95_ms": 0.577,
-      "min_ms": 0.483,
-      "mpix_per_s": 499.9,
+      "median_ms": 0.453,
+      "mean_ms": 0.458,
+      "p95_ms": 0.477,
+      "min_ms": 0.442,
+      "mpix_per_s": 579.2,
       "samples": 5
     },
     {
@@ -177,12 +177,38 @@
       "width": 1920,
       "height": 1080,
       "triangles": 51200,
-      "median_ms": 3.143,
-      "mean_ms": 3.15,
-      "p95_ms": 3.185,
-      "min_ms": 3.067,
-      "mpix_per_s": 659.8,
+      "median_ms": 3.136,
+      "mean_ms": 3.14,
+      "p95_ms": 3.245,
+      "min_ms": 2.963,
+      "mpix_per_s": 661.3,
       "samples": 5
+    },
+    {
+      "name": "d3d12/opt_iter_1080p_1m",
+      "backend": "d3d12",
+      "width": 1920,
+      "height": 1080,
+      "triangles": 1002528,
+      "median_ms": 4.181,
+      "mean_ms": 4.21,
+      "p95_ms": 4.344,
+      "min_ms": 4.164,
+      "mpix_per_s": 496.0,
+      "samples": 3
+    },
+    {
+      "name": "d3d12/opt_iter_1080p_8m",
+      "backend": "d3d12",
+      "width": 1920,
+      "height": 1080,
+      "triangles": 8000000,
+      "median_ms": 11.244,
+      "mean_ms": 11.25,
+      "p95_ms": 11.448,
+      "min_ms": 10.885,
+      "mpix_per_s": 184.4,
+      "samples": 3
     }
   ]
 }
