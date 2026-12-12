@@ -66,7 +66,7 @@ struct alignas(16) InterpAaCb
   uint32_t res_x;
   uint32_t res_y;
   uint32_t num_channels;
-  uint32_t pad;
+  uint32_t flags;
 };
 
 struct alignas(16) TextureFwdCb
@@ -143,11 +143,25 @@ Result<void> rasterize(
   const UINT64 depth_id_bytes = n_pixels * sizeof(uint64_t);
   const UINT64 geom_bytes = n_pixels * sizeof(GeometryPixel);
 
-  std::vector<uint64_t> clear_depth_id(static_cast<std::size_t>(n_pixels), 0xFFFFFFFF00000000ULL);
+  const bool need_init_clear = (impl->d_clear_depth_id_pixels < n_pixels);
+  GpuBuffer *up_clr = nullptr;
+  if (need_init_clear)
+  {
+    std::vector<uint64_t> clear_depth_id(static_cast<std::size_t>(n_pixels), 0xFFFFFFFF00000000ULL);
+    auto d_clr = create_buffer(
+        dev, depth_id_bytes, D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    if (!d_clr)
+      return std::unexpected(d_clr.error());
+    impl->d_clear_depth_id = std::move(*d_clr);
+    impl->d_clear_depth_id_pixels = n_pixels;
+    up_clr = impl->scratch.acquire_upload(dev, clear_depth_id.data(), depth_id_bytes);
+    if (!up_clr)
+      return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 clear upload buffer"});
+  }
 
   auto up_pos = impl->scratch.acquire_upload(dev, mesh.positions.data(), pos_bytes);
   auto up_idx = impl->scratch.acquire_upload(dev, mesh.indices.data(), idx_bytes);
-  auto up_clr = impl->scratch.acquire_upload(dev, clear_depth_id.data(), depth_id_bytes);
   auto d_pos = impl->scratch.acquire_default_uav(dev, pos_bytes);
   auto d_idx = impl->scratch.acquire_default_uav(dev, idx_bytes);
   auto d_depth_id = impl->scratch.acquire_default_uav(dev, depth_id_bytes);
@@ -175,16 +189,18 @@ Result<void> rasterize(
   geom_cb.clear_depth = opts.clear_depth;
   auto cb_geom = impl->scratch.acquire_cbv(dev, &geom_cb, sizeof(geom_cb));
 
-  if (!up_pos || !up_idx || !up_clr || !d_pos || !d_idx || !d_depth_id || !d_geom || !rb_geom || !cb_depth || !cb_geom)
+  if (!up_pos || !up_idx || !d_pos || !d_idx || !d_depth_id || !d_geom || !rb_geom || !cb_depth || !cb_geom)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 rasterize buffers"});
 
   if (auto ok = impl->begin_commands(); !ok)
     return ok;
   auto *cmd = impl->cmd_list.Get();
 
+  if (need_init_clear)
+    copy_to_default(cmd, impl->d_clear_depth_id, *up_clr, depth_id_bytes);
   copy_to_default(cmd, *d_pos, *up_pos, pos_bytes);
   copy_to_default(cmd, *d_idx, *up_idx, idx_bytes);
-  copy_to_default(cmd, *d_depth_id, *up_clr, depth_id_bytes);
+  copy_default_to_default(cmd, *d_depth_id, impl->d_clear_depth_id, depth_id_bytes);
 
   transition(cmd, *d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_idx, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -445,8 +461,8 @@ Result<void> antialias(
   copy_to_default(cmd, *d_idx, *up_idx, idx_bytes);
   copy_to_default(cmd, *d_geom, *up_geom, geom_bytes);
   copy_to_default(cmd, *d_img, *up_img, img_bytes);
-  // Initialize out_aa with in_image before atomic edge delta accumulation
-  copy_to_default(cmd, *d_out, *up_img, img_bytes);
+  // Initialize out_aa with in_image via VRAM-to-VRAM copy before edge delta accumulation
+  copy_default_to_default(cmd, *d_out, *d_img, img_bytes);
 
   transition(cmd, *d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_idx, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -656,42 +672,43 @@ Result<void> interpolate_backward(
   const UINT64 guv_bytes = n_pixels * 2 * sizeof(float);
   const UINT64 gw_bytes = nv * sizeof(float);
 
-  std::vector<uint32_t> zeros_attr(nv * static_cast<std::size_t>(C), 0u);
-  std::vector<float> zeros_uv(n_pixels * 2, 0.0f);
-  std::vector<uint32_t> zeros_w(nv, 0u);
+  std::vector<uint32_t> zeros_attr(write_attr ? nv * static_cast<std::size_t>(C) : 1u, 0u);
+  std::vector<uint32_t> zeros_w(write_w ? nv : 1u, 0u);
 
   auto up_pos = impl->scratch.acquire_upload(dev, mesh.positions.data(), pos_bytes);
   auto up_idx = impl->scratch.acquire_upload(dev, mesh.indices.data(), idx_bytes);
   auto up_geom = impl->scratch.acquire_upload(dev, geom.pixels.data(), geom_bytes);
   auto up_attr = impl->scratch.acquire_upload(dev, vtx_attr.data.data(), attr_bytes);
   auto up_gimg = impl->scratch.acquire_upload(dev, dL_d_image.data(), gimg_bytes);
-  auto up_z_attr = impl->scratch.acquire_upload(dev, zeros_attr.data(), attr_bytes);
-  auto up_z_uv = impl->scratch.acquire_upload(dev, zeros_uv.data(), guv_bytes);
-  auto up_z_w = impl->scratch.acquire_upload(dev, zeros_w.data(), gw_bytes);
+  GpuBuffer *up_z_attr = write_attr ? impl->scratch.acquire_upload(dev, zeros_attr.data(), attr_bytes) : nullptr;
+  GpuBuffer *up_z_w = write_w ? impl->scratch.acquire_upload(dev, zeros_w.data(), gw_bytes) : nullptr;
 
   auto d_pos = impl->scratch.acquire_default_uav(dev, pos_bytes);
   auto d_idx = impl->scratch.acquire_default_uav(dev, idx_bytes);
   auto d_geom = impl->scratch.acquire_default_uav(dev, geom_bytes);
   auto d_attr = impl->scratch.acquire_default_uav(dev, attr_bytes);
   auto d_gimg = impl->scratch.acquire_default_uav(dev, gimg_bytes);
-  auto d_gattr = impl->scratch.acquire_default_uav(dev, attr_bytes);
+  auto d_gattr = impl->scratch.acquire_default_uav(dev, write_attr ? attr_bytes : 4);
   auto d_guv = impl->scratch.acquire_default_uav(dev, guv_bytes);
-  auto d_gw = impl->scratch.acquire_default_uav(dev, gw_bytes);
+  auto d_gw = impl->scratch.acquire_default_uav(dev, write_w ? gw_bytes : 4);
 
-  auto rb_gattr = impl->scratch.acquire_readback(dev, attr_bytes);
-  auto rb_guv = impl->scratch.acquire_readback(dev, guv_bytes);
-  auto rb_gw = impl->scratch.acquire_readback(dev, gw_bytes);
+  auto rb_gattr = write_attr ? impl->scratch.acquire_readback(dev, attr_bytes) : nullptr;
+  auto rb_guv = write_uv ? impl->scratch.acquire_readback(dev, guv_bytes) : nullptr;
+  auto rb_gw = write_w ? impl->scratch.acquire_readback(dev, gw_bytes) : nullptr;
 
   InterpAaCb cb_data{};
   cb_data.mvp = to_hlsl_mat4(mvp);
   cb_data.res_x = static_cast<uint32_t>(geom.resolution.width);
   cb_data.res_y = static_cast<uint32_t>(geom.resolution.height);
   cb_data.num_channels = static_cast<uint32_t>(C);
+  cb_data.flags = (write_attr ? 1u : 0u) | (write_w ? 2u : 0u);
   auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
 
-  if (!up_pos || !up_idx || !up_geom || !up_attr || !up_gimg || !up_z_attr || !up_z_uv || !up_z_w ||
-      !d_pos || !d_idx || !d_geom || !d_attr || !d_gimg || !d_gattr || !d_guv || !d_gw ||
-      !rb_gattr || !rb_guv || !rb_gw || !cb)
+  if (!up_pos || !up_idx || !up_geom || !up_attr || !up_gimg ||
+      (write_attr && (!up_z_attr || !rb_gattr)) ||
+      (write_uv && !rb_guv) ||
+      (write_w && (!up_z_w || !rb_gw)) ||
+      !d_pos || !d_idx || !d_geom || !d_attr || !d_gimg || !d_gattr || !d_guv || !d_gw || !cb)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 interpolate_backward buffers"});
 
   if (auto ok = impl->begin_commands(); !ok)
@@ -703,9 +720,10 @@ Result<void> interpolate_backward(
   copy_to_default(cmd, *d_geom, *up_geom, geom_bytes);
   copy_to_default(cmd, *d_attr, *up_attr, attr_bytes);
   copy_to_default(cmd, *d_gimg, *up_gimg, gimg_bytes);
-  copy_to_default(cmd, *d_gattr, *up_z_attr, attr_bytes);
-  copy_to_default(cmd, *d_guv, *up_z_uv, guv_bytes);
-  copy_to_default(cmd, *d_gw, *up_z_w, gw_bytes);
+  if (write_attr)
+    copy_to_default(cmd, *d_gattr, *up_z_attr, attr_bytes);
+  if (write_w)
+    copy_to_default(cmd, *d_gw, *up_z_w, gw_bytes);
 
   transition(cmd, *d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_idx, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);

@@ -155,6 +155,78 @@ void rasterize_clipped_subtriangle(
     }
 }
 
+struct PreparedTri
+{
+    float u_base; // u at (ixmin, iymin)
+    float v_base; // v at (ixmin, iymin)
+    float du_dx;
+    float du_dy;
+    float dv_dx;
+    float dv_dy;
+    float d0;
+    float d1;
+    float d2;
+    int ixmin;
+    int ixmax;
+    int iymin;
+    int iymax;
+    uint32_t tri_id;
+};
+
+inline void rasterize_prepared_in_rows(
+    const PreparedTri &tri,
+    int y_lo,
+    int y_hi,
+    int width,
+    float eps,
+    float min_depth,
+    float max_depth,
+    GeometryPixel *pixels) noexcept
+{
+    const int py_start = std::max(tri.iymin, y_lo);
+    const int py_end = std::min(tri.iymax, y_hi);
+    if (py_start > py_end)
+        return;
+
+    const float du_dx = tri.du_dx;
+    const float dv_dx = tri.dv_dx;
+    const float d0 = tri.d0;
+    const float d1 = tri.d1;
+    const float d2 = tri.d2;
+    const int ixmin = tri.ixmin;
+    const int ixmax = tri.ixmax;
+    const int iymin = tri.iymin;
+    const uint32_t tri_id = tri.tri_id;
+
+    for (int pj = py_start; pj <= py_end; ++pj)
+    {
+        const float dy = static_cast<float>(pj - iymin);
+        const float u_row = tri.u_base + dy * tri.du_dy;
+        const float v_row = tri.v_base + dy * tri.dv_dy;
+        const std::size_t row_off = static_cast<std::size_t>(pj) * static_cast<std::size_t>(width);
+
+        for (int pi = ixmin; pi <= ixmax; ++pi)
+        {
+            const float dx = static_cast<float>(pi - ixmin);
+            const float u_bary = u_row + dx * du_dx;
+            const float v_bary = v_row + dx * dv_dx;
+            const float b0 = 1.0f - u_bary - v_bary;
+            if (u_bary < -eps || v_bary < -eps || b0 < -eps)
+                continue;
+
+            const float depth = b0 * d0 + u_bary * d1 + v_bary * d2;
+            if (depth < min_depth || depth > max_depth)
+                continue;
+
+            const std::size_t idx = row_off + static_cast<std::size_t>(pi);
+            if (depth < pixels[idx].depth)
+            {
+                pixels[idx] = GeometryPixel{u_bary, v_bary, depth, tri_id};
+            }
+        }
+    }
+}
+
 } // namespace
 
 Result<void> rasterize(
@@ -178,6 +250,13 @@ Result<void> rasterize(
 
     const auto proj = project_vertices(mesh, mvp, res);
     const float eps = opts.edge_epsilon;
+    const float min_d = opts.min_depth;
+    const float max_d = opts.max_depth;
+    const int width = res.width;
+    const int height = res.height;
+
+    std::vector<PreparedTri> prepared;
+    prepared.reserve(num_tris);
 
     for (std::size_t t = 0; t < num_tris; ++t)
     {
@@ -226,51 +305,77 @@ Result<void> rasterize(
         if (std::fabs(two_a) < kEpsDegen || should_cull(two_a, opts.cull_mode))
             continue;
 
-        const float inv_two_a = 1.0f / two_a;
-
         const int ixmin = std::max(0, static_cast<int>(std::floor(std::min({x0, x1, x2}))));
-        const int ixmax = std::min(res.width - 1, static_cast<int>(std::ceil(std::max({x0, x1, x2}))));
+        const int ixmax = std::min(width - 1, static_cast<int>(std::ceil(std::max({x0, x1, x2}))));
         const int iymin = std::max(0, static_cast<int>(std::floor(std::min({y0, y1, y2}))));
-        const int iymax = std::min(res.height - 1, static_cast<int>(std::ceil(std::max({y0, y1, y2}))));
+        const int iymax = std::min(height - 1, static_cast<int>(std::ceil(std::max({y0, y1, y2}))));
+        if (ixmin > ixmax || iymin > iymax)
+            continue;
 
+        const float inv_two_a = 1.0f / two_a;
         const float d0 = c0[2] / c0[3];
         const float d1 = c1[2] / c1[3];
         const float d2 = c2[2] / c2[3];
+        const float du_dx = (y0 - y2) * inv_two_a;
+        const float du_dy = -(x0 - x2) * inv_two_a;
+        const float dv_dx = (y1 - y0) * inv_two_a;
+        const float dv_dy = -(x1 - x0) * inv_two_a;
 
-        for (int pj = iymin; pj <= iymax; ++pj)
+        const float qx0 = static_cast<float>(ixmin);
+        const float qy0 = static_cast<float>(iymin);
+        const float u_base = ((qx0 - x2) * (y0 - y2) - (qy0 - y2) * (x0 - x2)) * inv_two_a;
+        const float v_base = ((qx0 - x0) * (y1 - y0) - (qy0 - y0) * (x1 - x0)) * inv_two_a;
+
+        prepared.push_back(PreparedTri{
+            u_base, v_base,
+            du_dx, du_dy, dv_dx, dv_dy,
+            d0, d1, d2,
+            ixmin, ixmax, iymin, iymax,
+            static_cast<uint32_t>(t + 1)});
+    }
+
+    if (prepared.empty())
+        return {};
+
+    GeometryPixel *pixels = out_geom.pixels.data();
+    const std::size_t n_threads = parallel_num_threads();
+
+    if (n_threads <= 1 || prepared.size() < 64 || height < 32)
+    {
+        for (const auto &tri : prepared)
+            rasterize_prepared_in_rows(tri, 0, height - 1, width, eps, min_d, max_d, pixels);
+        return {};
+    }
+
+    // Horizontal row-band binning: each thread owns disjoint scanline bands,
+    // giving lock-free, deterministic Z-buffer rasterization across all cores.
+    constexpr int kBandHeight = 16;
+    const std::size_t n_bands = static_cast<std::size_t>((height + kBandHeight - 1) / kBandHeight);
+    std::vector<std::vector<uint32_t>> band_tris(n_bands);
+    const std::size_t approx_per_band = std::max<std::size_t>(8, (prepared.size() * 2) / n_bands);
+    for (auto &b : band_tris)
+        b.reserve(approx_per_band);
+
+    for (std::size_t idx = 0; idx < prepared.size(); ++idx)
+    {
+        const int b0 = prepared[idx].iymin / kBandHeight;
+        const int b1 = prepared[idx].iymax / kBandHeight;
+        for (int b = b0; b <= b1; ++b)
+            band_tris[static_cast<std::size_t>(b)].push_back(static_cast<uint32_t>(idx));
+    }
+
+    parallel_for(n_bands, [&](std::size_t b_begin, std::size_t b_end)
+    {
+        for (std::size_t b = b_begin; b < b_end; ++b)
         {
-            const float qy = static_cast<float>(pj);
-            const std::size_t row_off = static_cast<std::size_t>(pj) * static_cast<std::size_t>(res.width);
-            for (int pi = ixmin; pi <= ixmax; ++pi)
+            const int y_lo = static_cast<int>(b) * kBandHeight;
+            const int y_hi = std::min(height - 1, y_lo + kBandHeight - 1);
+            for (const uint32_t tri_idx : band_tris[b])
             {
-                const float qx = static_cast<float>(pi);
-
-                const float e01 = (qx - x0) * (y1 - y0) - (qy - y0) * (x1 - x0);
-                const float e20 = (qx - x2) * (y0 - y2) - (qy - y2) * (x0 - x2);
-
-                const float u_bary = e20 * inv_two_a;
-                const float v_bary = e01 * inv_two_a;
-                const float b0 = 1.0f - u_bary - v_bary;
-
-                if (u_bary < -eps || v_bary < -eps || b0 < -eps)
-                    continue;
-
-                const float depth = b0 * d0 + u_bary * d1 + v_bary * d2;
-                if (depth < opts.min_depth || depth > opts.max_depth)
-                    continue;
-
-                const std::size_t idx = row_off + static_cast<std::size_t>(pi);
-                if (depth < out_geom.pixels[idx].depth)
-                {
-                    out_geom.pixels[idx] = GeometryPixel{
-                        u_bary,
-                        v_bary,
-                        depth,
-                        static_cast<uint32_t>(t + 1)};
-                }
+                rasterize_prepared_in_rows(prepared[tri_idx], y_lo, y_hi, width, eps, min_d, max_d, pixels);
             }
         }
-    }
+    }, 1);
 
     return {};
 }
@@ -335,100 +440,100 @@ Result<void> rasterize_backward(
                 const std::size_t row_off = pj_u * static_cast<std::size_t>(res.width);
                 for (int pi = 0; pi < res.width; ++pi)
                 {
-                const std::size_t idx = row_off + static_cast<std::size_t>(pi);
-                const GeometryPixel &gp = geom.pixels[idx];
-                if (gp.tri_id == 0)
-                    continue;
+                    const std::size_t idx = row_off + static_cast<std::size_t>(pi);
+                    const GeometryPixel &gp = geom.pixels[idx];
+                    if (gp.tri_id == 0)
+                        continue;
 
-                const std::size_t tri_idx = static_cast<std::size_t>(gp.tri_id - 1);
-                const uint32_t i0 = mesh.indices[3 * tri_idx + 0];
-                const uint32_t i1 = mesh.indices[3 * tri_idx + 1];
-                const uint32_t i2 = mesh.indices[3 * tri_idx + 2];
+                    const std::size_t tri_idx = static_cast<std::size_t>(gp.tri_id - 1);
+                    const uint32_t i0 = mesh.indices[3 * tri_idx + 0];
+                    const uint32_t i1 = mesh.indices[3 * tri_idx + 1];
+                    const uint32_t i2 = mesh.indices[3 * tri_idx + 2];
 
-                const Vec4 &c0 = proj.clip[i0];
-                const Vec4 &c1 = proj.clip[i1];
-                const Vec4 &c2 = proj.clip[i2];
-                if (c0[3] <= 0.0f || c1[3] <= 0.0f || c2[3] <= 0.0f)
-                    continue;
+                    const Vec4 &c0 = proj.clip[i0];
+                    const Vec4 &c1 = proj.clip[i1];
+                    const Vec4 &c2 = proj.clip[i2];
+                    if (c0[3] <= 0.0f || c1[3] <= 0.0f || c2[3] <= 0.0f)
+                        continue;
 
-                const float u = gp.u;
-                const float v = gp.v;
-                const float b0 = 1.0f - u - v;
+                    const float u = gp.u;
+                    const float v = gp.v;
+                    const float b0 = 1.0f - u - v;
 
-                float dL_du = has_uv ? grad_in.dL_d_uv[2 * idx + 0] : 0.0f;
-                float dL_dv = has_uv ? grad_in.dL_d_uv[2 * idx + 1] : 0.0f;
+                    float dL_du = has_uv ? grad_in.dL_d_uv[2 * idx + 0] : 0.0f;
+                    float dL_dv = has_uv ? grad_in.dL_d_uv[2 * idx + 1] : 0.0f;
 
-                if (has_depth)
-                {
-                    const float g_d = grad_in.dL_d_depth[idx];
-                    if (g_d != 0.0f)
+                    if (has_depth)
                     {
-                        const float d0 = c0[2] / c0[3];
-                        const float d1 = c1[2] / c1[3];
-                        const float d2 = c2[2] / c2[3];
-
-                        dL_du += g_d * (d1 - d0);
-                        dL_dv += g_d * (d2 - d0);
-
-                        const uint32_t vids[3] = {i0, i1, i2};
-                        const float bary[3] = {b0, u, v};
-                        for (int k = 0; k < 3; ++k)
+                        const float g_d = grad_in.dL_d_depth[idx];
+                        if (g_d != 0.0f)
                         {
-                            const uint32_t vi = vids[k];
-                            const float cw = proj.clip[vi][3];
-                            const float cz = proj.clip[vi][2];
-                            acc[vi][2] += g_d * bary[k] / cw;
-                            acc[vi][3] += -g_d * bary[k] * cz / (cw * cw);
+                            const float d0 = c0[2] / c0[3];
+                            const float d1 = c1[2] / c1[3];
+                            const float d2 = c2[2] / c2[3];
+
+                            dL_du += g_d * (d1 - d0);
+                            dL_dv += g_d * (d2 - d0);
+
+                            const uint32_t vids[3] = {i0, i1, i2};
+                            const float bary[3] = {b0, u, v};
+                            for (int k = 0; k < 3; ++k)
+                            {
+                                const uint32_t vi = vids[k];
+                                const float cw = proj.clip[vi][3];
+                                const float cz = proj.clip[vi][2];
+                                acc[vi][2] += g_d * bary[k] / cw;
+                                acc[vi][3] += -g_d * bary[k] * cz / (cw * cw);
+                            }
                         }
                     }
-                }
 
-                if (dL_du == 0.0f && dL_dv == 0.0f)
-                    continue;
+                    if (dL_du == 0.0f && dL_dv == 0.0f)
+                        continue;
 
-                const float x0 = proj.scr[i0][0], y0 = proj.scr[i0][1];
-                const float x1 = proj.scr[i1][0], y1 = proj.scr[i1][1];
-                const float x2 = proj.scr[i2][0], y2 = proj.scr[i2][1];
+                    const float x0 = proj.scr[i0][0], y0 = proj.scr[i0][1];
+                    const float x1 = proj.scr[i1][0], y1 = proj.scr[i1][1];
+                    const float x2 = proj.scr[i2][0], y2 = proj.scr[i2][1];
 
-                const float two_a = (x0 - x1) * (y2 - y1) - (y0 - y1) * (x2 - x1);
-                if (std::fabs(two_a) < kEpsDegen)
-                    continue;
-                const float inv_two_a = 1.0f / two_a;
+                    const float two_a = (x0 - x1) * (y2 - y1) - (y0 - y1) * (x2 - x1);
+                    if (std::fabs(two_a) < kEpsDegen)
+                        continue;
+                    const float inv_two_a = 1.0f / two_a;
 
-                const float qx = static_cast<float>(pi);
+                    const float qx = static_cast<float>(pi);
 
-                const float dE20_dx[3] = {-(qy - y2), 0.0f, (qy - y0)};
-                const float dE20_dy[3] = {(qx - x2), 0.0f, (x0 - qx)};
-                const float dE01_dx[3] = {(qy - y1), -(qy - y0), 0.0f};
-                const float dE01_dy[3] = {(x1 - qx), (qx - x0), 0.0f};
+                    const float dE20_dx[3] = {-(qy - y2), 0.0f, (qy - y0)};
+                    const float dE20_dy[3] = {(qx - x2), 0.0f, (x0 - qx)};
+                    const float dE01_dx[3] = {(qy - y1), -(qy - y0), 0.0f};
+                    const float dE01_dy[3] = {(x1 - qx), (qx - x0), 0.0f};
 
-                const float d2A_dx[3] = {(y2 - y1), (y0 - y2), -(y0 - y1)};
-                const float d2A_dy[3] = {-(x2 - x1), (x2 - x0), (x0 - x1)};
+                    const float d2A_dx[3] = {(y2 - y1), (y0 - y2), -(y0 - y1)};
+                    const float d2A_dy[3] = {-(x2 - x1), (x2 - x0), (x0 - x1)};
 
-                const uint32_t vids[3] = {i0, i1, i2};
-                for (int k = 0; k < 3; ++k)
-                {
-                    const float du_dxk = (dE20_dx[k] - u * d2A_dx[k]) * inv_two_a;
-                    const float du_dyk = (dE20_dy[k] - u * d2A_dy[k]) * inv_two_a;
-                    const float dv_dxk = (dE01_dx[k] - v * d2A_dx[k]) * inv_two_a;
-                    const float dv_dyk = (dE01_dy[k] - v * d2A_dy[k]) * inv_two_a;
+                    const uint32_t vids[3] = {i0, i1, i2};
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        const float du_dxk = (dE20_dx[k] - u * d2A_dx[k]) * inv_two_a;
+                        const float du_dyk = (dE20_dy[k] - u * d2A_dy[k]) * inv_two_a;
+                        const float dv_dxk = (dE01_dx[k] - v * d2A_dx[k]) * inv_two_a;
+                        const float dv_dyk = (dE01_dy[k] - v * d2A_dy[k]) * inv_two_a;
 
-                    const float dL_dsx = dL_du * du_dxk + dL_dv * dv_dxk;
-                    const float dL_dsy = dL_du * du_dyk + dL_dv * dv_dyk;
+                        const float dL_dsx = dL_du * du_dxk + dL_dv * dv_dxk;
+                        const float dL_dsy = dL_du * du_dyk + dL_dv * dv_dyk;
 
-                    const uint32_t vi = vids[k];
-                    const float cx = proj.clip[vi][0];
-                    const float cy = proj.clip[vi][1];
-                    const float cw = proj.clip[vi][3];
-                    const float cw2 = cw * cw;
+                        const uint32_t vi = vids[k];
+                        const float cx = proj.clip[vi][0];
+                        const float cy = proj.clip[vi][1];
+                        const float cw = proj.clip[vi][3];
+                        const float cw2 = cw * cw;
 
-                    acc[vi][0] += dL_dsx * half_w / cw;
-                    acc[vi][1] += dL_dsy * half_h / cw;
-                    acc[vi][3] += dL_dsx * half_w * (-cx / cw2) +
-                                           dL_dsy * half_h * (-cy / cw2);
+                        acc[vi][0] += dL_dsx * half_w / cw;
+                        acc[vi][1] += dL_dsy * half_h / cw;
+                        acc[vi][3] += dL_dsx * half_w * (-cx / cw2) +
+                                      dL_dsy * half_h * (-cy / cw2);
+                    }
                 }
             }
-        }
         }, 16);
 
         for (std::size_t t = 0; t < n_threads; ++t)

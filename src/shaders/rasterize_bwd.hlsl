@@ -39,6 +39,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
   if (gp.tri_id == 0)
     return;
 
+  float dL_du = ((flags & 1u) != 0) ? dL_d_uv_buf[idx].x : 0.0f;
+  float dL_dv = ((flags & 1u) != 0) ? dL_d_uv_buf[idx].y : 0.0f;
+  float g_d = ((flags & 2u) != 0) ? dL_d_depth_buf[idx] : 0.0f;
+  if (dL_du == 0.0f && dL_dv == 0.0f && g_d == 0.0f)
+    return;
+
   uint tri = gp.tri_id - 1;
   uint i0 = indices[3 * tri + 0];
   uint i1 = indices[3 * tri + 1];
@@ -56,10 +62,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
   float2 s1 = ndc_to_screen(c1.xy / c1.w, resolution);
   float2 s2 = ndc_to_screen(c2.xy / c2.w, resolution);
 
-  float dL_du = ((flags & 1u) != 0) ? dL_d_uv_buf[idx].x : 0.0f;
-  float dL_dv = ((flags & 1u) != 0) ? dL_d_uv_buf[idx].y : 0.0f;
-  float g_d = ((flags & 2u) != 0) ? dL_d_depth_buf[idx] : 0.0f;
-
   float dL_dcz_arr[3] = {0.0f, 0.0f, 0.0f};
   float dL_dcw_depth[3] = {0.0f, 0.0f, 0.0f};
 
@@ -75,8 +77,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float bary[3] = {b0, u, v};
     [unroll] for (int k = 0; k < 3; ++k)
     {
-      dL_dcz_arr[k] = g_d * bary[k] / clip_arr[k].w;
-      dL_dcw_depth[k] = -g_d * bary[k] * clip_arr[k].z / (clip_arr[k].w * clip_arr[k].w);
+      float inv_cw = 1.0f / clip_arr[k].w;
+      dL_dcz_arr[k] = g_d * bary[k] * inv_cw;
+      dL_dcw_depth[k] = -g_d * bary[k] * clip_arr[k].z * inv_cw * inv_cw;
     }
   }
 
@@ -113,14 +116,14 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     float cx = clips[k].x;
     float cy = clips[k].y;
-    float cw = clips[k].w;
-    float cw2 = cw * cw;
+    float inv_cw = 1.0f / clips[k].w;
+    float inv_cw2 = inv_cw * inv_cw;
 
     float4 dL_dclip = float4(
-        dL_dsx * half_w / cw,
-        dL_dsy * half_h / cw,
+        dL_dsx * half_w * inv_cw,
+        dL_dsy * half_h * inv_cw,
         dL_dcz_arr[k],
-        dL_dsx * half_w * (-cx / cw2) + dL_dsy * half_h * (-cy / cw2) + dL_dcw_depth[k]);
+        dL_dsx * half_w * (-cx * inv_cw2) + dL_dsy * half_h * (-cy * inv_cw2) + dL_dcw_depth[k]);
 
     float4 gm = mul(model_view_proj, dL_dclip);
     uint vi = vids[k];

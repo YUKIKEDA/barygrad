@@ -66,7 +66,7 @@ struct alignas(16) InterpAaCb
   uint32_t res_x;
   uint32_t res_y;
   uint32_t num_channels;
-  uint32_t pad;
+  uint32_t flags;
 };
 
 struct alignas(16) LossMseCb
@@ -114,6 +114,7 @@ struct Optimizer::Impl
   GpuBuffer d_idx;
   GpuBuffer d_attr;
   GpuBuffer d_depth_id;
+  GpuBuffer d_clear_depth_id;
   GpuBuffer d_geom;
   GpuBuffer d_img;
   GpuBuffer d_aa;
@@ -131,11 +132,7 @@ struct Optimizer::Impl
   GpuBuffer d_loss_accum;
 
   // Reusable clear upload buffers
-  GpuBuffer up_clear_depth_id;
   GpuBuffer up_zero_pos;
-  GpuBuffer up_zero_attr;
-  GpuBuffer up_zero_uv;
-  GpuBuffer up_zero_w;
   GpuBuffer up_zero_loss;
 };
 
@@ -177,7 +174,8 @@ Result<Optimizer> Optimizer::create(Context &ctx, Resolution res, int attr_chann
   impl->res = res;
   impl->attr_channels = attr_channels;
 
-  auto *dev = ctx.impl()->device.Get();
+  auto *cimpl = ctx.impl();
+  auto *dev = cimpl->device.Get();
   const UINT64 n_pixels = res.num_pixels();
   const UINT64 img_bytes = n_pixels * static_cast<UINT64>(attr_channels) * sizeof(float);
   const UINT64 depth_bytes = n_pixels * sizeof(float);
@@ -186,7 +184,6 @@ Result<Optimizer> Optimizer::create(Context &ctx, Resolution res, int attr_chann
   const UINT64 uv_bytes = n_pixels * 2 * sizeof(float);
 
   std::vector<uint64_t> clear_di(static_cast<std::size_t>(n_pixels), 0xFFFFFFFF00000000ULL);
-  std::vector<float> zero_uv(static_cast<std::size_t>(n_pixels * 2), 0.0f);
   const uint32_t zero_u32 = 0u;
 
   auto alloc_ok = [&](auto &dst, auto res_buf) -> bool
@@ -197,8 +194,13 @@ Result<Optimizer> Optimizer::create(Context &ctx, Resolution res, int attr_chann
     return true;
   };
 
+  auto up_clear_di = create_upload_buffer(dev, clear_di.data(), depth_id_bytes);
+
   const bool ok =
+      up_clear_di.has_value() &&
       alloc_ok(impl->d_depth_id, create_default_uav_buffer(dev, depth_id_bytes)) &&
+      alloc_ok(impl->d_clear_depth_id, create_buffer(dev, depth_id_bytes, D3D12_HEAP_TYPE_DEFAULT,
+                                                     D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON)) &&
       alloc_ok(impl->d_geom, create_default_uav_buffer(dev, geom_bytes)) &&
       alloc_ok(impl->d_img, create_default_uav_buffer(dev, img_bytes)) &&
       alloc_ok(impl->d_aa, create_default_uav_buffer(dev, img_bytes)) &&
@@ -208,13 +210,22 @@ Result<Optimizer> Optimizer::create(Context &ctx, Resolution res, int attr_chann
       alloc_ok(impl->d_dL_d_img, create_default_uav_buffer(dev, img_bytes)) &&
       alloc_ok(impl->d_dL_d_depth, create_default_uav_buffer(dev, depth_bytes)) &&
       alloc_ok(impl->d_dL_d_uv, create_default_uav_buffer(dev, uv_bytes)) &&
+      alloc_ok(impl->d_dL_d_attr, create_default_uav_buffer(dev, sizeof(uint32_t))) &&
+      alloc_ok(impl->d_dL_d_clip_w, create_default_uav_buffer(dev, sizeof(uint32_t))) &&
       alloc_ok(impl->d_loss_accum, create_default_uav_buffer(dev, sizeof(uint32_t))) &&
-      alloc_ok(impl->up_clear_depth_id, create_upload_buffer(dev, clear_di.data(), depth_id_bytes)) &&
-      alloc_ok(impl->up_zero_uv, create_upload_buffer(dev, zero_uv.data(), uv_bytes)) &&
       alloc_ok(impl->up_zero_loss, create_upload_buffer(dev, &zero_u32, sizeof(uint32_t)));
 
   if (!ok)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer image buffers"});
+
+  // Upload the depth_id clear pattern once into VRAM (DEFAULT heap) so every
+  // iteration clears via fast VRAM-to-VRAM copy instead of PCIe upload traffic.
+  if (auto cmd_ok = cimpl->begin_commands(); !cmd_ok)
+    return std::unexpected(cmd_ok.error());
+  copy_to_default(cimpl->cmd_list.Get(), impl->d_clear_depth_id, *up_clear_di, depth_id_bytes);
+  transition(cimpl->cmd_list.Get(), impl->d_clear_depth_id, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  if (auto sub_ok = cimpl->submit_and_wait(); !sub_ok)
+    return std::unexpected(sub_ok.error());
 
   return Optimizer(std::move(impl));
 }
@@ -242,11 +253,8 @@ Result<void> Optimizer::set_scene(
   const UINT64 pos_bytes = mesh.positions.size_bytes();
   const UINT64 idx_bytes = mesh.indices.size_bytes();
   const UINT64 attr_bytes = vtx_attr.data.size_bytes();
-  const UINT64 w_bytes = impl_->num_vertices * sizeof(float);
 
   std::vector<uint32_t> z_pos(mesh.positions.size(), 0u);
-  std::vector<uint32_t> z_attr(vtx_attr.data.size(), 0u);
-  std::vector<uint32_t> z_w(impl_->num_vertices, 0u);
 
   auto up_pos = create_upload_buffer(dev, mesh.positions.data(), pos_bytes);
   auto up_idx = create_upload_buffer(dev, mesh.indices.data(), idx_bytes);
@@ -257,14 +265,10 @@ Result<void> Optimizer::set_scene(
   auto d_gpos = create_default_uav_buffer(dev, pos_bytes);
   auto d_adam_m = create_default_uav_buffer(dev, pos_bytes);
   auto d_adam_v = create_default_uav_buffer(dev, pos_bytes);
-  auto d_gattr = create_default_uav_buffer(dev, attr_bytes);
-  auto d_gw = create_default_uav_buffer(dev, w_bytes);
   auto up_z_pos = create_upload_buffer(dev, z_pos.data(), pos_bytes);
-  auto up_z_attr = create_upload_buffer(dev, z_attr.data(), attr_bytes);
-  auto up_z_w = create_upload_buffer(dev, z_w.data(), w_bytes);
 
   if (!up_pos || !up_idx || !up_attr || !d_pos || !d_idx || !d_attr ||
-      !d_gpos || !d_adam_m || !d_adam_v || !d_gattr || !d_gw || !up_z_pos || !up_z_attr || !up_z_w)
+      !d_gpos || !d_adam_m || !d_adam_v || !up_z_pos)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer scene buffers"});
 
   impl_->d_pos = std::move(*d_pos);
@@ -273,11 +277,7 @@ Result<void> Optimizer::set_scene(
   impl_->d_dL_d_pos = std::move(*d_gpos);
   impl_->d_adam_m = std::move(*d_adam_m);
   impl_->d_adam_v = std::move(*d_adam_v);
-  impl_->d_dL_d_attr = std::move(*d_gattr);
-  impl_->d_dL_d_clip_w = std::move(*d_gw);
   impl_->up_zero_pos = std::move(*up_z_pos);
-  impl_->up_zero_attr = std::move(*up_z_attr);
-  impl_->up_zero_w = std::move(*up_z_w);
 
   if (auto ok = cimpl->begin_commands(); !ok)
     return ok;
@@ -357,10 +357,7 @@ Result<float> Optimizer::run(int num_iterations, float learning_rate)
   const UINT64 n_pixels = impl_->res.num_pixels();
   const UINT64 img_bytes = n_pixels * static_cast<UINT64>(impl_->attr_channels) * sizeof(float);
   const UINT64 depth_id_bytes = n_pixels * sizeof(uint64_t);
-  const UINT64 uv_bytes = n_pixels * 2 * sizeof(float);
   const UINT64 pos_bytes = impl_->num_vertices * 3 * sizeof(float);
-  const UINT64 attr_bytes = impl_->num_vertices * static_cast<UINT64>(impl_->attr_channels) * sizeof(float);
-  const UINT64 w_bytes = impl_->num_vertices * sizeof(float);
 
   RasterDepthCb depth_cb{};
   depth_cb.mvp = to_hlsl_mat4(impl_->mvp);
@@ -388,11 +385,14 @@ Result<float> Optimizer::run(int num_iterations, float learning_rate)
   interp_fwd_cb.num_channels = static_cast<uint32_t>(impl_->attr_channels);
   interp_fwd_cb.background_value = 0.0f;
 
+  // flags = 0: Optimizer only needs dL_d_uv from interpolate_bwd, skipping dead
+  // global CAS atomics on dL_d_vtx_attr and dL_d_clip_w.
   InterpAaCb aa_cb{};
   aa_cb.mvp = to_hlsl_mat4(impl_->mvp);
   aa_cb.res_x = w;
   aa_cb.res_y = h;
   aa_cb.num_channels = static_cast<uint32_t>(impl_->attr_channels);
+  aa_cb.flags = 0u;
 
   LossMseCb loss_cb_skip{};
   loss_cb_skip.res_x = w;
@@ -453,11 +453,11 @@ Result<float> Optimizer::run(int num_iterations, float learning_rate)
   for (int iter = 0; iter < num_iterations; ++iter)
   {
     const bool is_last_iter = (iter + 1 == num_iterations);
-    // 1. Clear depth_id and per-iteration accumulators (d_dL_d_pos is zeroed by vertex_update)
-    copy_to_default(cmd, impl_->d_depth_id, impl_->up_clear_depth_id, depth_id_bytes);
+    // 1. Clear depth_id via VRAM-to-VRAM copy (d_dL_d_uv is overwritten per pixel by InterpolateBwd,
+    //    and d_dL_d_pos is zeroed at the end of each iteration by VertexUpdate)
+    copy_default_to_default(cmd, impl_->d_depth_id, impl_->d_clear_depth_id, depth_id_bytes);
     if (iter == 0)
       copy_to_default(cmd, impl_->d_dL_d_pos, impl_->up_zero_pos, pos_bytes);
-    copy_to_default(cmd, impl_->d_dL_d_uv, impl_->up_zero_uv, uv_bytes);
     if (is_last_iter)
       copy_to_default(cmd, impl_->d_loss_accum, impl_->up_zero_loss, sizeof(uint32_t));
 
@@ -497,9 +497,7 @@ Result<float> Optimizer::run(int num_iterations, float learning_rate)
     cmd->Dispatch(gx, gy, 1);
 
     // 5. Antialias Forward (seed d_aa = d_img, then apply edge deltas)
-    transition(cmd, impl_->d_img, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    transition(cmd, impl_->d_aa, D3D12_RESOURCE_STATE_COPY_DEST);
-    cmd->CopyBufferRegion(impl_->d_aa.resource.Get(), 0, impl_->d_img.resource.Get(), 0, img_bytes);
+    copy_default_to_default(cmd, impl_->d_aa, impl_->d_img, img_bytes);
     transition(cmd, impl_->d_img, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     transition(cmd, impl_->d_aa, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     cmd->SetPipelineState(cimpl->pso(ShaderId::AntialiasFwd));
@@ -530,9 +528,7 @@ Result<float> Optimizer::run(int num_iterations, float learning_rate)
     cmd->Dispatch(gx, gy, 1);
 
     // 7. Antialias Backward (seed d_dL_d_img = d_dL_d_aa)
-    transition(cmd, impl_->d_dL_d_aa, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    transition(cmd, impl_->d_dL_d_img, D3D12_RESOURCE_STATE_COPY_DEST);
-    cmd->CopyBufferRegion(impl_->d_dL_d_img.resource.Get(), 0, impl_->d_dL_d_aa.resource.Get(), 0, img_bytes);
+    copy_default_to_default(cmd, impl_->d_dL_d_img, impl_->d_dL_d_aa, img_bytes);
     transition(cmd, impl_->d_dL_d_aa, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     transition(cmd, impl_->d_dL_d_img, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     transition(cmd, impl_->d_dL_d_pos, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -547,7 +543,7 @@ Result<float> Optimizer::run(int num_iterations, float learning_rate)
     cmd->SetComputeRootUnorderedAccessView(kRootUav1, impl_->d_dL_d_pos.gpu_va());
     cmd->Dispatch(gx, gy, 1);
 
-    // 8. Interpolate Backward
+    // 8. Interpolate Backward (writes d_dL_d_uv directly; skips attr & clip_w CAS via flags=0)
     transition(cmd, impl_->d_dL_d_img, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     transition(cmd, impl_->d_dL_d_attr, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     transition(cmd, impl_->d_dL_d_uv, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -578,7 +574,7 @@ Result<float> Optimizer::run(int num_iterations, float learning_rate)
     cmd->SetComputeRootUnorderedAccessView(kRootUav0, impl_->d_dL_d_pos.gpu_va());
     cmd->Dispatch(gx, gy, 1);
 
-    // 10. SGD / Adam Vertex Update
+    // 10. Adam Vertex Update
     uav_barrier(cmd, impl_->d_dL_d_pos.resource.Get());
     transition(cmd, impl_->d_pos, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     transition(cmd, impl_->d_adam_m, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);

@@ -19,10 +19,10 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <format>
 #include <string>
 #include <string_view>
-#include <deque>
 
 namespace barygrad::d3d12::detail
 {
@@ -238,6 +238,19 @@ inline void copy_to_default(
   cmd->CopyBufferRegion(dst_default.resource.Get(), 0, src_upload.resource.Get(), 0, size_bytes);
 }
 
+inline void copy_default_to_default(
+    ID3D12GraphicsCommandList *cmd,
+    GpuBuffer &dst_default,
+    GpuBuffer &src_default,
+    UINT64 size_bytes)
+{
+  if (size_bytes == 0)
+    return;
+  transition(cmd, src_default, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  transition(cmd, dst_default, D3D12_RESOURCE_STATE_COPY_DEST);
+  cmd->CopyBufferRegion(dst_default.resource.Get(), 0, src_default.resource.Get(), 0, size_bytes);
+}
+
 inline void copy_to_readback(
     ID3D12GraphicsCommandList *cmd,
     GpuBuffer &dst_readback,
@@ -402,6 +415,8 @@ struct Context::Impl
   detail::ComPtr<ID3D12RootSignature> root_sig;
   std::array<detail::ComPtr<ID3D12PipelineState>, static_cast<std::size_t>(detail::ShaderId::Count)> psos;
   detail::ScratchPool scratch;
+  detail::GpuBuffer d_clear_depth_id;
+  UINT64 d_clear_depth_id_pixels = 0;
 
   ~Impl()
   {

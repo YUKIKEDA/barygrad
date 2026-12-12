@@ -21,11 +21,11 @@
       "width": 512,
       "height": 512,
       "triangles": 10368,
-      "median_ms": 1.7601,
-      "mean_ms": 1.7757,
-      "p95_ms": 2.2992,
-      "min_ms": 1.5827,
-      "mpix_per_s": 148.9397,
+      "median_ms": 1.4952,
+      "mean_ms": 1.4654,
+      "p95_ms": 1.6302,
+      "min_ms": 1.316,
+      "mpix_per_s": 175.325,
       "samples": 15
     },
     {
