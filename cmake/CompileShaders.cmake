@@ -19,6 +19,7 @@ function(barygrad_compile_shaders TARGET_NAME OUT_HEADER_DIR)
     rasterize_geom_interp
     rasterize_bwd
     interp_raster_bwd
+    antialias_interp_raster_bwd
     interpolate_fwd
     interpolate_bwd
     antialias_fwd

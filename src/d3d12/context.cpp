@@ -7,6 +7,7 @@
 // Embedded DXIL bytecodes generated at build time via DXC -Fh
 #include "antialias_bwd_dxil.h"
 #include "antialias_fwd_dxil.h"
+#include "antialias_interp_raster_bwd_dxil.h"
 #include "antialias_loss_fwd_dxil.h"
 #include "interp_raster_bwd_dxil.h"
 #include "interpolate_bwd_dxil.h"
@@ -53,8 +54,8 @@ namespace
   params[kRootCbv0].Descriptor = {0, 0, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE};
   params[kRootCbv0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
-  // t0..t4: SRVs
-  for (UINT i = 0; i < 5; ++i)
+  // t0..t5: SRVs
+  for (UINT i = 0; i < 6; ++i)
   {
     params[kRootSrv0 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
     params[kRootSrv0 + i].Descriptor = {i, 0, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
@@ -223,6 +224,7 @@ Result<Context> Context::create()
       {ShaderId::RasterizeGeomInterp, g_rasterize_geom_interp_dxil, sizeof(g_rasterize_geom_interp_dxil), "rasterize_geom_interp"},
       {ShaderId::RasterizeBwd, g_rasterize_bwd_dxil, sizeof(g_rasterize_bwd_dxil), "rasterize_bwd"},
       {ShaderId::InterpRasterBwd, g_interp_raster_bwd_dxil, sizeof(g_interp_raster_bwd_dxil), "interp_raster_bwd"},
+      {ShaderId::AntialiasInterpRasterBwd, g_antialias_interp_raster_bwd_dxil, sizeof(g_antialias_interp_raster_bwd_dxil), "antialias_interp_raster_bwd"},
       {ShaderId::InterpolateFwd, g_interpolate_fwd_dxil, sizeof(g_interpolate_fwd_dxil), "interpolate_fwd"},
       {ShaderId::InterpolateBwd, g_interpolate_bwd_dxil, sizeof(g_interpolate_bwd_dxil), "interpolate_bwd"},
       {ShaderId::AntialiasFwd, g_antialias_fwd_dxil, sizeof(g_antialias_fwd_dxil), "antialias_fwd"},

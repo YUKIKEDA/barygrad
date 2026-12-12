@@ -31,19 +31,20 @@ using Microsoft::WRL::ComPtr;
 
 // Shared root parameter indices for all compute shaders:
 // 0: CBV (b0)
-// 1..5: SRV (t0..t4)
-// 6..9: UAV (u0..u3)
+// 1..6: SRV (t0..t5)
+// 7..10: UAV (u0..u3)
 inline constexpr UINT kRootCbv0 = 0;
 inline constexpr UINT kRootSrv0 = 1;
 inline constexpr UINT kRootSrv1 = 2;
 inline constexpr UINT kRootSrv2 = 3;
 inline constexpr UINT kRootSrv3 = 4;
 inline constexpr UINT kRootSrv4 = 5;
-inline constexpr UINT kRootUav0 = 6;
-inline constexpr UINT kRootUav1 = 7;
-inline constexpr UINT kRootUav2 = 8;
-inline constexpr UINT kRootUav3 = 9;
-inline constexpr UINT kRootParamCount = 10;
+inline constexpr UINT kRootSrv5 = 6;
+inline constexpr UINT kRootUav0 = 7;
+inline constexpr UINT kRootUav1 = 8;
+inline constexpr UINT kRootUav2 = 9;
+inline constexpr UINT kRootUav3 = 10;
+inline constexpr UINT kRootParamCount = 11;
 
 enum class ShaderId : std::size_t
 {
@@ -54,6 +55,7 @@ enum class ShaderId : std::size_t
   RasterizeGeomInterp,
   RasterizeBwd,
   InterpRasterBwd,
+  AntialiasInterpRasterBwd,
   InterpolateFwd,
   InterpolateBwd,
   AntialiasFwd,

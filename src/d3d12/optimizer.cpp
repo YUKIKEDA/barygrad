@@ -550,6 +550,21 @@ Result<float> Optimizer::run(int num_iterations, float learning_rate)
       cmd->SetComputeRootUnorderedAccessView(kRootUav0, impl_->d_dL_d_aa.gpu_va());
       cmd->SetComputeRootUnorderedAccessView(kRootUav1, impl_->d_loss_accum.gpu_va());
       cmd->Dispatch(gx, gy, 1);
+
+      // 5. Fused single-pass AntialiasBwd + InterpolateBwd + RasterizeBwd
+      //    Eliminates d_dL_d_img VRAM traffic (-50 MB/iter at 1080p) + redundant d_geom read (-33 MB/iter)
+      transition(cmd, impl_->d_dL_d_aa, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      transition(cmd, impl_->d_dL_d_pos, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      cmd->SetPipelineState(cimpl->pso(ShaderId::AntialiasInterpRasterBwd));
+      cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_aa->gpu_va());
+      cmd->SetComputeRootShaderResourceView(kRootSrv0, impl_->d_proj.gpu_va());
+      cmd->SetComputeRootShaderResourceView(kRootSrv1, impl_->d_idx.gpu_va());
+      cmd->SetComputeRootShaderResourceView(kRootSrv2, impl_->d_geom.gpu_va());
+      cmd->SetComputeRootShaderResourceView(kRootSrv3, impl_->d_img.gpu_va());
+      cmd->SetComputeRootShaderResourceView(kRootSrv4, impl_->d_dL_d_aa.gpu_va());
+      cmd->SetComputeRootShaderResourceView(kRootSrv5, impl_->d_attr.gpu_va());
+      cmd->SetComputeRootUnorderedAccessView(kRootUav0, impl_->d_dL_d_pos.gpu_va());
+      cmd->Dispatch(gx, gy, 1);
     }
     else
     {
@@ -576,42 +591,22 @@ Result<float> Optimizer::run(int num_iterations, float learning_rate)
       cmd->SetComputeRootUnorderedAccessView(kRootUav1, impl_->d_dL_d_depth.gpu_va());
       cmd->SetComputeRootUnorderedAccessView(kRootUav2, impl_->d_loss_accum.gpu_va());
       cmd->Dispatch(gx, gy, 1);
-    }
 
-    // 6. Lock-free image-gradient gather Antialias Backward (zero pre-copy)
-    transition(cmd, impl_->d_dL_d_aa, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    transition(cmd, impl_->d_dL_d_img, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    transition(cmd, impl_->d_dL_d_pos, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    cmd->SetPipelineState(cimpl->pso(ShaderId::AntialiasBwd));
-    cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_aa->gpu_va());
-    cmd->SetComputeRootShaderResourceView(kRootSrv0, impl_->d_pos.gpu_va());
-    cmd->SetComputeRootShaderResourceView(kRootSrv1, impl_->d_idx.gpu_va());
-    cmd->SetComputeRootShaderResourceView(kRootSrv2, impl_->d_geom.gpu_va());
-    cmd->SetComputeRootShaderResourceView(kRootSrv3, impl_->d_img.gpu_va());
-    cmd->SetComputeRootShaderResourceView(kRootSrv4, impl_->d_dL_d_aa.gpu_va());
-    cmd->SetComputeRootUnorderedAccessView(kRootUav0, impl_->d_dL_d_img.gpu_va());
-    cmd->SetComputeRootUnorderedAccessView(kRootUav1, impl_->d_dL_d_pos.gpu_va());
-    cmd->Dispatch(gx, gy, 1);
-
-    // 7. Backward through Interpolate + Rasterize
-    transition(cmd, impl_->d_dL_d_img, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    if (!use_depth_loss)
-    {
-      // Fused single-pass InterpolateBwd + RasterizeBwd reading ProjectedVertex cache
-      // with pre-MVP wave reduction
-      uav_barrier(cmd, impl_->d_dL_d_pos.resource.Get());
-      cmd->SetPipelineState(cimpl->pso(ShaderId::InterpRasterBwd));
+      transition(cmd, impl_->d_dL_d_aa, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      transition(cmd, impl_->d_dL_d_img, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      transition(cmd, impl_->d_dL_d_pos, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      cmd->SetPipelineState(cimpl->pso(ShaderId::AntialiasBwd));
       cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_aa->gpu_va());
-      cmd->SetComputeRootShaderResourceView(kRootSrv0, impl_->d_proj.gpu_va());
+      cmd->SetComputeRootShaderResourceView(kRootSrv0, impl_->d_pos.gpu_va());
       cmd->SetComputeRootShaderResourceView(kRootSrv1, impl_->d_idx.gpu_va());
       cmd->SetComputeRootShaderResourceView(kRootSrv2, impl_->d_geom.gpu_va());
-      cmd->SetComputeRootShaderResourceView(kRootSrv3, impl_->d_attr.gpu_va());
-      cmd->SetComputeRootShaderResourceView(kRootSrv4, impl_->d_dL_d_img.gpu_va());
-      cmd->SetComputeRootUnorderedAccessView(kRootUav0, impl_->d_dL_d_pos.gpu_va());
+      cmd->SetComputeRootShaderResourceView(kRootSrv3, impl_->d_img.gpu_va());
+      cmd->SetComputeRootShaderResourceView(kRootSrv4, impl_->d_dL_d_aa.gpu_va());
+      cmd->SetComputeRootUnorderedAccessView(kRootUav0, impl_->d_dL_d_img.gpu_va());
+      cmd->SetComputeRootUnorderedAccessView(kRootUav1, impl_->d_dL_d_pos.gpu_va());
       cmd->Dispatch(gx, gy, 1);
-    }
-    else
-    {
+
+      transition(cmd, impl_->d_dL_d_img, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       transition(cmd, impl_->d_dL_d_attr, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       transition(cmd, impl_->d_dL_d_uv, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       transition(cmd, impl_->d_dL_d_clip_w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -641,7 +636,7 @@ Result<float> Optimizer::run(int num_iterations, float learning_rate)
       cmd->Dispatch(gx, gy, 1);
     }
 
-    // 8. Adam Vertex Update
+    // 6. Adam Vertex Update
     uav_barrier(cmd, impl_->d_dL_d_pos.resource.Get());
     transition(cmd, impl_->d_pos, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     transition(cmd, impl_->d_adam_m, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
