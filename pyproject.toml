@@ -1,0 +1,31 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "nanobind>=2.0"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "barygrad"
+version = "0.1.0"
+description = "CUDA-free C++23 differentiable rasterizer with CPU and Direct3D 12 backends"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+torch = ["torch>=2.0"]
+dev = ["pytest>=8.0"]
+
+[project.urls]
+Homepage = "https://github.com/YUKIKEDA/barygrad"
+Repository = "https://github.com/YUKIKEDA/barygrad"
+
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+wheel.packages = ["python/barygrad"]
+cmake.build-type = "Release"
+cmake.define.BARYGRAD_BUILD_PYTHON = "ON"
+cmake.define.BARYGRAD_BUILD_TESTS = "OFF"
+cmake.define.BARYGRAD_BUILD_EXAMPLES = "OFF"
+cmake.define.BARYGRAD_BUILD_BENCHMARKS = "OFF"

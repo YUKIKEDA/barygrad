@@ -1,0 +1,174 @@
+# SPDX-License-Identifier: MIT
+"""pytest suite for barygrad Python bindings (CPU, optional D3D12, optional PyTorch)."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+import barygrad as bg
+
+
+def _sample_triangle():
+    positions = np.array(
+        [
+            [-0.6, -0.5, 0.2],
+            [0.7, -0.4, 0.3],
+            [0.1, 0.7, 0.25],
+        ],
+        dtype=np.float32,
+    )
+    indices = np.array([[0, 1, 2]], dtype=np.uint32)
+    colors = np.array(
+        [
+            [1.0, 0.1, 0.2],
+            [0.1, 1.0, 0.3],
+            [0.2, 0.3, 1.0],
+        ],
+        dtype=np.float32,
+    )
+    mvp = bg.identity_mat4()
+    return positions, indices, colors, mvp
+
+
+def test_version_and_identity():
+    assert bg.__version__ == f"{bg.VERSION_MAJOR}.{bg.VERSION_MINOR}.{bg.VERSION_PATCH}"
+    mvp = bg.identity_mat4()
+    assert mvp.shape == (4, 4)
+    assert mvp.dtype == np.float32
+    np.testing.assert_allclose(mvp, np.eye(4, dtype=np.float32))
+
+
+def test_cpu_forward_and_extractors():
+    pos, idx, colors, mvp = _sample_triangle()
+    geom = bg.cpu.rasterize(pos, idx, mvp, (32, 32))
+    assert geom.width == 32 and geom.height == 32
+
+    tri_id = geom.tri_id()
+    depth = geom.depth()
+    uv = geom.uv()
+    assert tri_id.shape == (32, 32) and tri_id.dtype == np.uint32
+    assert depth.shape == (32, 32) and depth.dtype == np.float32
+    assert uv.shape == (32, 32, 2) and uv.dtype == np.float32
+    assert np.any(tri_id == 1)
+
+    np.testing.assert_array_equal(tri_id, bg.cpu.pix2tri(pos, idx, mvp, (32, 32)))
+    np.testing.assert_allclose(depth, bg.cpu.pix2depth(pos, idx, mvp, (32, 32)))
+
+    img = bg.cpu.interpolate(pos, idx, mvp, geom, colors)
+    assert img.shape == (32, 32, 3) and img.dtype == np.float32
+    aa = bg.cpu.antialias(pos, idx, mvp, geom, img)
+    assert aa.shape == (32, 32, 3) and aa.dtype == np.float32
+
+
+def test_cpu_backward_and_adam_optimization():
+    target_pos, idx, colors, mvp = _sample_triangle()
+    init_pos = target_pos.copy()
+    init_pos[0, 0] += 0.12
+    init_pos[1, 1] -= 0.10
+
+    res = (32, 32)
+    t_geom = bg.cpu.rasterize(target_pos, idx, mvp, res)
+    t_img = bg.cpu.interpolate(target_pos, idx, mvp, t_geom, colors)
+    t_aa = bg.cpu.antialias(target_pos, idx, mvp, t_geom, t_img)
+
+    pos = init_pos.copy()
+    adam = bg.Adam(pos.size, bg.AdamOptions(lr=0.02))
+
+    losses = []
+    for _ in range(25):
+        geom = bg.cpu.rasterize(pos, idx, mvp, res)
+        img = bg.cpu.interpolate(pos, idx, mvp, geom, colors)
+        aa = bg.cpu.antialias(pos, idx, mvp, geom, img)
+        diff = aa - t_aa
+        losses.append(float(np.mean(diff * diff)))
+        dL_d_aa = (2.0 / diff.size) * diff.astype(np.float32)
+
+        dL_d_img, g_pos_aa = bg.cpu.antialias_backward(pos, idx, mvp, geom, img, dL_d_aa)
+        _, g_uv, g_w = bg.cpu.interpolate_backward(pos, idx, mvp, geom, colors, dL_d_img)
+        g_pos_rast = bg.cpu.rasterize_backward(pos, idx, mvp, geom, dL_d_uv=g_uv, dL_d_clip_w=g_w)
+        adam.step(pos, g_pos_aa + g_pos_rast)
+
+    assert losses[-1] < losses[0] * 0.25
+    assert adam.step_count == 25
+
+
+def test_cpu_texture_forward_and_backward():
+    pos, idx, _, mvp = _sample_triangle()
+    uvs = np.array([[0.1, 0.1], [0.9, 0.1], [0.5, 0.9]], dtype=np.float32)
+    geom = bg.cpu.rasterize(pos, idx, mvp, (24, 24))
+    uv_img = bg.cpu.interpolate(pos, idx, mvp, geom, uvs)
+
+    tex = np.linspace(0.0, 1.0, 8 * 8 * 3, dtype=np.float32).reshape(8, 8, 3)
+    opts = bg.TextureOptions(bg.TextureFilterMode.BILINEAR, bg.TextureBoundaryMode.CLAMP, 0.0)
+    sampled = bg.cpu.texture(tex, uv_img, geom, opts)
+    assert sampled.shape == (24, 24, 3)
+
+    dL_d_img = np.ones_like(sampled)
+    g_tex, g_uv = bg.cpu.texture_backward(tex, uv_img, geom, dL_d_img, opts)
+    assert g_tex.shape == tex.shape
+    assert g_uv.shape == uv_img.shape
+    assert np.any(g_tex != 0.0)
+    assert np.any(g_uv != 0.0)
+
+
+@pytest.mark.skipif(not bg.HAS_D3D12, reason="D3D12 backend not built")
+def test_d3d12_parity_and_optimizer():
+    pos, idx, colors, mvp = _sample_triangle()
+    ctx = bg.d3d12.Context()
+    assert ctx.valid()
+
+    res = (32, 32)
+    geom_cpu = bg.cpu.rasterize(pos, idx, mvp, res)
+    geom_gpu = bg.d3d12.rasterize(ctx, pos, idx, mvp, res)
+    img_cpu = bg.cpu.interpolate(pos, idx, mvp, geom_cpu, colors)
+    img_gpu = bg.d3d12.interpolate(ctx, pos, idx, mvp, geom_cpu, colors)
+    np.testing.assert_allclose(img_cpu, img_gpu, atol=1e-4)
+
+    aa_cpu = bg.cpu.antialias(pos, idx, mvp, geom_cpu, img_cpu)
+    aa_gpu = bg.d3d12.antialias(ctx, pos, idx, mvp, geom_cpu, img_cpu)
+    np.testing.assert_allclose(aa_cpu, aa_gpu, atol=1e-3)
+
+    init_pos = pos.copy()
+    init_pos[0, 0] += 0.12
+    opt = bg.d3d12.Optimizer(ctx, res, attr_channels=3)
+    opt.set_scene(init_pos, idx, colors, mvp)
+    opt.set_target_image(aa_cpu)
+    loss1 = opt.run(1, 0.02)
+    loss30 = opt.run(30, 0.02)
+    assert loss30 < loss1
+
+    timings = opt.profile(5, 0.02)
+    assert len(timings) >= 6
+    out_pos = opt.read_positions()
+    assert out_pos.shape == pos.shape
+
+
+def test_torch_autograd_bridge():
+    torch = pytest.importorskip("torch")
+    import barygrad.torch as bgt
+
+    target_pos_np, idx_np, colors_np, mvp_np = _sample_triangle()
+    res = (24, 24)
+    t_geom = bg.cpu.rasterize(target_pos_np, idx_np, mvp_np, res)
+    t_img = bg.cpu.interpolate(target_pos_np, idx_np, mvp_np, t_geom, colors_np)
+    t_aa = torch.from_numpy(bg.cpu.antialias(target_pos_np, idx_np, mvp_np, t_geom, t_img))
+
+    pos = torch.tensor(target_pos_np + np.array([[0.1, -0.05, 0.0], [0.0, 0.08, 0.0], [-0.05, 0.0, 0.0]], dtype=np.float32), requires_grad=True)
+    colors = torch.tensor(colors_np, requires_grad=True)
+    optim = torch.optim.Adam([pos], lr=0.02)
+
+    losses = []
+    for _ in range(20):
+        optim.zero_grad()
+        geom, depth = bgt.rasterize(pos, idx_np, mvp_np, res)
+        img = bgt.interpolate(pos, idx_np, mvp_np, geom, colors)
+        aa = bgt.antialias(pos, idx_np, mvp_np, geom, img)
+        loss = torch.mean((aa - t_aa) ** 2) + 0.0 * torch.mean(depth)
+        loss.backward()
+        losses.append(float(loss.item()))
+        optim.step()
+
+    assert pos.grad is not None and torch.any(pos.grad != 0)
+    assert colors.grad is not None and torch.any(colors.grad != 0)
+    assert losses[-1] < losses[0] * 0.3

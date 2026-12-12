@@ -23,6 +23,7 @@
 #include "texture_fwd_dxil.h"
 #include "vertex_update_dxil.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -173,6 +174,16 @@ Result<Context> Context::create()
     hr = D3D12CreateDevice(warp_adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&impl->device));
     if (FAILED(hr))
       return std::unexpected(make_hr_error("D3D12CreateDevice(WARP) failed", hr));
+    D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_6};
+    if (FAILED(impl->device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) ||
+        sm.HighestShaderModel < D3D_SHADER_MODEL_6_6)
+    {
+      char msg[128];
+      std::snprintf(msg, sizeof(msg),
+                    "WARP adapter does not support Shader Model 6.6 (highest: 0x%X)",
+                    static_cast<unsigned>(sm.HighestShaderModel));
+      return std::unexpected(Error{ErrorCode::DeviceError, msg});
+    }
     impl->is_warp = true;
   }
 

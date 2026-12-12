@@ -106,3 +106,19 @@ format:
 [unix]
 format-check:
     find include src tests examples benchmarks -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 | xargs -0 clang-format --dry-run --Werror
+
+[unix]
+py-install:
+    python3 -m pip install --no-build-isolation -e ".[dev]"
+
+[unix]
+py-test:
+    python3 -m pytest tests/python -v
+
+[windows]
+py-install:
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev/msvc.ps1 python -m pip install --no-build-isolation -e ".[dev]"
+
+[windows]
+py-test:
+    python -m pytest tests/python -v
