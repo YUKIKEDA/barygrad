@@ -172,7 +172,7 @@ TEST(D3D12ParityTest, TextureForwardAndBackwardMatchesCpu)
 
   std::vector<float> dL_d_img(res.num_pixels() * C);
   for (std::size_t i = 0; i < dL_d_img.size(); ++i)
-    dL_d_img[i] = 0.1f * static_cast<float>((i % 7) - 3);
+    dL_d_img[i] = 0.1f * static_cast<float>(static_cast<int>(i % 7) - 3);
 
   for (auto mode : modes)
   {
@@ -234,9 +234,9 @@ TEST(D3D12ParityTest, InterpolateAndRasterizeBackwardMatchesCpu)
   std::vector<float> dL_d_img(n_pix * 3);
   std::vector<float> dL_d_depth(n_pix);
   for (std::size_t i = 0; i < n_pix * 3; ++i)
-    dL_d_img[i] = 0.05f * static_cast<float>((i % 5) - 2);
+    dL_d_img[i] = 0.05f * static_cast<float>(static_cast<int>(i % 5) - 2);
   for (std::size_t i = 0; i < n_pix; ++i)
-    dL_d_depth[i] = 0.02f * static_cast<float>((i % 3) - 1);
+    dL_d_depth[i] = 0.02f * static_cast<float>(static_cast<int>(i % 3) - 1);
 
   std::vector<float> gattr_cpu(colors.size(), 0.0f), gattr_gpu(colors.size(), 0.0f);
   std::vector<float> guv_cpu(n_pix * 2, 0.0f), guv_gpu(n_pix * 2, 0.0f);
@@ -298,7 +298,7 @@ TEST(D3D12ParityTest, AntialiasBackwardMatchesCpu)
   const std::size_t n_pix = res.num_pixels();
   std::vector<float> dL_d_aa(n_pix * 3);
   for (std::size_t i = 0; i < dL_d_aa.size(); ++i)
-    dL_d_aa[i] = 0.05f * static_cast<float>((i % 7) - 3);
+    dL_d_aa[i] = 0.05f * static_cast<float>(static_cast<int>(i % 7) - 3);
 
   std::vector<float> gimg_cpu(n_pix * 3, 0.0f), gimg_gpu(n_pix * 3, 0.0f);
   std::vector<float> gpos_cpu(positions.size(), 0.0f), gpos_gpu(positions.size(), 0.0f);
