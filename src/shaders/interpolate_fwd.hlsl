@@ -7,6 +7,9 @@ cbuffer Constants : register(b0)
   uint2 resolution;
   uint num_channels;
   float background_value;
+  uint num_vertices;
+  uint num_triangles;
+  uint2 _pad;
 };
 
 StructuredBuffer<float> positions : register(t0);
@@ -33,7 +36,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
   uint out_base = idx * num_channels;
   GeometryPixel gp = geometry_buffer[idx];
 
-  if (gp.tri_id == 0)
+  if (gp.tri_id == 0 || gp.tri_id > num_triangles)
   {
     for (uint c = 0; c < num_channels; ++c)
       out_image[out_base + c] = background_value;
@@ -44,6 +47,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
   uint i0 = indices[3 * tri + 0];
   uint i1 = indices[3 * tri + 1];
   uint i2 = indices[3 * tri + 2];
+  if (i0 >= num_vertices || i1 >= num_vertices || i2 >= num_vertices)
+  {
+    for (uint c = 0; c < num_channels; ++c)
+      out_image[out_base + c] = background_value;
+    return;
+  }
 
   float u = gp.u;
   float v = gp.v;

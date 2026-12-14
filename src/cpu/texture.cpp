@@ -1,5 +1,6 @@
 #include "barygrad/cpu/ops.hpp"
 #include "core/parallel.hpp"
+#include "core/validation_internal.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -48,8 +49,14 @@ Result<void> texture(
 {
     if (!tex.valid())
         return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid TextureView"});
-    if (!geom.resolution.valid() || geom.pixels.size() != geom.resolution.num_pixels())
-        return std::unexpected(Error{ErrorCode::DimensionMismatch, "GeometryBuffer size mismatch"});
+    if (auto ok = detail::validate_resolution_channels(tex.resolution, tex.num_channels); !ok)
+        return std::unexpected(ok.error());
+    if (auto ok = detail::validate_texture_options(opts); !ok)
+        return ok;
+    if (auto ok = detail::validate_geometry_buffer(geom, 0, false); !ok)
+        return ok;
+    if (auto ok = detail::validate_resolution_channels(geom.resolution, tex.num_channels); !ok)
+        return std::unexpected(ok.error());
     if (uv_image.resolution.width != geom.resolution.width ||
         uv_image.resolution.height != geom.resolution.height ||
         uv_image.num_channels != 2 ||
@@ -139,8 +146,14 @@ Result<void> texture_backward(
 {
     if (!tex.valid())
         return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid TextureView"});
-    if (!geom.resolution.valid() || geom.pixels.size() != geom.resolution.num_pixels())
-        return std::unexpected(Error{ErrorCode::DimensionMismatch, "GeometryBuffer size mismatch"});
+    if (auto ok = detail::validate_resolution_channels(tex.resolution, tex.num_channels); !ok)
+        return std::unexpected(ok.error());
+    if (auto ok = detail::validate_texture_options(opts); !ok)
+        return ok;
+    if (auto ok = detail::validate_geometry_buffer(geom, 0, false); !ok)
+        return ok;
+    if (auto ok = detail::validate_resolution_channels(geom.resolution, tex.num_channels); !ok)
+        return std::unexpected(ok.error());
     if (uv_image.resolution.width != geom.resolution.width ||
         uv_image.resolution.height != geom.resolution.height ||
         uv_image.num_channels != 2 ||

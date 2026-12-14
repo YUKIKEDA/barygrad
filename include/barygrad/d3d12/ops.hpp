@@ -6,7 +6,9 @@
 
 #pragma once
 
+#include "barygrad/d3d12/buffer.hpp"
 #include "barygrad/d3d12/context.hpp"
+#include "barygrad/optim.hpp"
 #include "barygrad/types.hpp"
 
 #include <cstdint>
@@ -212,5 +214,147 @@ namespace barygrad::d3d12
     [[nodiscard]] Result<void> extract_depth(
         const GeometryBuffer &geom,
         ScalarBuffer<float> &out_depth);
+
+    // ── 4. GPU 常駐・バッチ対応 API ─────────────────────────────────────────
+
+    /// @brief GPU 上に常駐する三角形メッシュのバッファビュー。
+    struct GpuMeshView
+    {
+        const DeviceBuffer *positions = nullptr;
+        const DeviceBuffer *indices = nullptr;
+        std::size_t num_vertices = 0;
+        std::size_t num_triangles = 0;
+    };
+
+    /// @brief GPU 常駐ラスタライズ逆伝播の上流勾配バッファ群。
+    struct GpuRasterizeBackwardInput
+    {
+        const DeviceBuffer *dL_d_uv = nullptr;
+        const DeviceBuffer *dL_d_depth = nullptr;
+        const DeviceBuffer *dL_d_clip_w = nullptr;
+    };
+
+    /// @brief GPU 常駐バッファで 2-pass ラスタライズを実行し `out_geom` を更新する。
+    [[nodiscard]] Result<void> rasterize_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        const Mat4 &mvp,
+        Resolution res,
+        DeviceBuffer &out_geom,
+        DeviceBuffer *scratch_depth_id = nullptr,
+        const RasterizeOptions &opts = {});
+
+    /// @brief GPU 常駐バッファで頂点属性の透視補正補間を実行する。
+    [[nodiscard]] Result<void> interpolate_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        const Mat4 &mvp,
+        Resolution res,
+        const DeviceBuffer &geom,
+        const DeviceBuffer &vtx_attr,
+        int num_channels,
+        DeviceBuffer &out_image,
+        float background_value = 0.0f);
+
+    /// @brief GPU 常駐バッファで 2D テクスチャサンプリングを実行する。
+    [[nodiscard]] Result<void> texture_gpu(
+        Context &ctx,
+        const DeviceBuffer &tex,
+        Resolution tex_res,
+        int num_channels,
+        const DeviceBuffer &uv_image,
+        Resolution img_res,
+        const DeviceBuffer &geom,
+        DeviceBuffer &out_image,
+        const TextureOptions &opts = {});
+
+    /// @brief GPU 常駐バッファでシルエット・エッジ解析アンチエイリアスを実行する。
+    [[nodiscard]] Result<void> antialias_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        const Mat4 &mvp,
+        Resolution res,
+        const DeviceBuffer &geom,
+        const DeviceBuffer &image,
+        int num_channels,
+        DeviceBuffer &out_aa);
+
+    /// @brief GPU 常駐バッファで RGB + 深度 MSE 損失および勾配を計算する。
+    [[nodiscard]] Result<void> loss_mse_gpu(
+        Context &ctx,
+        Resolution res,
+        int num_channels,
+        const DeviceBuffer &pred_image,
+        const DeviceBuffer &target_image,
+        DeviceBuffer &out_dL_d_image,
+        const DeviceBuffer *geom = nullptr,
+        const DeviceBuffer *target_depth = nullptr,
+        float depth_weight = 0.0f,
+        DeviceBuffer *out_dL_d_depth = nullptr,
+        DeviceBuffer *out_loss_scalar = nullptr);
+
+    /// @brief GPU 常駐バッファでラスタライズ逆伝播を実行し `dL_d_positions` へ加算する。
+    [[nodiscard]] Result<void> rasterize_backward_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        const Mat4 &mvp,
+        Resolution res,
+        const DeviceBuffer &geom,
+        const GpuRasterizeBackwardInput &grad_in,
+        DeviceBuffer &dL_d_positions);
+
+    /// @brief GPU 常駐バッファで補間逆伝播を実行する。
+    [[nodiscard]] Result<void> interpolate_backward_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        const Mat4 &mvp,
+        Resolution res,
+        const DeviceBuffer &geom,
+        const DeviceBuffer &vtx_attr,
+        int num_channels,
+        const DeviceBuffer &dL_d_image,
+        DeviceBuffer *dL_d_vtx_attr,
+        DeviceBuffer &dL_d_uv,
+        DeviceBuffer *dL_d_clip_w = nullptr);
+
+    /// @brief GPU 常駐バッファでテクスチャサンプリング逆伝播を実行する。
+    [[nodiscard]] Result<void> texture_backward_gpu(
+        Context &ctx,
+        const DeviceBuffer &tex,
+        Resolution tex_res,
+        int num_channels,
+        const DeviceBuffer &uv_image,
+        Resolution img_res,
+        const DeviceBuffer &geom,
+        const DeviceBuffer &dL_d_image,
+        DeviceBuffer *dL_d_tex,
+        DeviceBuffer *dL_d_uv_image,
+        const TextureOptions &opts = {});
+
+    /// @brief GPU 常駐バッファでアンチエイリアス逆伝播を実行し `dL_d_positions` へ加算する。
+    [[nodiscard]] Result<void> antialias_backward_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        const Mat4 &mvp,
+        Resolution res,
+        const DeviceBuffer &geom,
+        const DeviceBuffer &image,
+        int num_channels,
+        const DeviceBuffer &dL_d_aa,
+        DeviceBuffer &dL_d_image,
+        DeviceBuffer &dL_d_positions);
+
+    /// @brief GPU 常駐バッファ上のパラメータを Adam で 1 ステップ更新する。
+    [[nodiscard]] Result<void> adam_step_gpu(
+        Context &ctx,
+        DeviceBuffer &params,
+        DeviceBuffer &grads,
+        DeviceBuffer &exp_avg,
+        DeviceBuffer &exp_avg_sq,
+        std::size_t num_floats,
+        uint64_t step_1based,
+        const AdamOptions &opts = {},
+        float lr_override = -1.0f,
+        bool zero_grad = true);
 
 } // namespace barygrad::d3d12

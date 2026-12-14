@@ -8,7 +8,10 @@ cbuffer Constants : register(b0)
   float4x4 model_view_proj;
   uint2 resolution;
   uint num_channels;
-  uint _pad;
+  uint flags_unused;
+  uint num_vertices;
+  uint num_triangles;
+  uint2 _pad2;
 };
 
 StructuredBuffer<float> positions : register(t0);
@@ -72,10 +75,12 @@ EdgeInfo find_silhouette_edge(float px, float py, float qx, float qy, uint tri_p
   uint tris[2] = {tri_p, tri_q};
   [unroll] for (int t = 0; t < 2; ++t)
   {
-    if (tris[t] == 0)
+    if (tris[t] == 0 || tris[t] > num_triangles)
       continue;
     uint ti = tris[t] - 1;
     uint v0 = indices[3 * ti + 0], v1 = indices[3 * ti + 1], v2 = indices[3 * ti + 2];
+    if (v0 >= num_vertices || v1 >= num_vertices || v2 >= num_vertices)
+      continue;
     float2 s0 = compute_screen_pos(v0);
     float2 s1 = compute_screen_pos(v1);
     float2 s2 = compute_screen_pos(v2);

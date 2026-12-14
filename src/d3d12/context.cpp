@@ -9,6 +9,8 @@
 #include "antialias_fwd_dxil.h"
 #include "antialias_interp_raster_bwd_dxil.h"
 #include "antialias_loss_fwd_dxil.h"
+#include "buffer_fill_u32_dxil.h"
+#include "clip_w_bwd_dxil.h"
 #include "interp_raster_bwd_dxil.h"
 #include "interpolate_bwd_dxil.h"
 #include "interpolate_fwd_dxil.h"
@@ -34,6 +36,86 @@ using namespace barygrad::d3d12::detail;
 
 namespace
 {
+
+[[nodiscard]] std::string wide_to_utf8(const wchar_t *wstr)
+{
+  if (wstr == nullptr || *wstr == L'\0')
+    return {};
+  const int needed = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, nullptr, 0, nullptr, nullptr);
+  if (needed <= 1)
+    return {};
+  std::string out(static_cast<std::size_t>(needed - 1), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, wstr, -1, out.data(), needed, nullptr, nullptr);
+  return out;
+}
+
+[[nodiscard]] AdapterInfo inspect_adapter(
+    IDXGIAdapter1 *adapter,
+    uint32_t index,
+    ComPtr<ID3D12Device> *out_device = nullptr)
+{
+  AdapterInfo info{};
+  info.index = index;
+  DXGI_ADAPTER_DESC1 desc{};
+  if (SUCCEEDED(adapter->GetDesc1(&desc)))
+  {
+    info.name = wide_to_utf8(desc.Description);
+    info.vendor_id = desc.VendorId;
+    info.device_id = desc.DeviceId;
+    info.luid = AdapterLuid{desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart};
+    info.dedicated_video_memory_bytes = static_cast<uint64_t>(desc.DedicatedVideoMemory);
+    info.shared_system_memory_bytes = static_cast<uint64_t>(desc.SharedSystemMemory);
+    info.is_software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+  }
+
+  ComPtr<ID3D12Device> dev;
+  if (SUCCEEDED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev))))
+  {
+    D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_6};
+    if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) &&
+        sm.HighestShaderModel >= D3D_SHADER_MODEL_6_6)
+    {
+      info.supports_shader_model_6_6 = true;
+      if (out_device != nullptr)
+        *out_device = std::move(dev);
+    }
+  }
+  return info;
+}
+
+[[nodiscard]] Result<void> create_warp_device(
+    IDXGIFactory6 *factory,
+    uint32_t adapter_index,
+    ComPtr<ID3D12Device> &out_device,
+    AdapterInfo &out_info)
+{
+  ComPtr<IDXGIAdapter1> warp_adapter;
+  HRESULT hr = factory->EnumWarpAdapter(IID_PPV_ARGS(&warp_adapter));
+  if (FAILED(hr))
+    return std::unexpected(make_hr_error("EnumWarpAdapter failed", hr));
+
+  out_info = inspect_adapter(warp_adapter.Get(), adapter_index, &out_device);
+  out_info.is_software = true;
+  if (!out_device)
+  {
+    // Re-run explicit device creation to capture exact error details
+    ComPtr<ID3D12Device> dev;
+    hr = D3D12CreateDevice(warp_adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev));
+    if (FAILED(hr))
+      return std::unexpected(make_hr_error("D3D12CreateDevice(WARP) failed", hr));
+    D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_6};
+    if (FAILED(dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) ||
+        sm.HighestShaderModel < D3D_SHADER_MODEL_6_6)
+    {
+      return std::unexpected(Error{
+          ErrorCode::DeviceError,
+          std::format("WARP adapter does not support Shader Model 6.6 (highest: 0x{:X})",
+                      static_cast<unsigned>(sm.HighestShaderModel))});
+    }
+    return std::unexpected(Error{ErrorCode::DeviceError, "WARP adapter device creation failed"});
+  }
+  return {};
+}
 
 [[nodiscard]] bool env_force_warp() noexcept
 {
@@ -123,18 +205,124 @@ Context &Context::operator=(Context &&) noexcept = default;
 
 bool Context::valid() const noexcept { return impl_ != nullptr && impl_->device != nullptr; }
 
+const AdapterInfo &Context::adapter_info() const noexcept
+{
+  static const AdapterInfo kEmpty{};
+  return impl_ ? impl_->adapter_info : kEmpty;
+}
+
+bool Context::is_warp() const noexcept
+{
+  return impl_ != nullptr && impl_->is_warp;
+}
+
+Result<void> Context::begin_batch()
+{
+  if (!valid())
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "D3D12 Context is invalid"});
+  return impl_->begin_batch();
+}
+
+Result<void> Context::submit_batch()
+{
+  if (!valid())
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "D3D12 Context is invalid"});
+  return impl_->submit_batch();
+}
+
+void Context::abort_batch() noexcept
+{
+  if (impl_ != nullptr)
+    impl_->abort_batch();
+}
+
+bool Context::is_recording_batch() const noexcept
+{
+  return impl_ != nullptr && impl_->in_batch;
+}
+
+Result<std::vector<AdapterInfo>> enumerate_adapters()
+{
+  ComPtr<IDXGIFactory6> factory;
+  const HRESULT hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&factory));
+  if (FAILED(hr))
+    return std::unexpected(make_hr_error("CreateDXGIFactory2 failed", hr));
+
+  std::vector<AdapterInfo> out;
+  for (UINT idx = 0;; ++idx)
+  {
+    ComPtr<IDXGIAdapter1> adapter;
+    if (factory->EnumAdapterByGpuPreference(
+            idx,
+            DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+            IID_PPV_ARGS(&adapter)) == DXGI_ERROR_NOT_FOUND)
+    {
+      break;
+    }
+    out.push_back(inspect_adapter(adapter.Get(), idx, nullptr));
+  }
+  return out;
+}
+
 Result<Context> Context::create()
 {
+  return create(ContextOptions{});
+}
+
+Result<Context> Context::create(const ContextOptions &opts)
+{
+  if (opts.max_iterations_per_submit < 0)
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "ContextOptions::max_iterations_per_submit must be >= 0"});
+  if (opts.preference == AdapterPreference::ForceWarp && opts.warp_fallback == WarpFallbackPolicy::Forbid)
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "AdapterPreference::ForceWarp conflicts with WarpFallbackPolicy::Forbid"});
+
   auto impl = std::make_unique<Impl>();
+  impl->options = opts;
 
   ComPtr<IDXGIFactory6> factory;
   HRESULT hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&factory));
   if (FAILED(hr))
     return std::unexpected(make_hr_error("CreateDXGIFactory2 failed", hr));
 
-  // Prefer hardware high-performance adapter unless BARYGRAD_D3D12_WARP=1
-  if (!env_force_warp())
+  switch (opts.preference)
   {
+  case AdapterPreference::ForceWarp:
+  {
+    if (auto ok = create_warp_device(factory.Get(), 0u, impl->device, impl->adapter_info); !ok)
+      return std::unexpected(ok.error());
+    impl->is_warp = true;
+    break;
+  }
+  case AdapterPreference::ByIndex:
+  {
+    ComPtr<IDXGIAdapter1> adapter;
+    hr = factory->EnumAdapterByGpuPreference(
+        opts.adapter_index,
+        DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+        IID_PPV_ARGS(&adapter));
+    if (hr == DXGI_ERROR_NOT_FOUND)
+    {
+      return std::unexpected(Error{
+          ErrorCode::InvalidArgument,
+          std::format("Adapter index {} is out of range", opts.adapter_index)});
+    }
+    if (FAILED(hr))
+      return std::unexpected(make_hr_error("EnumAdapterByGpuPreference failed", hr));
+
+    impl->adapter_info = inspect_adapter(adapter.Get(), opts.adapter_index, &impl->device);
+    if (!impl->device)
+    {
+      return std::unexpected(Error{
+          ErrorCode::DeviceError,
+          std::format("Adapter index {} ('{}') failed D3D12 initialization or lacks Shader Model 6.6",
+                      opts.adapter_index, impl->adapter_info.name)});
+    }
+    impl->is_warp = impl->adapter_info.is_software;
+    break;
+  }
+  case AdapterPreference::ByLuid:
+  {
+    bool found = false;
     for (UINT idx = 0;; ++idx)
     {
       ComPtr<IDXGIAdapter1> adapter;
@@ -145,46 +333,96 @@ Result<Context> Context::create()
       {
         break;
       }
-      DXGI_ADAPTER_DESC1 desc{};
-      adapter->GetDesc1(&desc);
-      if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0)
-        continue;
-
-      if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&impl->device))))
+      ComPtr<ID3D12Device> dev;
+      AdapterInfo info = inspect_adapter(adapter.Get(), idx, &dev);
+      if (info.luid == opts.adapter_luid)
       {
-        // Verify Shader Model 6.6 support (64-bit atomics)
-        D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_6};
-        if (SUCCEEDED(impl->device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) &&
-            sm.HighestShaderModel >= D3D_SHADER_MODEL_6_6)
+        found = true;
+        impl->adapter_info = std::move(info);
+        impl->device = std::move(dev);
+        break;
+      }
+    }
+    if (!found)
+    {
+      ComPtr<IDXGIAdapter1> warp_adapter;
+      if (SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp_adapter))))
+      {
+        ComPtr<ID3D12Device> dev;
+        AdapterInfo info = inspect_adapter(warp_adapter.Get(), 0u, &dev);
+        if (info.luid == opts.adapter_luid)
+        {
+          found = true;
+          impl->adapter_info = std::move(info);
+          impl->device = std::move(dev);
+        }
+      }
+    }
+    if (!found)
+    {
+      return std::unexpected(Error{
+          ErrorCode::InvalidArgument,
+          std::format("Adapter LUID ({:#x}, {}) not found",
+                      opts.adapter_luid.low, opts.adapter_luid.high)});
+    }
+    if (!impl->device)
+    {
+      return std::unexpected(Error{
+          ErrorCode::DeviceError,
+          std::format("Adapter '{}' failed D3D12 initialization or lacks Shader Model 6.6",
+                      impl->adapter_info.name)});
+    }
+    impl->is_warp = impl->adapter_info.is_software;
+    break;
+  }
+  case AdapterPreference::HighPerformance:
+  {
+    const bool respect_env_warp =
+        (opts.warp_fallback == WarpFallbackPolicy::RespectEnv) && env_force_warp();
+
+    if (!respect_env_warp)
+    {
+      for (UINT idx = 0;; ++idx)
+      {
+        ComPtr<IDXGIAdapter1> adapter;
+        if (factory->EnumAdapterByGpuPreference(
+                idx,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                IID_PPV_ARGS(&adapter)) == DXGI_ERROR_NOT_FOUND)
         {
           break;
         }
-        impl->device.Reset();
+        DXGI_ADAPTER_DESC1 desc{};
+        adapter->GetDesc1(&desc);
+        if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0)
+          continue;
+
+        ComPtr<ID3D12Device> dev;
+        AdapterInfo info = inspect_adapter(adapter.Get(), idx, &dev);
+        if (dev)
+        {
+          impl->device = std::move(dev);
+          impl->adapter_info = std::move(info);
+          impl->is_warp = false;
+          break;
+        }
       }
     }
-  }
 
-  // Fallback to Microsoft WARP software adapter (critical for headless CI)
-  if (!impl->device)
-  {
-    ComPtr<IDXGIAdapter> warp_adapter;
-    hr = factory->EnumWarpAdapter(IID_PPV_ARGS(&warp_adapter));
-    if (FAILED(hr))
-      return std::unexpected(make_hr_error("EnumWarpAdapter failed", hr));
-    hr = D3D12CreateDevice(warp_adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&impl->device));
-    if (FAILED(hr))
-      return std::unexpected(make_hr_error("D3D12CreateDevice(WARP) failed", hr));
-    D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_6};
-    if (FAILED(impl->device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) ||
-        sm.HighestShaderModel < D3D_SHADER_MODEL_6_6)
+    if (!impl->device)
     {
-      char msg[128];
-      std::snprintf(msg, sizeof(msg),
-                    "WARP adapter does not support Shader Model 6.6 (highest: 0x%X)",
-                    static_cast<unsigned>(sm.HighestShaderModel));
-      return std::unexpected(Error{ErrorCode::DeviceError, msg});
+      if (opts.warp_fallback == WarpFallbackPolicy::Forbid)
+      {
+        return std::unexpected(Error{
+            ErrorCode::BackendUnavailable,
+            "No Shader Model 6.6 hardware D3D12 adapter found and WARP fallback is forbidden"});
+      }
+      if (auto ok = create_warp_device(factory.Get(), 0u, impl->device, impl->adapter_info); !ok)
+        return std::unexpected(ok.error());
+      impl->is_warp = true;
     }
-    impl->is_warp = true;
+    break;
+  }
   }
 
   D3D12_COMMAND_QUEUE_DESC qdesc{};
@@ -245,6 +483,8 @@ Result<Context> Context::create()
       {ShaderId::TextureBwd, g_texture_bwd_dxil, sizeof(g_texture_bwd_dxil), "texture_bwd"},
       {ShaderId::LossMse, g_loss_mse_dxil, sizeof(g_loss_mse_dxil), "loss_mse"},
       {ShaderId::VertexUpdate, g_vertex_update_dxil, sizeof(g_vertex_update_dxil), "vertex_update"},
+      {ShaderId::BufferFillU32, g_buffer_fill_u32_dxil, sizeof(g_buffer_fill_u32_dxil), "buffer_fill_u32"},
+      {ShaderId::ClipWBwd, g_clip_w_bwd_dxil, sizeof(g_clip_w_bwd_dxil), "clip_w_bwd"},
   }};
 
   for (const auto &s : shaders)

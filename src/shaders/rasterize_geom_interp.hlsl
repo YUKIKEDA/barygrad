@@ -55,6 +55,18 @@ void main(uint3 dtid : SV_DispatchThreadID)
   uint i0 = indices[3 * tri + 0];
   uint i1 = indices[3 * tri + 1];
   uint i2 = indices[3 * tri + 2];
+  if (i0 >= num_vertices || i1 >= num_vertices || i2 >= num_vertices)
+  {
+    GeometryPixel bg;
+    bg.u = 0.0f;
+    bg.v = 0.0f;
+    bg.depth = clear_depth;
+    bg.tri_id = 0;
+    geometry_buffer[idx] = bg;
+    for (uint c = 0; c < num_channels; ++c)
+      out_image[img_base + c] = background_value;
+    return;
+  }
 
   ProjectedVertex p0 = proj_verts[i0];
   ProjectedVertex p1 = proj_verts[i1];

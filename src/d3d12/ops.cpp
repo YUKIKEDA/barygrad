@@ -3,8 +3,11 @@
 
 #ifdef _WIN32
 
+#include "core/validation_internal.hpp"
 #include "d3d12/d3d12_internal.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -58,6 +61,9 @@ struct alignas(16) InterpFwdCb
   uint32_t res_y;
   uint32_t num_channels;
   float background_value;
+  uint32_t num_vertices;
+  uint32_t num_triangles;
+  uint32_t pad[2];
 };
 
 struct alignas(16) InterpAaCb
@@ -67,6 +73,9 @@ struct alignas(16) InterpAaCb
   uint32_t res_y;
   uint32_t num_channels;
   uint32_t flags;
+  uint32_t num_vertices;
+  uint32_t num_triangles;
+  uint32_t pad[2];
 };
 
 struct alignas(16) TextureFwdCb
@@ -93,11 +102,152 @@ struct alignas(16) TextureBwdCb
   uint32_t pad;
 };
 
+struct alignas(16) LossMseCb
+{
+  uint32_t res_x;
+  uint32_t res_y;
+  uint32_t num_channels;
+  float depth_weight;
+  uint32_t accumulate_loss;
+  uint32_t pad[3];
+};
+
+struct alignas(16) VertexUpdateCb
+{
+  uint32_t num_floats;
+  float learning_rate;
+  uint32_t zero_grad;
+  float eps;
+  float beta1;
+  float beta2;
+  float inv_bc1;
+  float inv_bc2;
+};
+
+struct alignas(16) ClipWBwdCb
+{
+  uint32_t num_vertices;
+  float w_grad_x;
+  float w_grad_y;
+  float w_grad_z;
+};
+
 [[nodiscard]] Result<void> require_valid(const Context &ctx)
 {
   if (!ctx.valid())
     return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid D3D12 Context"});
   return {};
+}
+
+[[nodiscard]] Result<void> require_valid_host_op(const Context &ctx)
+{
+  if (!ctx.valid())
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid D3D12 Context"});
+  if (ctx.is_recording_batch())
+  {
+    return std::unexpected(Error{
+        ErrorCode::InvalidArgument,
+        "Cannot call host readback op while recording a GPU batch; use *_gpu ops or submit_batch first"});
+  }
+  return {};
+}
+
+[[nodiscard]] Result<GpuBuffer *> validate_dev_buf(
+    const Context &ctx,
+    DeviceBuffer *buf,
+    std::size_t min_bytes,
+    std::string_view name)
+{
+  if (buf == nullptr || !buf->valid() || buf->impl() == nullptr)
+  {
+    return std::unexpected(Error{
+        ErrorCode::InvalidArgument,
+        std::string(name) + " must be a valid DeviceBuffer"});
+  }
+  if (buf->impl()->owner_device != ctx.impl()->device.Get())
+  {
+    return std::unexpected(Error{
+        ErrorCode::InvalidArgument,
+        std::string(name) + " belongs to a different D3D12 Context"});
+  }
+  if (buf->size_bytes() < min_bytes)
+  {
+    return std::unexpected(Error{
+        ErrorCode::DimensionMismatch,
+        std::string(name) + " byte size is smaller than required"});
+  }
+  return &buf->impl()->gpu;
+}
+
+[[nodiscard]] Result<GpuBuffer *> validate_dev_buf(
+    const Context &ctx,
+    const DeviceBuffer *buf,
+    std::size_t min_bytes,
+    std::string_view name)
+{
+  return validate_dev_buf(ctx, const_cast<DeviceBuffer *>(buf), min_bytes, name);
+}
+
+[[nodiscard]] Result<void> validate_gpu_mesh_view(
+    const Context &ctx,
+    const GpuMeshView &mesh,
+    GpuBuffer **out_pos,
+    GpuBuffer **out_idx)
+{
+  if (mesh.num_vertices > ::barygrad::detail::kMaxUint32SafeCount / 3ULL ||
+      mesh.num_triangles > ::barygrad::detail::kMaxUint32SafeCount)
+  {
+    return std::unexpected(Error{
+        ErrorCode::InvalidArgument,
+        "GpuMeshView vertex/triangle count exceeds safe 32-bit limit"});
+  }
+  if (mesh.num_triangles > 0 && mesh.num_vertices == 0)
+  {
+    return std::unexpected(Error{
+        ErrorCode::InvalidArgument,
+        "GpuMeshView has triangles but zero vertices"});
+  }
+  auto pos_floats = ::barygrad::detail::checked_mul_size(mesh.num_vertices, 3ULL, "positions");
+  if (!pos_floats)
+    return std::unexpected(pos_floats.error());
+  auto pos_bytes = ::barygrad::detail::checked_mul_size(*pos_floats, sizeof(float), "positions");
+  if (!pos_bytes)
+    return std::unexpected(pos_bytes.error());
+
+  auto idx_ints = ::barygrad::detail::checked_mul_size(mesh.num_triangles, 3ULL, "indices");
+  if (!idx_ints)
+    return std::unexpected(idx_ints.error());
+  auto idx_bytes = ::barygrad::detail::checked_mul_size(*idx_ints, sizeof(uint32_t), "indices");
+  if (!idx_bytes)
+    return std::unexpected(idx_bytes.error());
+
+  auto pos_buf = validate_dev_buf(ctx, mesh.positions, *pos_bytes, "mesh.positions");
+  if (!pos_buf)
+    return std::unexpected(pos_buf.error());
+  auto idx_buf = validate_dev_buf(ctx, mesh.indices, *idx_bytes, "mesh.indices");
+  if (!idx_buf)
+    return std::unexpected(idx_buf.error());
+
+  *out_pos = *pos_buf;
+  *out_idx = *idx_buf;
+  return {};
+}
+
+[[nodiscard]] Result<void> begin_gpu_op(Context &ctx, uint64_t work_units)
+{
+  auto *impl = ctx.impl();
+  if (impl->in_batch)
+    return impl->maybe_flush_batch_for_tdr(work_units);
+  impl->scratch.reset_cursors();
+  return impl->begin_commands();
+}
+
+[[nodiscard]] Result<void> end_gpu_op(Context &ctx)
+{
+  auto *impl = ctx.impl();
+  if (impl->in_batch)
+    return {};
+  return impl->submit_and_wait();
 }
 
 // Reinterprets a float span as uint32_t bit-cast representation and adds into a host float span.
@@ -122,12 +272,14 @@ Result<void> rasterize(
     GeometryBuffer &out_geom,
     const RasterizeOptions &opts)
 {
-  if (auto ok = require_valid(ctx); !ok)
+  if (auto ok = require_valid_host_op(ctx); !ok)
     return ok;
-  if (!mesh.valid())
-    return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid MeshView"});
-  if (!res.valid())
-    return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid Resolution"});
+  if (auto ok = ::barygrad::detail::validate_mesh_indices(mesh); !ok)
+    return ok;
+  if (auto ok = ::barygrad::detail::validate_resolution_channels(res, 1); !ok)
+    return std::unexpected(ok.error());
+  if (auto ok = ::barygrad::detail::validate_rasterize_options(opts); !ok)
+    return ok;
 
   out_geom.resize(res, opts.clear_depth);
   const std::size_t nt = mesh.num_triangles();
@@ -142,23 +294,6 @@ Result<void> rasterize(
   const UINT64 n_pixels = res.num_pixels();
   const UINT64 depth_id_bytes = n_pixels * sizeof(uint64_t);
   const UINT64 geom_bytes = n_pixels * sizeof(GeometryPixel);
-
-  const bool need_init_clear = (impl->d_clear_depth_id_pixels < n_pixels);
-  GpuBuffer *up_clr = nullptr;
-  if (need_init_clear)
-  {
-    std::vector<uint64_t> clear_depth_id(static_cast<std::size_t>(n_pixels), 0xFFFFFFFF00000000ULL);
-    auto d_clr = create_buffer(
-        dev, depth_id_bytes, D3D12_HEAP_TYPE_DEFAULT,
-        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
-    if (!d_clr)
-      return std::unexpected(d_clr.error());
-    impl->d_clear_depth_id = std::move(*d_clr);
-    impl->d_clear_depth_id_pixels = n_pixels;
-    up_clr = impl->scratch.acquire_upload(dev, clear_depth_id.data(), depth_id_bytes);
-    if (!up_clr)
-      return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 clear upload buffer"});
-  }
 
   auto up_pos = impl->scratch.acquire_upload(dev, mesh.positions.data(), pos_bytes);
   auto up_idx = impl->scratch.acquire_upload(dev, mesh.indices.data(), idx_bytes);
@@ -196,16 +331,15 @@ Result<void> rasterize(
     return ok;
   auto *cmd = impl->cmd_list.Get();
 
-  if (need_init_clear)
-    copy_to_default(cmd, impl->d_clear_depth_id, *up_clr, depth_id_bytes);
   copy_to_default(cmd, *d_pos, *up_pos, pos_bytes);
   copy_to_default(cmd, *d_idx, *up_idx, idx_bytes);
-  copy_default_to_default(cmd, *d_depth_id, impl->d_clear_depth_id, depth_id_bytes);
+  if (auto ok = impl->fill_u32(*d_depth_id, n_pixels * 2ULL, 0x00000000u, 0xFFFFFFFFu, true); !ok)
+    return ok;
 
   transition(cmd, *d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_idx, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-  transition(cmd, *d_depth_id, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-  transition(cmd, *d_geom, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  transition_uav(cmd, *d_depth_id);
+  transition_uav(cmd, *d_geom);
 
   // Pass 1: Lock-free 64-bit InterlockedMin depth + tri_id
   cmd->SetPipelineState(impl->pso(ShaderId::RasterizeDepthId));
@@ -241,16 +375,22 @@ Result<void> interpolate(
     ImageBuffer &out_image,
     float background_value)
 {
-  if (auto ok = require_valid(ctx); !ok)
+  if (auto ok = require_valid_host_op(ctx); !ok)
     return ok;
-  if (!mesh.valid())
-    return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid MeshView"});
-  if (!geom.resolution.valid() || geom.pixels.size() != geom.resolution.num_pixels())
-    return std::unexpected(Error{ErrorCode::DimensionMismatch, "GeometryBuffer size mismatch"});
-  if (vtx_attr.num_channels <= 0 || vtx_attr.num_vertices() < mesh.num_vertices())
-    return std::unexpected(Error{ErrorCode::DimensionMismatch, "VertexAttrView size mismatch"});
+  if (auto ok = ::barygrad::detail::validate_mesh_indices(mesh); !ok)
+    return ok;
+  if (auto ok = ::barygrad::detail::validate_geometry_buffer(geom, mesh.num_triangles()); !ok)
+    return ok;
+  if (!std::isfinite(background_value))
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "background_value must be finite"});
 
   const int C = vtx_attr.num_channels;
+  auto elems_res = ::barygrad::detail::validate_resolution_channels(geom.resolution, C);
+  if (!elems_res)
+    return std::unexpected(elems_res.error());
+  if (vtx_attr.num_vertices() < mesh.num_vertices())
+    return std::unexpected(Error{ErrorCode::DimensionMismatch, "VertexAttrView size mismatch"});
+
   out_image.resize(geom.resolution, C, background_value);
   if (mesh.num_vertices() == 0)
     return {};
@@ -280,6 +420,8 @@ Result<void> interpolate(
   cb_data.res_y = static_cast<uint32_t>(geom.resolution.height);
   cb_data.num_channels = static_cast<uint32_t>(C);
   cb_data.background_value = background_value;
+  cb_data.num_vertices = static_cast<uint32_t>(mesh.num_vertices());
+  cb_data.num_triangles = static_cast<uint32_t>(mesh.num_triangles());
   auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
 
   if (!up_pos || !up_idx || !up_geom || !up_attr || !d_pos || !d_idx || !d_attr || !d_out || !rb_out || !cb)
@@ -326,12 +468,18 @@ Result<void> texture(
     ImageBuffer &out_image,
     const TextureOptions &opts)
 {
-  if (auto ok = require_valid(ctx); !ok)
+  if (auto ok = require_valid_host_op(ctx); !ok)
     return ok;
   if (!tex.valid())
     return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid TextureView"});
-  if (!geom.resolution.valid() || geom.pixels.size() != geom.resolution.num_pixels())
-    return std::unexpected(Error{ErrorCode::DimensionMismatch, "GeometryBuffer size mismatch"});
+  if (auto ok = ::barygrad::detail::validate_resolution_channels(tex.resolution, tex.num_channels); !ok)
+    return std::unexpected(ok.error());
+  if (auto ok = ::barygrad::detail::validate_geometry_buffer(geom, (std::numeric_limits<std::size_t>::max)(), false); !ok)
+    return ok;
+  if (auto ok = ::barygrad::detail::validate_resolution_channels(geom.resolution, tex.num_channels); !ok)
+    return std::unexpected(ok.error());
+  if (auto ok = ::barygrad::detail::validate_texture_options(opts); !ok)
+    return ok;
   if (uv_image.resolution.width != geom.resolution.width || uv_image.resolution.height != geom.resolution.height ||
       uv_image.num_channels != 2 || uv_image.data.size() < geom.resolution.num_pixels() * 2)
     return std::unexpected(Error{ErrorCode::DimensionMismatch, "UV ImageBuffer must be HxWx2"});
@@ -403,12 +551,14 @@ Result<void> antialias(
     const ImageBuffer &image,
     ImageBuffer &out_aa)
 {
-  if (auto ok = require_valid(ctx); !ok)
+  if (auto ok = require_valid_host_op(ctx); !ok)
     return ok;
-  if (!mesh.valid())
-    return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid MeshView"});
-  if (!geom.resolution.valid() || geom.pixels.size() != geom.resolution.num_pixels())
-    return std::unexpected(Error{ErrorCode::DimensionMismatch, "GeometryBuffer size mismatch"});
+  if (auto ok = ::barygrad::detail::validate_mesh_indices(mesh); !ok)
+    return ok;
+  if (auto ok = ::barygrad::detail::validate_geometry_buffer(geom, mesh.num_triangles()); !ok)
+    return ok;
+  if (auto ok = ::barygrad::detail::validate_resolution_channels(geom.resolution, image.num_channels); !ok)
+    return std::unexpected(ok.error());
   if (image.resolution.width != geom.resolution.width || image.resolution.height != geom.resolution.height ||
       image.num_channels <= 0 || image.data.size() < geom.resolution.num_pixels() * static_cast<std::size_t>(image.num_channels))
     return std::unexpected(Error{ErrorCode::DimensionMismatch, "ImageBuffer size mismatch"});
@@ -439,6 +589,8 @@ Result<void> antialias(
   cb_data.res_x = static_cast<uint32_t>(geom.resolution.width);
   cb_data.res_y = static_cast<uint32_t>(geom.resolution.height);
   cb_data.num_channels = static_cast<uint32_t>(image.num_channels);
+  cb_data.num_vertices = static_cast<uint32_t>(mesh.num_vertices());
+  cb_data.num_triangles = static_cast<uint32_t>(mesh.num_triangles());
   auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
 
   if (!up_pos || !up_idx || !up_geom || !up_img || !d_pos || !d_idx || !d_out || !rb_out || !cb)
@@ -483,12 +635,12 @@ Result<void> rasterize_backward(
     const RasterizeBackwardInput &grad_in,
     std::span<float> dL_d_positions)
 {
-  if (auto ok = require_valid(ctx); !ok)
+  if (auto ok = require_valid_host_op(ctx); !ok)
     return ok;
-  if (!mesh.valid())
-    return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid MeshView"});
-  if (!geom.resolution.valid() || geom.pixels.size() != geom.resolution.num_pixels())
-    return std::unexpected(Error{ErrorCode::DimensionMismatch, "GeometryBuffer size mismatch"});
+  if (auto ok = ::barygrad::detail::validate_mesh_indices(mesh); !ok)
+    return ok;
+  if (auto ok = ::barygrad::detail::validate_geometry_buffer(geom, mesh.num_triangles()); !ok)
+    return ok;
   if (dL_d_positions.size() < mesh.positions.size())
     return std::unexpected(Error{ErrorCode::DimensionMismatch, "dL_d_positions span too small"});
 
@@ -533,8 +685,6 @@ Result<void> rasterize_backward(
   const UINT64 geom_bytes = n_pixels * sizeof(GeometryPixel);
   const UINT64 uv_bytes = has_uv ? (n_pixels * 2 * sizeof(float)) : 8;
   const UINT64 depth_bytes = has_depth ? (n_pixels * sizeof(float)) : 4;
-
-  std::vector<uint32_t> zeros(mesh.positions.size(), 0u);
   const float dummy_zero[2] = {0.0f, 0.0f};
 
   auto up_pos = impl->scratch.acquire_upload(dev, mesh.positions.data(), pos_bytes);
@@ -542,7 +692,6 @@ Result<void> rasterize_backward(
   auto up_geom = impl->scratch.acquire_upload(dev, geom.pixels.data(), geom_bytes);
   auto up_uv = impl->scratch.acquire_upload(dev, has_uv ? grad_in.dL_d_uv.data() : dummy_zero, uv_bytes);
   auto up_dep = impl->scratch.acquire_upload(dev, has_depth ? grad_in.dL_d_depth.data() : dummy_zero, depth_bytes);
-  auto up_z = impl->scratch.acquire_upload(dev, zeros.data(), pos_bytes);
 
   auto d_pos = impl->scratch.acquire_default_uav(dev, pos_bytes);
   auto d_idx = impl->scratch.acquire_default_uav(dev, idx_bytes);
@@ -561,7 +710,7 @@ Result<void> rasterize_backward(
   cb_data.flags = (has_uv ? 1u : 0u) | (has_depth ? 2u : 0u);
   auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
 
-  if (!up_pos || !up_idx || !up_geom || !up_uv || !up_dep || !up_z ||
+  if (!up_pos || !up_idx || !up_geom || !up_uv || !up_dep ||
       !d_pos || !d_idx || !d_geom || !d_uv || !d_dep || !d_gpos || !rb_gpos || !cb)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 rasterize_backward buffers"});
 
@@ -574,14 +723,15 @@ Result<void> rasterize_backward(
   copy_to_default(cmd, *d_geom, *up_geom, geom_bytes);
   copy_to_default(cmd, *d_uv, *up_uv, uv_bytes);
   copy_to_default(cmd, *d_dep, *up_dep, depth_bytes);
-  copy_to_default(cmd, *d_gpos, *up_z, pos_bytes);
+  if (auto ok = impl->fill_u32(*d_gpos, mesh.positions.size(), 0u); !ok)
+    return ok;
 
   transition(cmd, *d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_idx, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_geom, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_uv, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_dep, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-  transition(cmd, *d_gpos, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  transition_uav(cmd, *d_gpos);
 
   cmd->SetPipelineState(impl->pso(ShaderId::RasterizeBwd));
   cmd->SetComputeRootConstantBufferView(kRootCbv0, cb->gpu_va());
@@ -618,18 +768,21 @@ Result<void> interpolate_backward(
     std::span<float> dL_d_uv,
     std::span<float> dL_d_clip_w)
 {
-  if (auto ok = require_valid(ctx); !ok)
+  if (auto ok = require_valid_host_op(ctx); !ok)
     return ok;
-  if (!mesh.valid())
-    return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid MeshView"});
-  if (!geom.resolution.valid() || geom.pixels.size() != geom.resolution.num_pixels())
-    return std::unexpected(Error{ErrorCode::DimensionMismatch, "GeometryBuffer size mismatch"});
+  if (auto ok = ::barygrad::detail::validate_mesh_indices(mesh); !ok)
+    return ok;
+  if (auto ok = ::barygrad::detail::validate_geometry_buffer(geom, mesh.num_triangles()); !ok)
+    return ok;
 
   const int C = vtx_attr.num_channels;
+  auto elems_res = ::barygrad::detail::validate_resolution_channels(geom.resolution, C);
+  if (!elems_res)
+    return std::unexpected(elems_res.error());
   const std::size_t nv = mesh.num_vertices();
   const std::size_t n_pixels = geom.pixels.size();
 
-  if (C <= 0 || vtx_attr.num_vertices() < nv)
+  if (vtx_attr.num_vertices() < nv)
     return std::unexpected(Error{ErrorCode::DimensionMismatch, "VertexAttrView size mismatch"});
   if (dL_d_image.size() < n_pixels * static_cast<std::size_t>(C))
     return std::unexpected(Error{ErrorCode::DimensionMismatch, "dL_d_image span too small"});
@@ -658,16 +811,11 @@ Result<void> interpolate_backward(
   const UINT64 guv_bytes = n_pixels * 2 * sizeof(float);
   const UINT64 gw_bytes = nv * sizeof(float);
 
-  std::vector<uint32_t> zeros_attr(write_attr ? nv * static_cast<std::size_t>(C) : 1u, 0u);
-  std::vector<uint32_t> zeros_w(write_w ? nv : 1u, 0u);
-
   auto up_pos = impl->scratch.acquire_upload(dev, mesh.positions.data(), pos_bytes);
   auto up_idx = impl->scratch.acquire_upload(dev, mesh.indices.data(), idx_bytes);
   auto up_geom = impl->scratch.acquire_upload(dev, geom.pixels.data(), geom_bytes);
   auto up_attr = impl->scratch.acquire_upload(dev, vtx_attr.data.data(), attr_bytes);
   auto up_gimg = impl->scratch.acquire_upload(dev, dL_d_image.data(), gimg_bytes);
-  GpuBuffer *up_z_attr = write_attr ? impl->scratch.acquire_upload(dev, zeros_attr.data(), attr_bytes) : nullptr;
-  GpuBuffer *up_z_w = write_w ? impl->scratch.acquire_upload(dev, zeros_w.data(), gw_bytes) : nullptr;
 
   auto d_pos = impl->scratch.acquire_default_uav(dev, pos_bytes);
   auto d_idx = impl->scratch.acquire_default_uav(dev, idx_bytes);
@@ -688,12 +836,14 @@ Result<void> interpolate_backward(
   cb_data.res_y = static_cast<uint32_t>(geom.resolution.height);
   cb_data.num_channels = static_cast<uint32_t>(C);
   cb_data.flags = (write_attr ? 1u : 0u) | (write_w ? 2u : 0u);
+  cb_data.num_vertices = static_cast<uint32_t>(nv);
+  cb_data.num_triangles = static_cast<uint32_t>(mesh.num_triangles());
   auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
 
   if (!up_pos || !up_idx || !up_geom || !up_attr || !up_gimg ||
-      (write_attr && (!up_z_attr || !rb_gattr)) ||
+      (write_attr && !rb_gattr) ||
       (write_uv && !rb_guv) ||
-      (write_w && (!up_z_w || !rb_gw)) ||
+      (write_w && !rb_gw) ||
       !d_pos || !d_idx || !d_geom || !d_attr || !d_gimg || !d_gattr || !d_guv || !d_gw || !cb)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 interpolate_backward buffers"});
 
@@ -707,18 +857,24 @@ Result<void> interpolate_backward(
   copy_to_default(cmd, *d_attr, *up_attr, attr_bytes);
   copy_to_default(cmd, *d_gimg, *up_gimg, gimg_bytes);
   if (write_attr)
-    copy_to_default(cmd, *d_gattr, *up_z_attr, attr_bytes);
+  {
+    if (auto ok = impl->fill_u32(*d_gattr, nv * static_cast<std::size_t>(C), 0u); !ok)
+      return ok;
+  }
   if (write_w)
-    copy_to_default(cmd, *d_gw, *up_z_w, gw_bytes);
+  {
+    if (auto ok = impl->fill_u32(*d_gw, nv, 0u); !ok)
+      return ok;
+  }
 
   transition(cmd, *d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_idx, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_geom, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_attr, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_gimg, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-  transition(cmd, *d_gattr, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-  transition(cmd, *d_guv, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-  transition(cmd, *d_gw, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  transition_uav(cmd, *d_gattr);
+  transition_uav(cmd, *d_guv);
+  transition_uav(cmd, *d_gw);
 
   cmd->SetPipelineState(impl->pso(ShaderId::InterpolateBwd));
   cmd->SetComputeRootConstantBufferView(kRootCbv0, cb->gpu_va());
@@ -780,12 +936,18 @@ Result<void> texture_backward(
     std::span<float> dL_d_uv_image,
     const TextureOptions &opts)
 {
-  if (auto ok = require_valid(ctx); !ok)
+  if (auto ok = require_valid_host_op(ctx); !ok)
     return ok;
   if (!tex.valid())
     return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid TextureView"});
-  if (!geom.resolution.valid() || geom.pixels.size() != geom.resolution.num_pixels())
-    return std::unexpected(Error{ErrorCode::DimensionMismatch, "GeometryBuffer size mismatch"});
+  if (auto ok = ::barygrad::detail::validate_resolution_channels(tex.resolution, tex.num_channels); !ok)
+    return std::unexpected(ok.error());
+  if (auto ok = ::barygrad::detail::validate_geometry_buffer(geom, (std::numeric_limits<std::size_t>::max)(), false); !ok)
+    return ok;
+  if (auto ok = ::barygrad::detail::validate_resolution_channels(geom.resolution, tex.num_channels); !ok)
+    return std::unexpected(ok.error());
+  if (auto ok = ::barygrad::detail::validate_texture_options(opts); !ok)
+    return ok;
   if (uv_image.resolution.width != geom.resolution.width || uv_image.resolution.height != geom.resolution.height ||
       uv_image.num_channels != 2 || uv_image.data.size() < geom.resolution.num_pixels() * 2)
     return std::unexpected(Error{ErrorCode::DimensionMismatch, "UV ImageBuffer must be HxWx2"});
@@ -811,15 +973,10 @@ Result<void> texture_backward(
   const UINT64 geom_bytes = n_pixels * sizeof(GeometryPixel);
   const UINT64 gimg_bytes = n_pixels * C * sizeof(float);
 
-  std::vector<uint32_t> zeros_tex(tex.data.size(), 0u);
-  std::vector<float> zeros_uv(n_pixels * 2, 0.0f);
-
   auto up_tex = impl->scratch.acquire_upload(dev, tex.data.data(), tex_bytes);
   auto up_uv = impl->scratch.acquire_upload(dev, uv_image.data.data(), uv_bytes);
   auto up_geom = impl->scratch.acquire_upload(dev, geom.pixels.data(), geom_bytes);
   auto up_gimg = impl->scratch.acquire_upload(dev, dL_d_image.data(), gimg_bytes);
-  auto up_z_tex = impl->scratch.acquire_upload(dev, zeros_tex.data(), tex_bytes);
-  auto up_z_uv = impl->scratch.acquire_upload(dev, zeros_uv.data(), uv_bytes);
 
   auto d_tex = impl->scratch.acquire_default_uav(dev, tex_bytes);
   auto d_uv = impl->scratch.acquire_default_uav(dev, uv_bytes);
@@ -840,7 +997,7 @@ Result<void> texture_backward(
   cb_data.boundary_mode = static_cast<uint32_t>(opts.boundary_mode);
   auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
 
-  if (!up_tex || !up_uv || !up_geom || !up_gimg || !up_z_tex || !up_z_uv ||
+  if (!up_tex || !up_uv || !up_geom || !up_gimg ||
       !d_tex || !d_uv || !d_geom || !d_gimg || !d_gtex || !d_guv || !rb_gtex || !rb_guv || !cb)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 texture_backward buffers"});
 
@@ -852,15 +1009,17 @@ Result<void> texture_backward(
   copy_to_default(cmd, *d_uv, *up_uv, uv_bytes);
   copy_to_default(cmd, *d_geom, *up_geom, geom_bytes);
   copy_to_default(cmd, *d_gimg, *up_gimg, gimg_bytes);
-  copy_to_default(cmd, *d_gtex, *up_z_tex, tex_bytes);
-  copy_to_default(cmd, *d_guv, *up_z_uv, uv_bytes);
+  if (auto ok = impl->fill_u32(*d_gtex, tex.data.size(), 0u); !ok)
+    return ok;
+  if (auto ok = impl->fill_u32(*d_guv, n_pixels * 2ULL, 0u); !ok)
+    return ok;
 
   transition(cmd, *d_tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_uv, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_geom, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_gimg, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-  transition(cmd, *d_gtex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-  transition(cmd, *d_guv, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  transition_uav(cmd, *d_gtex);
+  transition_uav(cmd, *d_guv);
 
   cmd->SetPipelineState(impl->pso(ShaderId::TextureBwd));
   cmd->SetComputeRootConstantBufferView(kRootCbv0, cb->gpu_va());
@@ -911,12 +1070,14 @@ Result<void> antialias_backward(
     std::span<float> dL_d_image,
     std::span<float> dL_d_positions)
 {
-  if (auto ok = require_valid(ctx); !ok)
+  if (auto ok = require_valid_host_op(ctx); !ok)
     return ok;
-  if (!mesh.valid())
-    return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid MeshView"});
-  if (!geom.resolution.valid() || geom.pixels.size() != geom.resolution.num_pixels())
-    return std::unexpected(Error{ErrorCode::DimensionMismatch, "GeometryBuffer size mismatch"});
+  if (auto ok = ::barygrad::detail::validate_mesh_indices(mesh); !ok)
+    return ok;
+  if (auto ok = ::barygrad::detail::validate_geometry_buffer(geom, mesh.num_triangles()); !ok)
+    return ok;
+  if (auto ok = ::barygrad::detail::validate_resolution_channels(geom.resolution, image.num_channels); !ok)
+    return std::unexpected(ok.error());
 
   const std::size_t n_pixels = geom.pixels.size();
   const int C = image.num_channels;
@@ -941,14 +1102,11 @@ Result<void> antialias_backward(
   const UINT64 geom_bytes = n_pixels * sizeof(GeometryPixel);
   const UINT64 img_bytes = img_elems * sizeof(float);
 
-  std::vector<uint32_t> zeros_pos(mesh.positions.size(), 0u);
-
   auto up_pos = impl->scratch.acquire_upload(dev, mesh.positions.data(), pos_bytes);
   auto up_idx = impl->scratch.acquire_upload(dev, mesh.indices.data(), idx_bytes);
   auto up_geom = impl->scratch.acquire_upload(dev, geom.pixels.data(), geom_bytes);
   auto up_img = impl->scratch.acquire_upload(dev, image.data.data(), img_bytes);
   auto up_gaa = impl->scratch.acquire_upload(dev, dL_d_aa.data(), img_bytes);
-  auto up_zpos = impl->scratch.acquire_upload(dev, zeros_pos.data(), pos_bytes);
 
   auto d_pos = impl->scratch.acquire_default_uav(dev, pos_bytes);
   auto d_idx = impl->scratch.acquire_default_uav(dev, idx_bytes);
@@ -963,9 +1121,11 @@ Result<void> antialias_backward(
   cb_data.res_x = static_cast<uint32_t>(geom.resolution.width);
   cb_data.res_y = static_cast<uint32_t>(geom.resolution.height);
   cb_data.num_channels = static_cast<uint32_t>(C);
+  cb_data.num_vertices = static_cast<uint32_t>(mesh.num_vertices());
+  cb_data.num_triangles = static_cast<uint32_t>(mesh.num_triangles());
   auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
 
-  if (!up_pos || !up_idx || !up_geom || !up_img || !up_gaa || !up_zpos ||
+  if (!up_pos || !up_idx || !up_geom || !up_img || !up_gaa ||
       !d_pos || !d_idx || !d_gimg || !d_gpos ||
       (write_img && !rb_gimg) || (write_pos && !rb_gpos) || !cb)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 antialias_backward buffers"});
@@ -976,12 +1136,13 @@ Result<void> antialias_backward(
 
   copy_to_default(cmd, *d_pos, *up_pos, pos_bytes);
   copy_to_default(cmd, *d_idx, *up_idx, idx_bytes);
-  copy_to_default(cmd, *d_gpos, *up_zpos, pos_bytes);
+  if (auto ok = impl->fill_u32(*d_gpos, mesh.positions.size(), 0u); !ok)
+    return ok;
 
   transition(cmd, *d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_idx, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-  transition(cmd, *d_gimg, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-  transition(cmd, *d_gpos, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  transition_uav(cmd, *d_gimg);
+  transition_uav(cmd, *d_gpos);
 
   cmd->SetPipelineState(impl->pso(ShaderId::AntialiasBwd));
   cmd->SetComputeRootConstantBufferView(kRootCbv0, cb->gpu_va());
@@ -1059,6 +1220,1059 @@ Result<void> extract_tri_id(const GeometryBuffer &geom, ScalarBuffer<uint32_t> &
 Result<void> extract_depth(const GeometryBuffer &geom, ScalarBuffer<float> &out_depth)
 {
   return cpu::extract_depth(geom, out_depth);
+}
+
+// ── 4. GPU 常駐・バッチ対応 API ──────────────────────────────────────────────
+
+Result<void> rasterize_gpu(
+    Context &ctx,
+    const GpuMeshView &mesh,
+    const Mat4 &mvp,
+    Resolution res,
+    DeviceBuffer &out_geom,
+    DeviceBuffer *scratch_depth_id,
+    const RasterizeOptions &opts)
+{
+  if (auto ok = require_valid(ctx); !ok)
+    return ok;
+  auto pix_res = ::barygrad::detail::validate_resolution_channels(res, 1);
+  if (!pix_res)
+    return std::unexpected(pix_res.error());
+  if (auto ok = ::barygrad::detail::validate_rasterize_options(opts); !ok)
+    return ok;
+
+  GpuBuffer *pos_buf = nullptr;
+  GpuBuffer *idx_buf = nullptr;
+  if (auto ok = validate_gpu_mesh_view(ctx, mesh, &pos_buf, &idx_buf); !ok)
+    return ok;
+
+  const std::size_t n_pixels = *pix_res;
+  const std::size_t geom_bytes = n_pixels * sizeof(GeometryPixel);
+  const std::size_t depth_id_bytes = n_pixels * sizeof(uint64_t);
+
+  auto geom_buf_res = validate_dev_buf(ctx, &out_geom, geom_bytes, "out_geom");
+  if (!geom_buf_res)
+    return std::unexpected(geom_buf_res.error());
+  GpuBuffer *geom_buf = *geom_buf_res;
+
+  GpuBuffer *depth_id_buf = nullptr;
+  if (scratch_depth_id != nullptr)
+  {
+    auto di_res = validate_dev_buf(ctx, scratch_depth_id, depth_id_bytes, "scratch_depth_id");
+    if (!di_res)
+      return std::unexpected(di_res.error());
+    depth_id_buf = *di_res;
+  }
+
+  const uint64_t work_units = static_cast<uint64_t>(mesh.num_triangles) + static_cast<uint64_t>(n_pixels) * 2ULL;
+  if (auto ok = begin_gpu_op(ctx, work_units); !ok)
+    return ok;
+
+  auto *impl = ctx.impl();
+  auto *dev = impl->device.Get();
+  auto *cmd = impl->cmd_list.Get();
+
+  if (depth_id_buf == nullptr)
+  {
+    depth_id_buf = impl->scratch.acquire_default_uav(dev, depth_id_bytes);
+    if (depth_id_buf == nullptr)
+      return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate scratch depth_id buffer"});
+  }
+
+  RasterDepthCb depth_cb{};
+  depth_cb.mvp = to_hlsl_mat4(mvp);
+  depth_cb.res_x = static_cast<uint32_t>(res.width);
+  depth_cb.res_y = static_cast<uint32_t>(res.height);
+  depth_cb.num_vertices = static_cast<uint32_t>(mesh.num_vertices);
+  depth_cb.num_triangles = static_cast<uint32_t>(mesh.num_triangles);
+  depth_cb.cull_mode = static_cast<uint32_t>(opts.cull_mode);
+  depth_cb.edge_epsilon = opts.edge_epsilon;
+  depth_cb.min_depth = opts.min_depth;
+  depth_cb.max_depth = opts.max_depth;
+  auto cb_depth = impl->scratch.acquire_cbv(dev, &depth_cb, sizeof(depth_cb));
+
+  RasterGeomCb geom_cb{};
+  geom_cb.mvp = to_hlsl_mat4(mvp);
+  geom_cb.res_x = static_cast<uint32_t>(res.width);
+  geom_cb.res_y = static_cast<uint32_t>(res.height);
+  geom_cb.num_vertices = static_cast<uint32_t>(mesh.num_vertices);
+  geom_cb.num_triangles = static_cast<uint32_t>(mesh.num_triangles);
+  geom_cb.clear_depth = opts.clear_depth;
+  auto cb_geom = impl->scratch.acquire_cbv(dev, &geom_cb, sizeof(geom_cb));
+
+  if (!cb_depth || !cb_geom)
+    return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate rasterize_gpu CBVs"});
+
+  if (auto ok = impl->fill_u32(*depth_id_buf, static_cast<UINT64>(n_pixels) * 2ULL, 0x00000000u, 0xFFFFFFFFu, true); !ok)
+    return ok;
+
+  transition(cmd, *pos_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(cmd, *idx_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  if (mesh.num_triangles > 0)
+  {
+    transition_uav(cmd, *depth_id_buf);
+    cmd->SetPipelineState(impl->pso(ShaderId::RasterizeDepthId));
+    cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_depth->gpu_va());
+    cmd->SetComputeRootShaderResourceView(kRootSrv0, pos_buf->gpu_va());
+    cmd->SetComputeRootShaderResourceView(kRootSrv1, idx_buf->gpu_va());
+    cmd->SetComputeRootUnorderedAccessView(kRootUav0, depth_id_buf->gpu_va());
+    cmd->Dispatch(dispatch_groups_1d(mesh.num_triangles), 1, 1);
+  }
+
+  transition(cmd, *depth_id_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition_uav(cmd, *geom_buf);
+  cmd->SetPipelineState(impl->pso(ShaderId::RasterizeGeom));
+  cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_geom->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv0, pos_buf->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv1, idx_buf->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv2, depth_id_buf->gpu_va());
+  cmd->SetComputeRootUnorderedAccessView(kRootUav0, geom_buf->gpu_va());
+  cmd->Dispatch(div_ceil(static_cast<UINT>(res.width), 8), div_ceil(static_cast<UINT>(res.height), 8), 1);
+
+  return end_gpu_op(ctx);
+}
+
+Result<void> interpolate_gpu(
+    Context &ctx,
+    const GpuMeshView &mesh,
+    const Mat4 &mvp,
+    Resolution res,
+    const DeviceBuffer &geom,
+    const DeviceBuffer &vtx_attr,
+    int num_channels,
+    DeviceBuffer &out_image,
+    float background_value)
+{
+  if (auto ok = require_valid(ctx); !ok)
+    return ok;
+  auto img_elems_res = ::barygrad::detail::validate_resolution_channels(res, num_channels);
+  if (!img_elems_res)
+    return std::unexpected(img_elems_res.error());
+  if (!std::isfinite(background_value))
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "background_value must be finite"});
+
+  GpuBuffer *pos_buf = nullptr;
+  GpuBuffer *idx_buf = nullptr;
+  if (auto ok = validate_gpu_mesh_view(ctx, mesh, &pos_buf, &idx_buf); !ok)
+    return ok;
+
+  const std::size_t n_pixels = res.num_pixels();
+  const std::size_t img_elems = *img_elems_res;
+  const std::size_t attr_elems = mesh.num_vertices * static_cast<std::size_t>(num_channels);
+
+  auto geom_buf = validate_dev_buf(ctx, &geom, n_pixels * sizeof(GeometryPixel), "geom");
+  auto attr_buf = validate_dev_buf(ctx, &vtx_attr, attr_elems * sizeof(float), "vtx_attr");
+  auto out_buf = validate_dev_buf(ctx, &out_image, img_elems * sizeof(float), "out_image");
+  if (!geom_buf)
+    return std::unexpected(geom_buf.error());
+  if (!attr_buf)
+    return std::unexpected(attr_buf.error());
+  if (!out_buf)
+    return std::unexpected(out_buf.error());
+
+  if (auto ok = begin_gpu_op(ctx, img_elems); !ok)
+    return ok;
+
+  auto *impl = ctx.impl();
+  auto *dev = impl->device.Get();
+  auto *cmd = impl->cmd_list.Get();
+
+  if (mesh.num_vertices == 0)
+  {
+    uint32_t bg_u32 = 0;
+    std::memcpy(&bg_u32, &background_value, sizeof(float));
+    if (auto ok = impl->fill_u32(**out_buf, static_cast<UINT64>(img_elems), bg_u32); !ok)
+      return ok;
+    return end_gpu_op(ctx);
+  }
+
+  InterpFwdCb cb_data{};
+  cb_data.mvp = to_hlsl_mat4(mvp);
+  cb_data.res_x = static_cast<uint32_t>(res.width);
+  cb_data.res_y = static_cast<uint32_t>(res.height);
+  cb_data.num_channels = static_cast<uint32_t>(num_channels);
+  cb_data.background_value = background_value;
+  cb_data.num_vertices = static_cast<uint32_t>(mesh.num_vertices);
+  cb_data.num_triangles = static_cast<uint32_t>(mesh.num_triangles);
+  auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
+  if (!cb)
+    return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate interpolate_gpu CBV"});
+
+  transition(cmd, *pos_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(cmd, *idx_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(cmd, **geom_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(cmd, **attr_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition_uav(cmd, **out_buf);
+
+  cmd->SetPipelineState(impl->pso(ShaderId::InterpolateFwd));
+  cmd->SetComputeRootConstantBufferView(kRootCbv0, cb->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv0, pos_buf->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv1, idx_buf->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv2, (*geom_buf)->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv3, (*attr_buf)->gpu_va());
+  cmd->SetComputeRootUnorderedAccessView(kRootUav0, (*out_buf)->gpu_va());
+  cmd->Dispatch(div_ceil(static_cast<UINT>(res.width), 8), div_ceil(static_cast<UINT>(res.height), 8), 1);
+
+  return end_gpu_op(ctx);
+}
+
+Result<void> texture_gpu(
+    Context &ctx,
+    const DeviceBuffer &tex,
+    Resolution tex_res,
+    int num_channels,
+    const DeviceBuffer &uv_image,
+    Resolution img_res,
+    const DeviceBuffer &geom,
+    DeviceBuffer &out_image,
+    const TextureOptions &opts)
+{
+  if (auto ok = require_valid(ctx); !ok)
+    return ok;
+  auto tex_elems_res = ::barygrad::detail::validate_resolution_channels(tex_res, num_channels);
+  if (!tex_elems_res)
+    return std::unexpected(tex_elems_res.error());
+  auto img_elems_res = ::barygrad::detail::validate_resolution_channels(img_res, num_channels);
+  if (!img_elems_res)
+    return std::unexpected(img_elems_res.error());
+  if (auto ok = ::barygrad::detail::validate_texture_options(opts); !ok)
+    return ok;
+
+  const std::size_t img_pixels = img_res.num_pixels();
+  auto tex_buf = validate_dev_buf(ctx, &tex, (*tex_elems_res) * sizeof(float), "tex");
+  auto uv_buf = validate_dev_buf(ctx, &uv_image, img_pixels * 2ULL * sizeof(float), "uv_image");
+  auto geom_buf = validate_dev_buf(ctx, &geom, img_pixels * sizeof(GeometryPixel), "geom");
+  auto out_buf = validate_dev_buf(ctx, &out_image, (*img_elems_res) * sizeof(float), "out_image");
+  if (!tex_buf)
+    return std::unexpected(tex_buf.error());
+  if (!uv_buf)
+    return std::unexpected(uv_buf.error());
+  if (!geom_buf)
+    return std::unexpected(geom_buf.error());
+  if (!out_buf)
+    return std::unexpected(out_buf.error());
+
+  if (auto ok = begin_gpu_op(ctx, *img_elems_res); !ok)
+    return ok;
+
+  auto *impl = ctx.impl();
+  auto *dev = impl->device.Get();
+  auto *cmd = impl->cmd_list.Get();
+
+  TextureFwdCb cb_data{};
+  cb_data.res_x = static_cast<uint32_t>(img_res.width);
+  cb_data.res_y = static_cast<uint32_t>(img_res.height);
+  cb_data.tex_w = static_cast<uint32_t>(tex_res.width);
+  cb_data.tex_h = static_cast<uint32_t>(tex_res.height);
+  cb_data.num_channels = static_cast<uint32_t>(num_channels);
+  cb_data.filter_mode = static_cast<uint32_t>(opts.filter_mode);
+  cb_data.boundary_mode = static_cast<uint32_t>(opts.boundary_mode);
+  cb_data.background_value = opts.background_value;
+  auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
+  if (!cb)
+    return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate texture_gpu CBV"});
+
+  transition(cmd, **tex_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(cmd, **uv_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(cmd, **geom_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition_uav(cmd, **out_buf);
+
+  cmd->SetPipelineState(impl->pso(ShaderId::TextureFwd));
+  cmd->SetComputeRootConstantBufferView(kRootCbv0, cb->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv0, (*tex_buf)->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv1, (*uv_buf)->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv2, (*geom_buf)->gpu_va());
+  cmd->SetComputeRootUnorderedAccessView(kRootUav0, (*out_buf)->gpu_va());
+  cmd->Dispatch(div_ceil(static_cast<UINT>(img_res.width), 8), div_ceil(static_cast<UINT>(img_res.height), 8), 1);
+
+  return end_gpu_op(ctx);
+}
+
+Result<void> antialias_gpu(
+    Context &ctx,
+    const GpuMeshView &mesh,
+    const Mat4 &mvp,
+    Resolution res,
+    const DeviceBuffer &geom,
+    const DeviceBuffer &image,
+    int num_channels,
+    DeviceBuffer &out_aa)
+{
+  if (auto ok = require_valid(ctx); !ok)
+    return ok;
+  auto img_elems_res = ::barygrad::detail::validate_resolution_channels(res, num_channels);
+  if (!img_elems_res)
+    return std::unexpected(img_elems_res.error());
+
+  GpuBuffer *pos_buf = nullptr;
+  GpuBuffer *idx_buf = nullptr;
+  if (auto ok = validate_gpu_mesh_view(ctx, mesh, &pos_buf, &idx_buf); !ok)
+    return ok;
+
+  const std::size_t n_pixels = res.num_pixels();
+  const std::size_t img_bytes = (*img_elems_res) * sizeof(float);
+  auto geom_buf = validate_dev_buf(ctx, &geom, n_pixels * sizeof(GeometryPixel), "geom");
+  auto img_buf = validate_dev_buf(ctx, &image, img_bytes, "image");
+  auto out_buf = validate_dev_buf(ctx, &out_aa, img_bytes, "out_aa");
+  if (!geom_buf)
+    return std::unexpected(geom_buf.error());
+  if (!img_buf)
+    return std::unexpected(img_buf.error());
+  if (!out_buf)
+    return std::unexpected(out_buf.error());
+
+  if (auto ok = begin_gpu_op(ctx, *img_elems_res); !ok)
+    return ok;
+
+  auto *impl = ctx.impl();
+  auto *dev = impl->device.Get();
+  auto *cmd = impl->cmd_list.Get();
+
+  if (mesh.num_vertices == 0)
+  {
+    copy_default_to_default(cmd, **out_buf, **img_buf, img_bytes);
+    return end_gpu_op(ctx);
+  }
+
+  InterpAaCb cb_data{};
+  cb_data.mvp = to_hlsl_mat4(mvp);
+  cb_data.res_x = static_cast<uint32_t>(res.width);
+  cb_data.res_y = static_cast<uint32_t>(res.height);
+  cb_data.num_channels = static_cast<uint32_t>(num_channels);
+  cb_data.num_vertices = static_cast<uint32_t>(mesh.num_vertices);
+  cb_data.num_triangles = static_cast<uint32_t>(mesh.num_triangles);
+  auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
+  if (!cb)
+    return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate antialias_gpu CBV"});
+
+  transition(cmd, *pos_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(cmd, *idx_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(cmd, **geom_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(cmd, **img_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition_uav(cmd, **out_buf);
+
+  cmd->SetPipelineState(impl->pso(ShaderId::AntialiasFwd));
+  cmd->SetComputeRootConstantBufferView(kRootCbv0, cb->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv0, pos_buf->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv1, idx_buf->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv2, (*geom_buf)->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv3, (*img_buf)->gpu_va());
+  cmd->SetComputeRootUnorderedAccessView(kRootUav0, (*out_buf)->gpu_va());
+  cmd->Dispatch(div_ceil(static_cast<UINT>(res.width), 8), div_ceil(static_cast<UINT>(res.height), 8), 1);
+
+  return end_gpu_op(ctx);
+}
+
+Result<void> loss_mse_gpu(
+    Context &ctx,
+    Resolution res,
+    int num_channels,
+    const DeviceBuffer &pred_image,
+    const DeviceBuffer &target_image,
+    DeviceBuffer &out_dL_d_image,
+    const DeviceBuffer *geom,
+    const DeviceBuffer *target_depth,
+    float depth_weight,
+    DeviceBuffer *out_dL_d_depth,
+    DeviceBuffer *out_loss_scalar)
+{
+  if (auto ok = require_valid(ctx); !ok)
+    return ok;
+  auto img_elems_res = ::barygrad::detail::validate_resolution_channels(res, num_channels);
+  if (!img_elems_res)
+    return std::unexpected(img_elems_res.error());
+  if (!std::isfinite(depth_weight) || depth_weight < 0.0f)
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "depth_weight must be finite and non-negative"});
+
+  const std::size_t n_pixels = res.num_pixels();
+  const std::size_t img_bytes = (*img_elems_res) * sizeof(float);
+  const std::size_t depth_bytes = n_pixels * sizeof(float);
+
+  auto pred_buf = validate_dev_buf(ctx, &pred_image, img_bytes, "pred_image");
+  auto tgt_buf = validate_dev_buf(ctx, &target_image, img_bytes, "target_image");
+  auto gimg_buf = validate_dev_buf(ctx, &out_dL_d_image, img_bytes, "out_dL_d_image");
+  if (!pred_buf)
+    return std::unexpected(pred_buf.error());
+  if (!tgt_buf)
+    return std::unexpected(tgt_buf.error());
+  if (!gimg_buf)
+    return std::unexpected(gimg_buf.error());
+
+  if (depth_weight > 0.0f && (geom == nullptr || target_depth == nullptr))
+  {
+    return std::unexpected(Error{
+        ErrorCode::InvalidArgument,
+        "loss_mse_gpu requires geom and target_depth when depth_weight > 0"});
+  }
+
+  GpuBuffer *geom_buf = nullptr;
+  if (geom != nullptr)
+  {
+    auto r = validate_dev_buf(ctx, geom, n_pixels * sizeof(GeometryPixel), "geom");
+    if (!r)
+      return std::unexpected(r.error());
+    geom_buf = *r;
+  }
+
+  GpuBuffer *tdep_buf = nullptr;
+  if (target_depth != nullptr)
+  {
+    auto r = validate_dev_buf(ctx, target_depth, depth_bytes, "target_depth");
+    if (!r)
+      return std::unexpected(r.error());
+    tdep_buf = *r;
+  }
+
+  GpuBuffer *gdep_buf = nullptr;
+  if (out_dL_d_depth != nullptr)
+  {
+    auto r = validate_dev_buf(ctx, out_dL_d_depth, depth_bytes, "out_dL_d_depth");
+    if (!r)
+      return std::unexpected(r.error());
+    gdep_buf = *r;
+  }
+
+  GpuBuffer *loss_buf = nullptr;
+  if (out_loss_scalar != nullptr)
+  {
+    auto r = validate_dev_buf(ctx, out_loss_scalar, sizeof(float), "out_loss_scalar");
+    if (!r)
+      return std::unexpected(r.error());
+    loss_buf = *r;
+  }
+
+  if (auto ok = begin_gpu_op(ctx, *img_elems_res); !ok)
+    return ok;
+
+  auto *impl = ctx.impl();
+  auto *dev = impl->device.Get();
+  auto *cmd = impl->cmd_list.Get();
+
+  if (geom_buf == nullptr)
+  {
+    geom_buf = impl->scratch.acquire_default_uav(dev, sizeof(GeometryPixel));
+    if (!geom_buf)
+      return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate scratch geom buffer"});
+  }
+  if (tdep_buf == nullptr)
+  {
+    tdep_buf = impl->scratch.acquire_default_uav(dev, sizeof(float));
+    if (!tdep_buf)
+      return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate scratch target_depth buffer"});
+  }
+  if (gdep_buf == nullptr)
+  {
+    gdep_buf = impl->scratch.acquire_default_uav(dev, depth_bytes);
+    if (!gdep_buf)
+      return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate scratch dL_d_depth buffer"});
+  }
+  const bool accumulate_loss = (loss_buf != nullptr);
+  if (loss_buf == nullptr)
+  {
+    loss_buf = impl->scratch.acquire_default_uav(dev, sizeof(uint32_t));
+    if (!loss_buf)
+      return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate scratch loss buffer"});
+  }
+
+  LossMseCb cb_data{};
+  cb_data.res_x = static_cast<uint32_t>(res.width);
+  cb_data.res_y = static_cast<uint32_t>(res.height);
+  cb_data.num_channels = static_cast<uint32_t>(num_channels);
+  cb_data.depth_weight = depth_weight;
+  cb_data.accumulate_loss = accumulate_loss ? 1u : 0u;
+  auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
+  if (!cb)
+    return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate loss_mse_gpu CBV"});
+
+  if (accumulate_loss)
+  {
+    if (auto ok = impl->fill_u32(*loss_buf, 1ULL, 0u); !ok)
+      return ok;
+  }
+
+  transition(cmd, **pred_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(cmd, **tgt_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(cmd, *geom_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(cmd, *tdep_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition_uav(cmd, **gimg_buf);
+  transition_uav(cmd, *gdep_buf);
+  transition_uav(cmd, *loss_buf);
+
+  cmd->SetPipelineState(impl->pso(ShaderId::LossMse));
+  cmd->SetComputeRootConstantBufferView(kRootCbv0, cb->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv0, (*pred_buf)->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv1, (*tgt_buf)->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv2, geom_buf->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv3, tdep_buf->gpu_va());
+  cmd->SetComputeRootUnorderedAccessView(kRootUav0, (*gimg_buf)->gpu_va());
+  cmd->SetComputeRootUnorderedAccessView(kRootUav1, gdep_buf->gpu_va());
+  cmd->SetComputeRootUnorderedAccessView(kRootUav2, loss_buf->gpu_va());
+  cmd->Dispatch(div_ceil(static_cast<UINT>(res.width), 8), div_ceil(static_cast<UINT>(res.height), 8), 1);
+
+  return end_gpu_op(ctx);
+}
+
+Result<void> rasterize_backward_gpu(
+    Context &ctx,
+    const GpuMeshView &mesh,
+    const Mat4 &mvp,
+    Resolution res,
+    const DeviceBuffer &geom,
+    const GpuRasterizeBackwardInput &grad_in,
+    DeviceBuffer &dL_d_positions)
+{
+  if (auto ok = require_valid(ctx); !ok)
+    return ok;
+  auto pix_res = ::barygrad::detail::validate_resolution_channels(res, 1);
+  if (!pix_res)
+    return std::unexpected(pix_res.error());
+
+  GpuBuffer *pos_buf = nullptr;
+  GpuBuffer *idx_buf = nullptr;
+  if (auto ok = validate_gpu_mesh_view(ctx, mesh, &pos_buf, &idx_buf); !ok)
+    return ok;
+
+  const std::size_t n_pixels = *pix_res;
+  auto geom_buf = validate_dev_buf(ctx, &geom, n_pixels * sizeof(GeometryPixel), "geom");
+  auto gpos_buf = validate_dev_buf(ctx, &dL_d_positions, mesh.num_vertices * 3ULL * sizeof(float), "dL_d_positions");
+  if (!geom_buf)
+    return std::unexpected(geom_buf.error());
+  if (!gpos_buf)
+    return std::unexpected(gpos_buf.error());
+
+  const bool has_uv = (grad_in.dL_d_uv != nullptr);
+  const bool has_depth = (grad_in.dL_d_depth != nullptr);
+  const bool has_w = (grad_in.dL_d_clip_w != nullptr);
+
+  GpuBuffer *uv_buf = nullptr;
+  if (has_uv)
+  {
+    auto r = validate_dev_buf(ctx, grad_in.dL_d_uv, n_pixels * 2ULL * sizeof(float), "dL_d_uv");
+    if (!r)
+      return std::unexpected(r.error());
+    uv_buf = *r;
+  }
+  GpuBuffer *dep_buf = nullptr;
+  if (has_depth)
+  {
+    auto r = validate_dev_buf(ctx, grad_in.dL_d_depth, n_pixels * sizeof(float), "dL_d_depth");
+    if (!r)
+      return std::unexpected(r.error());
+    dep_buf = *r;
+  }
+  GpuBuffer *w_buf = nullptr;
+  if (has_w)
+  {
+    auto r = validate_dev_buf(ctx, grad_in.dL_d_clip_w, mesh.num_vertices * sizeof(float), "dL_d_clip_w");
+    if (!r)
+      return std::unexpected(r.error());
+    w_buf = *r;
+  }
+
+  if (mesh.num_vertices == 0 || (!has_uv && !has_depth && !has_w))
+    return {};
+
+  const uint64_t work_units = ((has_uv || has_depth) ? static_cast<uint64_t>(n_pixels) : 0ULL) +
+                              (has_w ? static_cast<uint64_t>(mesh.num_vertices) : 0ULL);
+  if (auto ok = begin_gpu_op(ctx, work_units); !ok)
+    return ok;
+
+  auto *impl = ctx.impl();
+  auto *dev = impl->device.Get();
+  auto *cmd = impl->cmd_list.Get();
+
+  if (has_uv || has_depth)
+  {
+    if (uv_buf == nullptr)
+    {
+      uv_buf = impl->scratch.acquire_default_uav(dev, sizeof(float) * 2);
+      if (!uv_buf)
+        return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate scratch uv buffer"});
+    }
+    if (dep_buf == nullptr)
+    {
+      dep_buf = impl->scratch.acquire_default_uav(dev, sizeof(float));
+      if (!dep_buf)
+        return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate scratch depth buffer"});
+    }
+
+    RasterBwdCb cb_data{};
+    cb_data.mvp = to_hlsl_mat4(mvp);
+    cb_data.res_x = static_cast<uint32_t>(res.width);
+    cb_data.res_y = static_cast<uint32_t>(res.height);
+    cb_data.num_vertices = static_cast<uint32_t>(mesh.num_vertices);
+    cb_data.num_triangles = static_cast<uint32_t>(mesh.num_triangles);
+    cb_data.flags = (has_uv ? 1u : 0u) | (has_depth ? 2u : 0u);
+    auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
+    if (!cb)
+      return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate rasterize_backward_gpu CBV"});
+
+    transition(cmd, *pos_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    transition(cmd, *idx_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    transition(cmd, **geom_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    transition(cmd, *uv_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    transition(cmd, *dep_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    transition_uav(cmd, **gpos_buf);
+
+    cmd->SetPipelineState(impl->pso(ShaderId::RasterizeBwd));
+    cmd->SetComputeRootConstantBufferView(kRootCbv0, cb->gpu_va());
+    cmd->SetComputeRootShaderResourceView(kRootSrv0, pos_buf->gpu_va());
+    cmd->SetComputeRootShaderResourceView(kRootSrv1, idx_buf->gpu_va());
+    cmd->SetComputeRootShaderResourceView(kRootSrv2, (*geom_buf)->gpu_va());
+    cmd->SetComputeRootShaderResourceView(kRootSrv3, uv_buf->gpu_va());
+    cmd->SetComputeRootShaderResourceView(kRootSrv4, dep_buf->gpu_va());
+    cmd->SetComputeRootUnorderedAccessView(kRootUav0, (*gpos_buf)->gpu_va());
+    cmd->Dispatch(div_ceil(static_cast<UINT>(res.width), 8), div_ceil(static_cast<UINT>(res.height), 8), 1);
+    uav_barrier(cmd, (*gpos_buf)->resource.Get());
+  }
+
+  if (has_w)
+  {
+    ClipWBwdCb w_cb{};
+    w_cb.num_vertices = static_cast<uint32_t>(mesh.num_vertices);
+    w_cb.w_grad_x = mvp[3];
+    w_cb.w_grad_y = mvp[7];
+    w_cb.w_grad_z = mvp[11];
+    auto cb_w = impl->scratch.acquire_cbv(dev, &w_cb, sizeof(w_cb));
+    if (!cb_w)
+      return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate ClipWBwd CBV"});
+
+    transition(cmd, *w_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    transition_uav(cmd, **gpos_buf);
+
+    cmd->SetPipelineState(impl->pso(ShaderId::ClipWBwd));
+    cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_w->gpu_va());
+    cmd->SetComputeRootShaderResourceView(kRootSrv0, w_buf->gpu_va());
+    cmd->SetComputeRootUnorderedAccessView(kRootUav0, (*gpos_buf)->gpu_va());
+    cmd->Dispatch(dispatch_groups_1d(mesh.num_vertices), 1, 1);
+    uav_barrier(cmd, (*gpos_buf)->resource.Get());
+  }
+
+  return end_gpu_op(ctx);
+}
+
+Result<void> interpolate_backward_gpu(
+    Context &ctx,
+    const GpuMeshView &mesh,
+    const Mat4 &mvp,
+    Resolution res,
+    const DeviceBuffer &geom,
+    const DeviceBuffer &vtx_attr,
+    int num_channels,
+    const DeviceBuffer &dL_d_image,
+    DeviceBuffer *dL_d_vtx_attr,
+    DeviceBuffer &dL_d_uv,
+    DeviceBuffer *dL_d_clip_w)
+{
+  if (auto ok = require_valid(ctx); !ok)
+    return ok;
+  auto img_elems_res = ::barygrad::detail::validate_resolution_channels(res, num_channels);
+  if (!img_elems_res)
+    return std::unexpected(img_elems_res.error());
+
+  GpuBuffer *pos_buf = nullptr;
+  GpuBuffer *idx_buf = nullptr;
+  if (auto ok = validate_gpu_mesh_view(ctx, mesh, &pos_buf, &idx_buf); !ok)
+    return ok;
+
+  const std::size_t n_pixels = res.num_pixels();
+  const std::size_t nv = mesh.num_vertices;
+  const std::size_t attr_bytes = nv * static_cast<std::size_t>(num_channels) * sizeof(float);
+
+  auto geom_buf = validate_dev_buf(ctx, &geom, n_pixels * sizeof(GeometryPixel), "geom");
+  auto attr_buf = validate_dev_buf(ctx, &vtx_attr, attr_bytes, "vtx_attr");
+  auto gimg_buf = validate_dev_buf(ctx, &dL_d_image, (*img_elems_res) * sizeof(float), "dL_d_image");
+  auto guv_buf = validate_dev_buf(ctx, &dL_d_uv, n_pixels * 2ULL * sizeof(float), "dL_d_uv");
+  if (!geom_buf)
+    return std::unexpected(geom_buf.error());
+  if (!attr_buf)
+    return std::unexpected(attr_buf.error());
+  if (!gimg_buf)
+    return std::unexpected(gimg_buf.error());
+  if (!guv_buf)
+    return std::unexpected(guv_buf.error());
+
+  const bool write_attr = (dL_d_vtx_attr != nullptr);
+  const bool write_w = (dL_d_clip_w != nullptr);
+
+  GpuBuffer *gattr_buf = nullptr;
+  if (write_attr)
+  {
+    auto r = validate_dev_buf(ctx, dL_d_vtx_attr, attr_bytes, "dL_d_vtx_attr");
+    if (!r)
+      return std::unexpected(r.error());
+    gattr_buf = *r;
+  }
+
+  GpuBuffer *gw_buf = nullptr;
+  if (write_w)
+  {
+    auto r = validate_dev_buf(ctx, dL_d_clip_w, nv * sizeof(float), "dL_d_clip_w");
+    if (!r)
+      return std::unexpected(r.error());
+    gw_buf = *r;
+  }
+
+  if (nv == 0)
+    return {};
+
+  if (auto ok = begin_gpu_op(ctx, *img_elems_res); !ok)
+    return ok;
+
+  auto *impl = ctx.impl();
+  auto *dev = impl->device.Get();
+  auto *cmd = impl->cmd_list.Get();
+
+  if (gattr_buf == nullptr)
+  {
+    gattr_buf = impl->scratch.acquire_default_uav(dev, sizeof(uint32_t));
+    if (!gattr_buf)
+      return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate scratch dL_d_vtx_attr buffer"});
+  }
+  if (gw_buf == nullptr)
+  {
+    gw_buf = impl->scratch.acquire_default_uav(dev, sizeof(uint32_t));
+    if (!gw_buf)
+      return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate scratch dL_d_clip_w buffer"});
+  }
+
+  InterpAaCb cb_data{};
+  cb_data.mvp = to_hlsl_mat4(mvp);
+  cb_data.res_x = static_cast<uint32_t>(res.width);
+  cb_data.res_y = static_cast<uint32_t>(res.height);
+  cb_data.num_channels = static_cast<uint32_t>(num_channels);
+  cb_data.flags = (write_attr ? 1u : 0u) | (write_w ? 2u : 0u);
+  cb_data.num_vertices = static_cast<uint32_t>(nv);
+  cb_data.num_triangles = static_cast<uint32_t>(mesh.num_triangles);
+  auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
+  if (!cb)
+    return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate interpolate_backward_gpu CBV"});
+
+  transition(cmd, *pos_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(cmd, *idx_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(cmd, **geom_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(cmd, **attr_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(cmd, **gimg_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition_uav(cmd, *gattr_buf);
+  transition_uav(cmd, **guv_buf);
+  transition_uav(cmd, *gw_buf);
+
+  cmd->SetPipelineState(impl->pso(ShaderId::InterpolateBwd));
+  cmd->SetComputeRootConstantBufferView(kRootCbv0, cb->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv0, pos_buf->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv1, idx_buf->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv2, (*geom_buf)->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv3, (*attr_buf)->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv4, (*gimg_buf)->gpu_va());
+  cmd->SetComputeRootUnorderedAccessView(kRootUav0, gattr_buf->gpu_va());
+  cmd->SetComputeRootUnorderedAccessView(kRootUav1, (*guv_buf)->gpu_va());
+  cmd->SetComputeRootUnorderedAccessView(kRootUav2, gw_buf->gpu_va());
+  cmd->Dispatch(div_ceil(static_cast<UINT>(res.width), 8), div_ceil(static_cast<UINT>(res.height), 8), 1);
+
+  if (write_attr)
+    uav_barrier(cmd, gattr_buf->resource.Get());
+  if (write_w)
+    uav_barrier(cmd, gw_buf->resource.Get());
+
+  return end_gpu_op(ctx);
+}
+
+Result<void> texture_backward_gpu(
+    Context &ctx,
+    const DeviceBuffer &tex,
+    Resolution tex_res,
+    int num_channels,
+    const DeviceBuffer &uv_image,
+    Resolution img_res,
+    const DeviceBuffer &geom,
+    const DeviceBuffer &dL_d_image,
+    DeviceBuffer *dL_d_tex,
+    DeviceBuffer *dL_d_uv_image,
+    const TextureOptions &opts)
+{
+  if (auto ok = require_valid(ctx); !ok)
+    return ok;
+  auto tex_elems_res = ::barygrad::detail::validate_resolution_channels(tex_res, num_channels);
+  if (!tex_elems_res)
+    return std::unexpected(tex_elems_res.error());
+  auto img_elems_res = ::barygrad::detail::validate_resolution_channels(img_res, num_channels);
+  if (!img_elems_res)
+    return std::unexpected(img_elems_res.error());
+  if (auto ok = ::barygrad::detail::validate_texture_options(opts); !ok)
+    return ok;
+
+  const std::size_t img_pixels = img_res.num_pixels();
+  const std::size_t tex_bytes = (*tex_elems_res) * sizeof(float);
+  const std::size_t uv_bytes = img_pixels * 2ULL * sizeof(float);
+
+  auto tex_buf = validate_dev_buf(ctx, &tex, tex_bytes, "tex");
+  auto uv_buf = validate_dev_buf(ctx, &uv_image, uv_bytes, "uv_image");
+  auto geom_buf = validate_dev_buf(ctx, &geom, img_pixels * sizeof(GeometryPixel), "geom");
+  auto gimg_buf = validate_dev_buf(ctx, &dL_d_image, (*img_elems_res) * sizeof(float), "dL_d_image");
+  if (!tex_buf)
+    return std::unexpected(tex_buf.error());
+  if (!uv_buf)
+    return std::unexpected(uv_buf.error());
+  if (!geom_buf)
+    return std::unexpected(geom_buf.error());
+  if (!gimg_buf)
+    return std::unexpected(gimg_buf.error());
+
+  if (dL_d_tex == nullptr && dL_d_uv_image == nullptr)
+    return {};
+
+  GpuBuffer *gtex_buf = nullptr;
+  if (dL_d_tex != nullptr)
+  {
+    auto r = validate_dev_buf(ctx, dL_d_tex, tex_bytes, "dL_d_tex");
+    if (!r)
+      return std::unexpected(r.error());
+    gtex_buf = *r;
+  }
+
+  GpuBuffer *guv_buf = nullptr;
+  if (dL_d_uv_image != nullptr)
+  {
+    auto r = validate_dev_buf(ctx, dL_d_uv_image, uv_bytes, "dL_d_uv_image");
+    if (!r)
+      return std::unexpected(r.error());
+    guv_buf = *r;
+  }
+
+  if (auto ok = begin_gpu_op(ctx, *img_elems_res); !ok)
+    return ok;
+
+  auto *impl = ctx.impl();
+  auto *dev = impl->device.Get();
+  auto *cmd = impl->cmd_list.Get();
+
+  // texture_bwd.hlsl unconditionally writes to both u0 and u1
+  if (gtex_buf == nullptr)
+  {
+    gtex_buf = impl->scratch.acquire_default_uav(dev, tex_bytes);
+    if (!gtex_buf)
+      return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate scratch dL_d_tex buffer"});
+  }
+  if (guv_buf == nullptr)
+  {
+    guv_buf = impl->scratch.acquire_default_uav(dev, uv_bytes);
+    if (!guv_buf)
+      return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate scratch dL_d_uv_image buffer"});
+  }
+
+  TextureBwdCb cb_data{};
+  cb_data.res_x = static_cast<uint32_t>(img_res.width);
+  cb_data.res_y = static_cast<uint32_t>(img_res.height);
+  cb_data.tex_w = static_cast<uint32_t>(tex_res.width);
+  cb_data.tex_h = static_cast<uint32_t>(tex_res.height);
+  cb_data.num_channels = static_cast<uint32_t>(num_channels);
+  cb_data.filter_mode = static_cast<uint32_t>(opts.filter_mode);
+  cb_data.boundary_mode = static_cast<uint32_t>(opts.boundary_mode);
+  auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
+  if (!cb)
+    return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate texture_backward_gpu CBV"});
+
+  transition(cmd, **tex_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(cmd, **uv_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(cmd, **geom_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(cmd, **gimg_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition_uav(cmd, *gtex_buf);
+  transition_uav(cmd, *guv_buf);
+
+  cmd->SetPipelineState(impl->pso(ShaderId::TextureBwd));
+  cmd->SetComputeRootConstantBufferView(kRootCbv0, cb->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv0, (*tex_buf)->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv1, (*uv_buf)->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv2, (*geom_buf)->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv3, (*gimg_buf)->gpu_va());
+  cmd->SetComputeRootUnorderedAccessView(kRootUav0, gtex_buf->gpu_va());
+  cmd->SetComputeRootUnorderedAccessView(kRootUav1, guv_buf->gpu_va());
+  cmd->Dispatch(div_ceil(static_cast<UINT>(img_res.width), 8), div_ceil(static_cast<UINT>(img_res.height), 8), 1);
+
+  if (dL_d_tex != nullptr)
+    uav_barrier(cmd, gtex_buf->resource.Get());
+  if (dL_d_uv_image != nullptr)
+    uav_barrier(cmd, guv_buf->resource.Get());
+
+  return end_gpu_op(ctx);
+}
+
+Result<void> antialias_backward_gpu(
+    Context &ctx,
+    const GpuMeshView &mesh,
+    const Mat4 &mvp,
+    Resolution res,
+    const DeviceBuffer &geom,
+    const DeviceBuffer &image,
+    int num_channels,
+    const DeviceBuffer &dL_d_aa,
+    DeviceBuffer &dL_d_image,
+    DeviceBuffer &dL_d_positions)
+{
+  if (auto ok = require_valid(ctx); !ok)
+    return ok;
+  auto img_elems_res = ::barygrad::detail::validate_resolution_channels(res, num_channels);
+  if (!img_elems_res)
+    return std::unexpected(img_elems_res.error());
+
+  GpuBuffer *pos_buf = nullptr;
+  GpuBuffer *idx_buf = nullptr;
+  if (auto ok = validate_gpu_mesh_view(ctx, mesh, &pos_buf, &idx_buf); !ok)
+    return ok;
+
+  const std::size_t n_pixels = res.num_pixels();
+  const std::size_t img_bytes = (*img_elems_res) * sizeof(float);
+
+  auto geom_buf = validate_dev_buf(ctx, &geom, n_pixels * sizeof(GeometryPixel), "geom");
+  auto img_buf = validate_dev_buf(ctx, &image, img_bytes, "image");
+  auto gaa_buf = validate_dev_buf(ctx, &dL_d_aa, img_bytes, "dL_d_aa");
+  auto gimg_buf = validate_dev_buf(ctx, &dL_d_image, img_bytes, "dL_d_image");
+  auto gpos_buf = validate_dev_buf(ctx, &dL_d_positions, mesh.num_vertices * 3ULL * sizeof(float), "dL_d_positions");
+  if (!geom_buf)
+    return std::unexpected(geom_buf.error());
+  if (!img_buf)
+    return std::unexpected(img_buf.error());
+  if (!gaa_buf)
+    return std::unexpected(gaa_buf.error());
+  if (!gimg_buf)
+    return std::unexpected(gimg_buf.error());
+  if (!gpos_buf)
+    return std::unexpected(gpos_buf.error());
+
+  if (mesh.num_vertices == 0)
+  {
+    if (auto ok = begin_gpu_op(ctx, *img_elems_res); !ok)
+      return ok;
+    copy_default_to_default(ctx.impl()->cmd_list.Get(), **gimg_buf, **gaa_buf, img_bytes);
+    return end_gpu_op(ctx);
+  }
+
+  if (auto ok = begin_gpu_op(ctx, *img_elems_res); !ok)
+    return ok;
+
+  auto *impl = ctx.impl();
+  auto *dev = impl->device.Get();
+  auto *cmd = impl->cmd_list.Get();
+
+  InterpAaCb cb_data{};
+  cb_data.mvp = to_hlsl_mat4(mvp);
+  cb_data.res_x = static_cast<uint32_t>(res.width);
+  cb_data.res_y = static_cast<uint32_t>(res.height);
+  cb_data.num_channels = static_cast<uint32_t>(num_channels);
+  cb_data.num_vertices = static_cast<uint32_t>(mesh.num_vertices);
+  cb_data.num_triangles = static_cast<uint32_t>(mesh.num_triangles);
+  auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
+  if (!cb)
+    return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate antialias_backward_gpu CBV"});
+
+  transition(cmd, *pos_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(cmd, *idx_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(cmd, **geom_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(cmd, **img_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(cmd, **gaa_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition_uav(cmd, **gimg_buf);
+  transition_uav(cmd, **gpos_buf);
+
+  cmd->SetPipelineState(impl->pso(ShaderId::AntialiasBwd));
+  cmd->SetComputeRootConstantBufferView(kRootCbv0, cb->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv0, pos_buf->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv1, idx_buf->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv2, (*geom_buf)->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv3, (*img_buf)->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv4, (*gaa_buf)->gpu_va());
+  cmd->SetComputeRootUnorderedAccessView(kRootUav0, (*gimg_buf)->gpu_va());
+  cmd->SetComputeRootUnorderedAccessView(kRootUav1, (*gpos_buf)->gpu_va());
+  cmd->Dispatch(div_ceil(static_cast<UINT>(res.width), 8), div_ceil(static_cast<UINT>(res.height), 8), 1);
+
+  uav_barrier(cmd, (*gimg_buf)->resource.Get());
+  uav_barrier(cmd, (*gpos_buf)->resource.Get());
+
+  return end_gpu_op(ctx);
+}
+
+Result<void> adam_step_gpu(
+    Context &ctx,
+    DeviceBuffer &params,
+    DeviceBuffer &grads,
+    DeviceBuffer &exp_avg,
+    DeviceBuffer &exp_avg_sq,
+    std::size_t num_floats,
+    uint64_t step_1based,
+    const AdamOptions &opts,
+    float lr_override,
+    bool zero_grad)
+{
+  if (auto ok = require_valid(ctx); !ok)
+    return ok;
+  if (auto ok = ::barygrad::detail::validate_adam_options(opts); !ok)
+    return ok;
+  if (step_1based == 0)
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "step_1based must be >= 1"});
+  if (!std::isfinite(lr_override))
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "lr_override must be finite"});
+  if (num_floats > ::barygrad::detail::kMaxUint32SafeCount)
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "num_floats exceeds safe 32-bit limit"});
+
+  auto req_bytes = ::barygrad::detail::checked_mul_size(num_floats, sizeof(float), "adam_step_gpu");
+  if (!req_bytes)
+    return std::unexpected(req_bytes.error());
+
+  auto p_buf = validate_dev_buf(ctx, &params, *req_bytes, "params");
+  auto g_buf = validate_dev_buf(ctx, &grads, *req_bytes, "grads");
+  auto m_buf = validate_dev_buf(ctx, &exp_avg, *req_bytes, "exp_avg");
+  auto v_buf = validate_dev_buf(ctx, &exp_avg_sq, *req_bytes, "exp_avg_sq");
+  if (!p_buf)
+    return std::unexpected(p_buf.error());
+  if (!g_buf)
+    return std::unexpected(g_buf.error());
+  if (!m_buf)
+    return std::unexpected(m_buf.error());
+  if (!v_buf)
+    return std::unexpected(v_buf.error());
+
+  if (num_floats == 0)
+    return {};
+
+  if (auto ok = begin_gpu_op(ctx, num_floats); !ok)
+    return ok;
+
+  auto *impl = ctx.impl();
+  auto *dev = impl->device.Get();
+  auto *cmd = impl->cmd_list.Get();
+
+  const float effective_lr = (lr_override >= 0.0f) ? lr_override : opts.lr;
+  const double t = static_cast<double>(step_1based);
+
+  VertexUpdateCb cb_data{};
+  cb_data.num_floats = static_cast<uint32_t>(num_floats);
+  cb_data.learning_rate = effective_lr;
+  cb_data.zero_grad = zero_grad ? 1u : 0u;
+  cb_data.eps = opts.eps;
+  cb_data.beta1 = opts.beta1;
+  cb_data.beta2 = opts.beta2;
+  cb_data.inv_bc1 = static_cast<float>(1.0 / (1.0 - std::pow(static_cast<double>(opts.beta1), t)));
+  cb_data.inv_bc2 = static_cast<float>(1.0 / (1.0 - std::pow(static_cast<double>(opts.beta2), t)));
+  auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
+  if (!cb)
+    return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate adam_step_gpu CBV"});
+
+  transition_uav(cmd, **p_buf);
+  transition_uav(cmd, **g_buf);
+  transition_uav(cmd, **m_buf);
+  transition_uav(cmd, **v_buf);
+
+  cmd->SetPipelineState(impl->pso(ShaderId::VertexUpdate));
+  cmd->SetComputeRootConstantBufferView(kRootCbv0, cb->gpu_va());
+  cmd->SetComputeRootUnorderedAccessView(kRootUav0, (*p_buf)->gpu_va());
+  cmd->SetComputeRootUnorderedAccessView(kRootUav1, (*g_buf)->gpu_va());
+  cmd->SetComputeRootUnorderedAccessView(kRootUav2, (*m_buf)->gpu_va());
+  cmd->SetComputeRootUnorderedAccessView(kRootUav3, (*v_buf)->gpu_va());
+  cmd->Dispatch(dispatch_groups_1d(num_floats), 1, 1);
+
+  uav_barrier(cmd, (*p_buf)->resource.Get());
+  uav_barrier(cmd, (*g_buf)->resource.Get());
+
+  return end_gpu_op(ctx);
 }
 
 } // namespace barygrad::d3d12

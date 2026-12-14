@@ -29,7 +29,7 @@ static const uint kGridStride1D = 65535u * 256u;
 [numthreads(256, 1, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
 {
-  for (uint tri = dtid.x; tri < num_triangles; tri += kGridStride1D)
+  for (uint tri = dtid.x; tri < num_triangles; tri = (kGridStride1D <= num_triangles - tri) ? (tri + kGridStride1D) : num_triangles)
   {
     uint i0 = indices[3 * tri + 0];
     uint i1 = indices[3 * tri + 1];

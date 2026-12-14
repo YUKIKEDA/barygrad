@@ -17,7 +17,8 @@ static const uint kGridStride1D = 65535u * 256u;
 [numthreads(256, 1, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
 {
-  for (uint vi = dtid.x; vi < num_vertices; vi += kGridStride1D)
+  uint vi = dtid.x;
+  while (vi < num_vertices)
   {
     float3 p = float3(positions[3 * vi + 0], positions[3 * vi + 1], positions[3 * vi + 2]);
     float4 c = mul(float4(p, 1.0f), model_view_proj);
@@ -38,5 +39,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
       pv.depth = 0.0f;
     }
     out_proj[vi] = pv;
+
+    if (kGridStride1D > num_vertices - vi)
+      break;
+    vi += kGridStride1D;
   }
 }

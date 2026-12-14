@@ -43,6 +43,6 @@ __all__ = [
 ]
 
 if HAS_D3D12:
-    from ._barygrad import d3d12
+    from ._barygrad import d3d12, d3d12_enumerate_adapters
 
-    __all__.append("d3d12")
+    __all__.extend(["d3d12", "d3d12_enumerate_adapters"])

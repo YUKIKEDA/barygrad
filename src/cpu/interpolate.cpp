@@ -1,6 +1,7 @@
 #include "barygrad/cpu/ops.hpp"
 #include "core/math_internal.hpp"
 #include "core/parallel.hpp"
+#include "core/validation_internal.hpp"
 
 #include <cstddef>
 #include <vector>
@@ -18,11 +19,13 @@ Result<void> interpolate(
     ImageBuffer &out_image,
     float background_value)
 {
-  if (!mesh.valid())
-    return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid MeshView"});
-  if (!geom.resolution.valid() || geom.pixels.size() != geom.resolution.num_pixels())
-    return std::unexpected(Error{ErrorCode::DimensionMismatch, "GeometryBuffer size mismatch"});
-  if (vtx_attr.num_channels <= 0 || vtx_attr.num_vertices() < mesh.num_vertices())
+  if (auto ok = validate_mesh_indices(mesh); !ok)
+    return ok;
+  if (auto ok = validate_geometry_buffer(geom, mesh.num_triangles()); !ok)
+    return ok;
+  if (auto ok = validate_resolution_channels(geom.resolution, vtx_attr.num_channels); !ok)
+    return std::unexpected(ok.error());
+  if (vtx_attr.num_vertices() < mesh.num_vertices())
     return std::unexpected(Error{ErrorCode::DimensionMismatch, "VertexAttrView size mismatch"});
 
   const int C = vtx_attr.num_channels;
@@ -84,10 +87,12 @@ Result<void> interpolate_backward(
     std::span<float> dL_d_uv,
     std::span<float> dL_d_clip_w)
 {
-  if (!mesh.valid())
-    return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid MeshView"});
-  if (!geom.resolution.valid() || geom.pixels.size() != geom.resolution.num_pixels())
-    return std::unexpected(Error{ErrorCode::DimensionMismatch, "GeometryBuffer size mismatch"});
+  if (auto ok = validate_mesh_indices(mesh); !ok)
+    return ok;
+  if (auto ok = validate_geometry_buffer(geom, mesh.num_triangles()); !ok)
+    return ok;
+  if (auto ok = validate_resolution_channels(geom.resolution, vtx_attr.num_channels); !ok)
+    return std::unexpected(ok.error());
 
   const int C = vtx_attr.num_channels;
   const std::size_t Cu = static_cast<std::size_t>(C);

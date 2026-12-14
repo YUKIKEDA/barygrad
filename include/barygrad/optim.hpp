@@ -71,6 +71,14 @@ namespace barygrad
         /// @return 成功時は空の値、サイズ不一致時は `Error`。
         [[nodiscard]] Result<void> step(std::span<float> params, std::span<const float> grads)
         {
+            if (!std::isfinite(opts_.lr) || !std::isfinite(opts_.beta1) ||
+                !std::isfinite(opts_.beta2) || !std::isfinite(opts_.eps) ||
+                opts_.lr < 0.0f || opts_.beta1 < 0.0f || opts_.beta1 >= 1.0f ||
+                opts_.beta2 < 0.0f || opts_.beta2 >= 1.0f || opts_.eps <= 0.0f)
+            {
+                return std::unexpected(
+                    Error{ErrorCode::InvalidArgument, "Invalid AdamOptions"});
+            }
             if (params.size() != m_.size() || grads.size() < m_.size())
             {
                 return std::unexpected(

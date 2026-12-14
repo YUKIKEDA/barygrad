@@ -49,6 +49,16 @@ void main(uint3 dtid : SV_DispatchThreadID)
   uint i0 = indices[3 * tri + 0];
   uint i1 = indices[3 * tri + 1];
   uint i2 = indices[3 * tri + 2];
+  if (i0 >= num_vertices || i1 >= num_vertices || i2 >= num_vertices)
+  {
+    GeometryPixel bg;
+    bg.u = 0.0f;
+    bg.v = 0.0f;
+    bg.depth = clear_depth;
+    bg.tri_id = 0;
+    geometry_buffer[idx] = bg;
+    return;
+  }
 
   float4 c0 = mul(float4(load_pos(i0), 1.0f), model_view_proj);
   float4 c1 = mul(float4(load_pos(i1), 1.0f), model_view_proj);

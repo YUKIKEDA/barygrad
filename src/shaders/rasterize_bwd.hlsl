@@ -36,7 +36,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
   uint idx = pj * resolution.x + pi;
   GeometryPixel gp = geometry_buffer[idx];
-  if (gp.tri_id == 0)
+  if (gp.tri_id == 0 || gp.tri_id > num_triangles)
     return;
 
   float dL_du = ((flags & 1u) != 0) ? dL_d_uv_buf[idx].x : 0.0f;
@@ -49,6 +49,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
   uint i0 = indices[3 * tri + 0];
   uint i1 = indices[3 * tri + 1];
   uint i2 = indices[3 * tri + 2];
+  if (i0 >= num_vertices || i1 >= num_vertices || i2 >= num_vertices)
+    return;
 
   float u = gp.u;
   float v = gp.v;
