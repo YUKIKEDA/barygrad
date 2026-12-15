@@ -11,16 +11,19 @@ otherwise the CPU backend is used automatically.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
 
 from . import (
     HAS_D3D12,
+    AntialiasMode,
     GeometryBuffer,
     RasterizeOptions,
     Resolution,
     TextureOptions,
+    Viewport,
 )
 from . import cpu as _cpu
 
@@ -57,12 +60,14 @@ class _RasterizeDepthFn(torch.autograd.Function):
         indices_np: np.ndarray,
         mvp_np: np.ndarray,
         geom: GeometryBuffer,
+        viewports: list[Viewport] | None,
         d3d12_ctx: Any,
     ) -> torch.Tensor:
         ctx_autograd.pos_np = _to_f32_np(positions)
         ctx_autograd.indices_np = indices_np
         ctx_autograd.mvp_np = mvp_np
         ctx_autograd.geom = geom
+        ctx_autograd.viewports = viewports
         ctx_autograd.d3d12_ctx = d3d12_ctx
         ctx_autograd.pos_ref = positions
         return _from_np(geom.depth(), positions)
@@ -70,7 +75,7 @@ class _RasterizeDepthFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx_autograd: Any, grad_depth: torch.Tensor):
         if grad_depth is None:
-            return None, None, None, None, None
+            return None, None, None, None, None, None
         g_depth_np = _to_f32_np(grad_depth)
         if ctx_autograd.d3d12_ctx is not None:
             g_pos_np = _d3d12.rasterize_backward(
@@ -80,6 +85,7 @@ class _RasterizeDepthFn(torch.autograd.Function):
                 ctx_autograd.mvp_np,
                 ctx_autograd.geom,
                 dL_d_depth=g_depth_np,
+                viewports=ctx_autograd.viewports,
             )
         else:
             g_pos_np = _cpu.rasterize_backward(
@@ -88,8 +94,9 @@ class _RasterizeDepthFn(torch.autograd.Function):
                 ctx_autograd.mvp_np,
                 ctx_autograd.geom,
                 dL_d_depth=g_depth_np,
+                viewports=ctx_autograd.viewports,
             )
-        return _from_np(g_pos_np, ctx_autograd.pos_ref), None, None, None, None
+        return _from_np(g_pos_np, ctx_autograd.pos_ref), None, None, None, None, None
 
 
 class _InterpolateFn(torch.autograd.Function):
@@ -102,20 +109,26 @@ class _InterpolateFn(torch.autograd.Function):
         mvp_np: np.ndarray,
         geom: GeometryBuffer,
         background_value: float,
+        viewports: list[Viewport] | None,
         d3d12_ctx: Any,
     ) -> torch.Tensor:
         pos_np = _to_f32_np(positions)
         attr_np = _to_f32_np(vtx_attr)
         if d3d12_ctx is not None:
-            img_np = _d3d12.interpolate(d3d12_ctx, pos_np, indices_np, mvp_np, geom, attr_np, background_value)
+            img_np = _d3d12.interpolate(
+                d3d12_ctx, pos_np, indices_np, mvp_np, geom, attr_np, background_value, viewports=viewports
+            )
         else:
-            img_np = _cpu.interpolate(pos_np, indices_np, mvp_np, geom, attr_np, background_value)
+            img_np = _cpu.interpolate(
+                pos_np, indices_np, mvp_np, geom, attr_np, background_value, viewports=viewports
+            )
 
         ctx_autograd.pos_np = pos_np
         ctx_autograd.attr_np = attr_np
         ctx_autograd.indices_np = indices_np
         ctx_autograd.mvp_np = mvp_np
         ctx_autograd.geom = geom
+        ctx_autograd.viewports = viewports
         ctx_autograd.d3d12_ctx = d3d12_ctx
         ctx_autograd.pos_ref = positions
         ctx_autograd.attr_ref = vtx_attr
@@ -124,7 +137,7 @@ class _InterpolateFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx_autograd: Any, grad_image: torch.Tensor):
         if grad_image is None:
-            return None, None, None, None, None, None, None
+            return None, None, None, None, None, None, None, None
         g_img_np = _to_f32_np(grad_image)
         if ctx_autograd.d3d12_ctx is not None:
             g_attr_np, g_uv_np, g_clip_w_np = _d3d12.interpolate_backward(
@@ -135,6 +148,7 @@ class _InterpolateFn(torch.autograd.Function):
                 ctx_autograd.geom,
                 ctx_autograd.attr_np,
                 g_img_np,
+                viewports=ctx_autograd.viewports,
             )
         else:
             g_attr_np, g_uv_np, g_clip_w_np = _cpu.interpolate_backward(
@@ -144,6 +158,7 @@ class _InterpolateFn(torch.autograd.Function):
                 ctx_autograd.geom,
                 ctx_autograd.attr_np,
                 g_img_np,
+                viewports=ctx_autograd.viewports,
             )
 
         grad_pos = None
@@ -157,6 +172,7 @@ class _InterpolateFn(torch.autograd.Function):
                     ctx_autograd.geom,
                     dL_d_uv=g_uv_np,
                     dL_d_clip_w=g_clip_w_np,
+                    viewports=ctx_autograd.viewports,
                 )
             else:
                 g_pos_np = _cpu.rasterize_backward(
@@ -166,11 +182,12 @@ class _InterpolateFn(torch.autograd.Function):
                     ctx_autograd.geom,
                     dL_d_uv=g_uv_np,
                     dL_d_clip_w=g_clip_w_np,
+                    viewports=ctx_autograd.viewports,
                 )
             grad_pos = _from_np(g_pos_np, ctx_autograd.pos_ref)
 
         grad_attr = _from_np(g_attr_np, ctx_autograd.attr_ref) if ctx_autograd.needs_input_grad[1] else None
-        return grad_pos, grad_attr, None, None, None, None, None
+        return grad_pos, grad_attr, None, None, None, None, None, None
 
 
 class _TextureFn(torch.autograd.Function):
@@ -235,20 +252,28 @@ class _AntialiasFn(torch.autograd.Function):
         indices_np: np.ndarray,
         mvp_np: np.ndarray,
         geom: GeometryBuffer,
+        mode: AntialiasMode,
+        viewports: list[Viewport] | None,
         d3d12_ctx: Any,
     ) -> torch.Tensor:
         pos_np = _to_f32_np(positions)
         img_np = _to_f32_np(image)
         if d3d12_ctx is not None:
-            aa_np = _d3d12.antialias(d3d12_ctx, pos_np, indices_np, mvp_np, geom, img_np)
+            aa_np = _d3d12.antialias(
+                d3d12_ctx, pos_np, indices_np, mvp_np, geom, img_np, mode=mode, viewports=viewports
+            )
         else:
-            aa_np = _cpu.antialias(pos_np, indices_np, mvp_np, geom, img_np)
+            aa_np = _cpu.antialias(
+                pos_np, indices_np, mvp_np, geom, img_np, mode=mode, viewports=viewports
+            )
 
         ctx_autograd.pos_np = pos_np
         ctx_autograd.img_np = img_np
         ctx_autograd.indices_np = indices_np
         ctx_autograd.mvp_np = mvp_np
         ctx_autograd.geom = geom
+        ctx_autograd.mode = mode
+        ctx_autograd.viewports = viewports
         ctx_autograd.d3d12_ctx = d3d12_ctx
         ctx_autograd.pos_ref = positions
         ctx_autograd.img_ref = image
@@ -257,7 +282,7 @@ class _AntialiasFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx_autograd: Any, grad_aa: torch.Tensor):
         if grad_aa is None:
-            return None, None, None, None, None, None
+            return None, None, None, None, None, None, None, None
         g_aa_np = _to_f32_np(grad_aa)
         if ctx_autograd.d3d12_ctx is not None:
             g_img_np, g_pos_np = _d3d12.antialias_backward(
@@ -268,6 +293,8 @@ class _AntialiasFn(torch.autograd.Function):
                 ctx_autograd.geom,
                 ctx_autograd.img_np,
                 g_aa_np,
+                mode=ctx_autograd.mode,
+                viewports=ctx_autograd.viewports,
             )
         else:
             g_img_np, g_pos_np = _cpu.antialias_backward(
@@ -277,10 +304,82 @@ class _AntialiasFn(torch.autograd.Function):
                 ctx_autograd.geom,
                 ctx_autograd.img_np,
                 g_aa_np,
+                mode=ctx_autograd.mode,
+                viewports=ctx_autograd.viewports,
             )
         grad_pos = _from_np(g_pos_np, ctx_autograd.pos_ref) if ctx_autograd.needs_input_grad[0] else None
         grad_img = _from_np(g_img_np, ctx_autograd.img_ref) if ctx_autograd.needs_input_grad[1] else None
-        return grad_pos, grad_img, None, None, None, None
+        return grad_pos, grad_img, None, None, None, None, None, None
+
+
+class _SilhouetteFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx_autograd: Any,
+        positions: torch.Tensor,
+        indices_np: np.ndarray,
+        mvp_np: np.ndarray,
+        geom: GeometryBuffer,
+        mode: AntialiasMode,
+        viewports: list[Viewport] | None,
+        d3d12_ctx: Any,
+    ) -> torch.Tensor:
+        pos_np = _to_f32_np(positions)
+        sil_hw = geom.silhouette()
+        sil_hwc = np.ascontiguousarray(sil_hw[:, :, None])
+        if mode == AntialiasMode.ANALYTICAL_BLEND:
+            if d3d12_ctx is not None:
+                out_hwc = _d3d12.antialias(
+                    d3d12_ctx, pos_np, indices_np, mvp_np, geom, sil_hwc, mode=mode, viewports=viewports
+                )
+            else:
+                out_hwc = _cpu.antialias(
+                    pos_np, indices_np, mvp_np, geom, sil_hwc, mode=mode, viewports=viewports
+                )
+            out_hw = np.ascontiguousarray(out_hwc[:, :, 0])
+        else:
+            out_hw = sil_hw
+
+        ctx_autograd.pos_np = pos_np
+        ctx_autograd.sil_hwc = sil_hwc
+        ctx_autograd.indices_np = indices_np
+        ctx_autograd.mvp_np = mvp_np
+        ctx_autograd.geom = geom
+        ctx_autograd.mode = mode
+        ctx_autograd.viewports = viewports
+        ctx_autograd.d3d12_ctx = d3d12_ctx
+        ctx_autograd.pos_ref = positions
+        return _from_np(out_hw, positions)
+
+    @staticmethod
+    def backward(ctx_autograd: Any, grad_sil: torch.Tensor):
+        if grad_sil is None or not ctx_autograd.needs_input_grad[0]:
+            return None, None, None, None, None, None, None
+        g_sil_hwc = np.ascontiguousarray(_to_f32_np(grad_sil)[:, :, None])
+        if ctx_autograd.d3d12_ctx is not None:
+            _, g_pos_np = _d3d12.antialias_backward(
+                ctx_autograd.d3d12_ctx,
+                ctx_autograd.pos_np,
+                ctx_autograd.indices_np,
+                ctx_autograd.mvp_np,
+                ctx_autograd.geom,
+                ctx_autograd.sil_hwc,
+                g_sil_hwc,
+                mode=ctx_autograd.mode,
+                viewports=ctx_autograd.viewports,
+            )
+        else:
+            _, g_pos_np = _cpu.antialias_backward(
+                ctx_autograd.pos_np,
+                ctx_autograd.indices_np,
+                ctx_autograd.mvp_np,
+                ctx_autograd.geom,
+                ctx_autograd.sil_hwc,
+                g_sil_hwc,
+                mode=ctx_autograd.mode,
+                viewports=ctx_autograd.viewports,
+            )
+        return _from_np(g_pos_np, ctx_autograd.pos_ref), None, None, None, None, None, None
 
 
 def rasterize(
@@ -290,22 +389,20 @@ def rasterize(
     resolution: tuple[int, int] | Resolution,
     opts: RasterizeOptions | None = None,
     *,
+    viewports: Sequence[Viewport] | None = None,
     ctx: Any = None,
 ) -> tuple[GeometryBuffer, torch.Tensor]:
-    """Rasterize a triangle mesh and return ``(geom, depth)``.
-
-    ``depth`` is a differentiable ``torch.Tensor`` of shape ``(H, W)`` connected to ``positions``.
-    Pass ``geom`` into :func:`interpolate`, :func:`texture`, and :func:`antialias`.
-    """
+    """Rasterize a triangle mesh (single or multi-camera tiled) and return ``(geom, depth)``."""
     pos_np = _to_f32_np(positions)
     idx_np = _to_u32_np(indices) if isinstance(indices, torch.Tensor) else np.ascontiguousarray(indices, dtype=np.uint32)
     mvp_np = _to_f32_np(mvp) if isinstance(mvp, torch.Tensor) else np.ascontiguousarray(mvp, dtype=np.float32)
     r_opts = opts if opts is not None else RasterizeOptions()
+    vp_list = list(viewports) if viewports is not None else None
     if ctx is not None:
-        geom = _d3d12.rasterize(ctx, pos_np, idx_np, mvp_np, resolution, r_opts)
+        geom = _d3d12.rasterize(ctx, pos_np, idx_np, mvp_np, resolution, r_opts, viewports=vp_list)
     else:
-        geom = _cpu.rasterize(pos_np, idx_np, mvp_np, resolution, r_opts)
-    depth = _RasterizeDepthFn.apply(positions, idx_np, mvp_np, geom, ctx)
+        geom = _cpu.rasterize(pos_np, idx_np, mvp_np, resolution, r_opts, viewports=vp_list)
+    depth = _RasterizeDepthFn.apply(positions, idx_np, mvp_np, geom, vp_list, ctx)
     return geom, depth
 
 
@@ -317,12 +414,14 @@ def interpolate(
     vtx_attr: torch.Tensor,
     background_value: float = 0.0,
     *,
+    viewports: Sequence[Viewport] | None = None,
     ctx: Any = None,
 ) -> torch.Tensor:
-    """Perspective-correct attribute interpolation connected to both ``positions`` and ``vtx_attr``."""
+    """Perspective-correct (or RayPlane) attribute interpolation connected to ``positions`` and ``vtx_attr``."""
     idx_np = _to_u32_np(indices) if isinstance(indices, torch.Tensor) else np.ascontiguousarray(indices, dtype=np.uint32)
     mvp_np = _to_f32_np(mvp) if isinstance(mvp, torch.Tensor) else np.ascontiguousarray(mvp, dtype=np.float32)
-    return _InterpolateFn.apply(positions, vtx_attr, idx_np, mvp_np, geom, float(background_value), ctx)
+    vp_list = list(viewports) if viewports is not None else None
+    return _InterpolateFn.apply(positions, vtx_attr, idx_np, mvp_np, geom, float(background_value), vp_list, ctx)
 
 
 def texture(
@@ -344,13 +443,33 @@ def antialias(
     mvp: torch.Tensor | np.ndarray,
     geom: GeometryBuffer,
     image: torch.Tensor,
+    mode: AntialiasMode = AntialiasMode.ANALYTICAL_BLEND,
     *,
+    viewports: Sequence[Viewport] | None = None,
     ctx: Any = None,
 ) -> torch.Tensor:
-    """Analytic silhouette antialiasing connected to both ``positions`` and ``image``."""
+    """Silhouette boundary differentiation (analytical blend or EdgeGrad passthrough)."""
     idx_np = _to_u32_np(indices) if isinstance(indices, torch.Tensor) else np.ascontiguousarray(indices, dtype=np.uint32)
     mvp_np = _to_f32_np(mvp) if isinstance(mvp, torch.Tensor) else np.ascontiguousarray(mvp, dtype=np.float32)
-    return _AntialiasFn.apply(positions, image, idx_np, mvp_np, geom, ctx)
+    vp_list = list(viewports) if viewports is not None else None
+    return _AntialiasFn.apply(positions, image, idx_np, mvp_np, geom, mode, vp_list, ctx)
 
 
-__all__ = ["antialias", "interpolate", "rasterize", "texture"]
+def silhouette(
+    positions: torch.Tensor,
+    indices: torch.Tensor | np.ndarray,
+    mvp: torch.Tensor | np.ndarray,
+    geom: GeometryBuffer,
+    mode: AntialiasMode = AntialiasMode.EDGE_GRAD_PASSTHROUGH,
+    *,
+    viewports: Sequence[Viewport] | None = None,
+    ctx: Any = None,
+) -> torch.Tensor:
+    """Differentiable ``(H, W)`` binary silhouette tensor (exact 0/1 forward under ``EDGE_GRAD_PASSTHROUGH``)."""
+    idx_np = _to_u32_np(indices) if isinstance(indices, torch.Tensor) else np.ascontiguousarray(indices, dtype=np.uint32)
+    mvp_np = _to_f32_np(mvp) if isinstance(mvp, torch.Tensor) else np.ascontiguousarray(mvp, dtype=np.float32)
+    vp_list = list(viewports) if viewports is not None else None
+    return _SilhouetteFn.apply(positions, idx_np, mvp_np, geom, mode, vp_list, ctx)
+
+
+__all__ = ["antialias", "interpolate", "rasterize", "silhouette", "texture"]

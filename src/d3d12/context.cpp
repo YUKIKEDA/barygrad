@@ -11,16 +11,22 @@
 #include "antialias_loss_fwd_dxil.h"
 #include "buffer_fill_u32_dxil.h"
 #include "clip_w_bwd_dxil.h"
+#include "edgegrad_bwd_dxil.h"
+#include "extract_silhouette_dxil.h"
 #include "interp_raster_bwd_dxil.h"
 #include "interpolate_bwd_dxil.h"
 #include "interpolate_fwd_dxil.h"
 #include "loss_mse_dxil.h"
 #include "project_vertices_dxil.h"
 #include "rasterize_bwd_dxil.h"
+#include "rasterize_depth_id_clip_dxil.h"
 #include "rasterize_depth_id_dxil.h"
 #include "rasterize_depth_id_proj_dxil.h"
+#include "rasterize_depth_id_ray_dxil.h"
+#include "rasterize_geom_clip_dxil.h"
 #include "rasterize_geom_dxil.h"
 #include "rasterize_geom_interp_dxil.h"
+#include "rasterize_geom_ray_dxil.h"
 #include "texture_bwd_dxil.h"
 #include "texture_fwd_dxil.h"
 #include "vertex_update_dxil.h"
@@ -468,8 +474,12 @@ Result<Context> Context::create(const ContextOptions &opts)
   const std::array<ShaderEntry, static_cast<std::size_t>(ShaderId::Count)> shaders = {{
       {ShaderId::ProjectVertices, g_project_vertices_dxil, sizeof(g_project_vertices_dxil), "project_vertices"},
       {ShaderId::RasterizeDepthId, g_rasterize_depth_id_dxil, sizeof(g_rasterize_depth_id_dxil), "rasterize_depth_id"},
+      {ShaderId::RasterizeDepthIdClip, g_rasterize_depth_id_clip_dxil, sizeof(g_rasterize_depth_id_clip_dxil), "rasterize_depth_id_clip"},
+      {ShaderId::RasterizeDepthIdRay, g_rasterize_depth_id_ray_dxil, sizeof(g_rasterize_depth_id_ray_dxil), "rasterize_depth_id_ray"},
       {ShaderId::RasterizeDepthIdProj, g_rasterize_depth_id_proj_dxil, sizeof(g_rasterize_depth_id_proj_dxil), "rasterize_depth_id_proj"},
       {ShaderId::RasterizeGeom, g_rasterize_geom_dxil, sizeof(g_rasterize_geom_dxil), "rasterize_geom"},
+      {ShaderId::RasterizeGeomClip, g_rasterize_geom_clip_dxil, sizeof(g_rasterize_geom_clip_dxil), "rasterize_geom_clip"},
+      {ShaderId::RasterizeGeomRay, g_rasterize_geom_ray_dxil, sizeof(g_rasterize_geom_ray_dxil), "rasterize_geom_ray"},
       {ShaderId::RasterizeGeomInterp, g_rasterize_geom_interp_dxil, sizeof(g_rasterize_geom_interp_dxil), "rasterize_geom_interp"},
       {ShaderId::RasterizeBwd, g_rasterize_bwd_dxil, sizeof(g_rasterize_bwd_dxil), "rasterize_bwd"},
       {ShaderId::InterpRasterBwd, g_interp_raster_bwd_dxil, sizeof(g_interp_raster_bwd_dxil), "interp_raster_bwd"},
@@ -479,6 +489,8 @@ Result<Context> Context::create(const ContextOptions &opts)
       {ShaderId::AntialiasFwd, g_antialias_fwd_dxil, sizeof(g_antialias_fwd_dxil), "antialias_fwd"},
       {ShaderId::AntialiasLossFwd, g_antialias_loss_fwd_dxil, sizeof(g_antialias_loss_fwd_dxil), "antialias_loss_fwd"},
       {ShaderId::AntialiasBwd, g_antialias_bwd_dxil, sizeof(g_antialias_bwd_dxil), "antialias_bwd"},
+      {ShaderId::EdgeGradBwd, g_edgegrad_bwd_dxil, sizeof(g_edgegrad_bwd_dxil), "edgegrad_bwd"},
+      {ShaderId::ExtractSilhouette, g_extract_silhouette_dxil, sizeof(g_extract_silhouette_dxil), "extract_silhouette"},
       {ShaderId::TextureFwd, g_texture_fwd_dxil, sizeof(g_texture_fwd_dxil), "texture_fwd"},
       {ShaderId::TextureBwd, g_texture_bwd_dxil, sizeof(g_texture_bwd_dxil), "texture_bwd"},
       {ShaderId::LossMse, g_loss_mse_dxil, sizeof(g_loss_mse_dxil), "loss_mse"},

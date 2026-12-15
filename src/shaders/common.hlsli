@@ -1,4 +1,4 @@
-// common.hlsli — Shared structs and lock-free CAS float atomic helper for Barygrad (SM 6.6)
+// common.hlsli — Shared structs, raster convention helpers, ray-plane math, and CAS float atomics (SM 6.6)
 #ifndef BARYGRAD_COMMON_HLSLI
 #define BARYGRAD_COMMON_HLSLI
 
@@ -22,11 +22,124 @@ struct ProjectedVertex
 static const float kEpsDegen = 1e-7f;
 static const float kEpsSilhouette = 1e-7f;
 
+// RasterFlags bitmask shared with C++ (d3d12_internal.hpp)
+static const uint kRasterFlagYDown = 1u << 0;
+static const uint kRasterFlagDepthGreater = 1u << 1;
+static const uint kRasterFlagDepthZeroToOne = 1u << 2;
+static const uint kRasterFlagClipDepthRange = 1u << 3;
+static const uint kRasterFlagTopLeft = 1u << 4;
+static const uint kRasterFlagClipWNegative = 1u << 5;
+static const uint kRasterFlagClipWDelMsh = 1u << 6;
+static const uint kRasterFlagRayPlane = 1u << 7;
+static const uint kRasterFlagClipNearPlane = 1u << 8;
+
+float bsel(bool cond, float t_val, float f_val)
+{
+  return asfloat(cond ? asuint(t_val) : asuint(f_val));
+}
+
+float2 bsel2(bool cond, float2 t_val, float2 f_val)
+{
+  return float2(bsel(cond, t_val.x, f_val.x), bsel(cond, t_val.y, f_val.y));
+}
+
+float3 bsel3(bool cond, float3 t_val, float3 f_val)
+{
+  return float3(
+      bsel(cond, t_val.x, f_val.x),
+      bsel(cond, t_val.y, f_val.y),
+      bsel(cond, t_val.z, f_val.z));
+}
+
+float4 bsel4(bool cond, float4 t_val, float4 f_val)
+{
+  return float4(
+      bsel(cond, t_val.x, f_val.x),
+      bsel(cond, t_val.y, f_val.y),
+      bsel(cond, t_val.z, f_val.z),
+      bsel(cond, t_val.w, f_val.w));
+}
+
+float safe_rcp(float x)
+{
+  return 1.0f / bsel(abs(x) > 1e-20f, x, 1.0f);
+}
+
 float2 ndc_to_screen(float2 ndc, uint2 resolution)
 {
   return float2(
       (ndc.x + 1.0f) * 0.5f * (float)resolution.x - 0.5f,
       (ndc.y + 1.0f) * 0.5f * (float)resolution.y - 0.5f);
+}
+
+float2 ndc_to_viewport_screen(float2 ndc, uint4 vp, float2 sample_off, bool y_down)
+{
+  float sx = (float)vp.x + (ndc.x + 1.0f) * 0.5f * (float)vp.z - sample_off.x;
+  float ny = bsel(y_down, (1.0f - ndc.y) * 0.5f, (ndc.y + 1.0f) * 0.5f);
+  float sy = (float)vp.y + ny * (float)vp.w - sample_off.y;
+  return float2(sx, sy);
+}
+
+float2 pixel_to_ndc(uint pi, uint pj, uint4 vp, float2 sample_off, bool y_down)
+{
+  float lx = (float)((int)pi - (int)vp.x) + sample_off.x;
+  float ly = (float)((int)pj - (int)vp.y) + sample_off.y;
+  float ndc_x = 2.0f * lx / (float)vp.z - 1.0f;
+  float ndc_y = bsel(y_down, 1.0f - 2.0f * ly / (float)vp.w, 2.0f * ly / (float)vp.w - 1.0f);
+  return float2(ndc_x, ndc_y);
+}
+
+bool is_valid_clip_w(float cw, uint raster_flags, float m11)
+{
+  bool is_del = (raster_flags & kRasterFlagClipWDelMsh) != 0u;
+  bool is_neg = (raster_flags & kRasterFlagClipWNegative) != 0u;
+  bool abs_mode = is_del & (m11 == 0.0f);
+  float mul_s = bsel(is_del, -m11, bsel(is_neg, -1.0f, 1.0f));
+  float test_v = bsel(abs_mode, abs(cw) - 1e-12f, cw * mul_s);
+  return test_v > 0.0f;
+}
+
+float near_plane_dist(float4 c, uint raster_flags, float m11, float near_w_eps)
+{
+  bool is_del = (raster_flags & kRasterFlagClipWDelMsh) != 0u;
+  bool is_neg = (raster_flags & kRasterFlagClipWNegative) != 0u;
+  float del_d = bsel(m11 == 0.0f, 1.0f, c.z - m11 * c.w);
+  float std_d = bsel(is_neg, -c.w, c.w) - near_w_eps;
+  return bsel(is_del, del_d, std_d);
+}
+
+bool top_left_edge_ok(
+    uint va,
+    uint vb,
+    float2 sa,
+    float2 sb,
+    float qx,
+    float qy,
+    float sgn,
+    float y_sign)
+{
+  bool canon = (va < vb);
+  float2 ea = bsel2(canon, sa, sb);
+  float2 ed = bsel2(canon, sb - sa, sa - sb);
+  float dir = bsel(canon, 1.0f, -1.0f) * sgn;
+  float f = dir * ((qx - ea.x) * ed.y - (qy - ea.y) * ed.x);
+  float nx = sgn * (sb.y - sa.y);
+  float ny_down = y_sign * sgn * (sb.x - sa.x);
+  bool tie = (nx > 0.0f) | ((nx == 0.0f) & (ny_down > 0.0f));
+  return (f > 0.0f) | ((f == 0.0f) & tie);
+}
+
+bool top_left_inside_edge(
+    uint va,
+    uint vb,
+    float2 sa,
+    float2 sb,
+    float qx,
+    float qy,
+    float sgn,
+    bool y_down)
+{
+  return top_left_edge_ok(va, vb, sa, sb, qx, qy, sgn, bsel(y_down, -1.0f, 1.0f));
 }
 
 // Order-preserving float -> uint encoding (handles negative NDC depths safely).
@@ -43,8 +156,154 @@ float ordered_uint_to_float(uint u)
   return asfloat(u ^ mask);
 }
 
+uint encode_depth_u32(float ndc_z, bool depth_greater)
+{
+  uint u = float_to_ordered_uint(ndc_z);
+  return depth_greater ? ~u : u;
+}
+
+float decode_depth_f32(uint enc, bool depth_greater)
+{
+  return ordered_uint_to_float(depth_greater ? ~enc : enc);
+}
+
+bool ray_for_pixel_ndc(
+    float2 ndc,
+    float4x4 ndc_to_world,
+    out float3 ray_org,
+    out float3 ray_dir)
+{
+  float4 c0 = mul(float4(ndc.x, ndc.y, 1.0f, 1.0f), ndc_to_world);
+  float4 c1 = mul(float4(ndc.x, ndc.y, -1.0f, 1.0f), ndc_to_world);
+  if ((abs(c0.w) <= 1e-12f) | (abs(c1.w) <= 1e-12f))
+  {
+    ray_org = float3(0.0f, 0.0f, 0.0f);
+    ray_dir = float3(0.0f, 0.0f, 0.0f);
+    return false;
+  }
+  ray_org = c0.xyz / c0.w;
+  ray_dir = (c1.xyz / c1.w) - ray_org;
+  return true;
+}
+
+bool ray_tri_plane_intersect(
+    float3 p0,
+    float3 p1,
+    float3 p2,
+    float3 ray_org,
+    float3 ray_dir,
+    out float out_t,
+    out float out_u,
+    out float out_v)
+{
+  float3 e1 = p1 - p0;
+  float3 e2 = p2 - p0;
+  float3 pvec = cross(ray_dir, e2);
+  float det = dot(e1, pvec);
+  if (abs(det) <= 1e-12f)
+  {
+    out_t = 0.0f;
+    out_u = 0.0f;
+    out_v = 0.0f;
+    return false;
+  }
+  float inv_det = 1.0f / det;
+  float3 s = ray_org - p0;
+  out_u = dot(s, pvec) * inv_det;
+  float3 qvec = cross(s, e1);
+  out_v = dot(ray_dir, qvec) * inv_det;
+  out_t = dot(e2, qvec) * inv_det;
+  return isfinite(out_t) & isfinite(out_u) & isfinite(out_v);
+}
+
+bool ray_for_pixel_ndc_branchless(
+    float2 ndc,
+    float4x4 ndc_to_world,
+    out float3 ray_org,
+    out float3 ray_dir)
+{
+  float4 c0 = mul(float4(ndc.x, ndc.y, 1.0f, 1.0f), ndc_to_world);
+  float4 c1 = mul(float4(ndc.x, ndc.y, -1.0f, 1.0f), ndc_to_world);
+  bool ok = (abs(c0.w) > 1e-12f) & (abs(c1.w) > 1e-12f);
+  float iw0 = 1.0f / bsel(ok, c0.w, 1.0f);
+  float iw1 = 1.0f / bsel(ok, c1.w, 1.0f);
+  float3 org = c0.xyz * iw0;
+  float3 dir = (c1.xyz * iw1) - org;
+  ray_org = bsel3(ok, org, float3(0.0f, 0.0f, 0.0f));
+  ray_dir = bsel3(ok, dir, float3(0.0f, 0.0f, 0.0f));
+  return ok;
+}
+
+bool ray_tri_plane_intersect_branchless(
+    float3 p0,
+    float3 p1,
+    float3 p2,
+    float3 ray_org,
+    float3 ray_dir,
+    out float out_t,
+    out float out_u,
+    out float out_v)
+{
+  float3 e1 = p1 - p0;
+  float3 e2 = p2 - p0;
+  float3 pvec = cross(ray_dir, e2);
+  float det = dot(e1, pvec);
+  bool det_ok = abs(det) > 1e-12f;
+  float inv_det = 1.0f / bsel(det_ok, det, 1.0f);
+  float3 s = ray_org - p0;
+  float u = dot(s, pvec) * inv_det;
+  float3 qvec = cross(s, e1);
+  float v = dot(ray_dir, qvec) * inv_det;
+  float t = dot(e2, qvec) * inv_det;
+  bool ok = det_ok & isfinite(t) & isfinite(u) & isfinite(v);
+  out_t = bsel(ok, t, 0.0f);
+  out_u = bsel(ok, u, 0.0f);
+  out_v = bsel(ok, v, 0.0f);
+  return ok;
+}
+
+bool ray_tri_plane_intersect_bwd(
+    float3 p0,
+    float3 p1,
+    float3 p2,
+    float3 ray_org,
+    float3 ray_dir,
+    float dL_dt,
+    float dL_du,
+    float dL_dv,
+    out float3 out_d_p0,
+    out float3 out_d_p1,
+    out float3 out_d_p2)
+{
+  float3 e1 = p1 - p0;
+  float3 e2 = p2 - p0;
+  float3 c_u = cross(ray_dir, e2);
+  float det = dot(e1, c_u);
+  if (abs(det) <= 1e-12f)
+  {
+    out_d_p0 = float3(0.0f, 0.0f, 0.0f);
+    out_d_p1 = float3(0.0f, 0.0f, 0.0f);
+    out_d_p2 = float3(0.0f, 0.0f, 0.0f);
+    return false;
+  }
+  float inv_det = 1.0f / det;
+  float3 s = ray_org - p0;
+  float u = dot(s, c_u) * inv_det;
+  float3 qvec = cross(s, e1);
+  float v = dot(ray_dir, qvec) * inv_det;
+  float b0 = 1.0f - u - v;
+
+  float3 n = cross(e1, e2);
+  float3 c_v = cross(e1, ray_dir);
+  float3 lambda = (dL_dt * n + dL_du * c_u + dL_dv * c_v) * inv_det;
+
+  out_d_p0 = -b0 * lambda;
+  out_d_p1 = -u * lambda;
+  out_d_p2 = -v * lambda;
+  return true;
+}
+
 // Lock-free CAS-based float atomic addition on RWStructuredBuffer<uint> (bit-cast float).
-// Eliminates fixed-point GRAD_SCALE overflow and underflow completely.
 void atomicAddFloat(RWStructuredBuffer<uint> buf, uint idx, float value)
 {
   if (value == 0.0f || !isfinite(value))
@@ -61,6 +320,66 @@ void atomicAddFloat(RWStructuredBuffer<uint> buf, uint idx, float value)
       break;
     expected = original;
   }
+}
+
+bool clip_triangle_sub_branchless(
+    float4 c0, float4 c1, float4 c2,
+    float d0, float d1, float d2,
+    uint sub_idx,
+    out float4 oa, out float4 ob, out float4 oc,
+    out float3 ba, out float3 bb, out float3 bc)
+{
+  float3 b0 = float3(1.0f, 0.0f, 0.0f);
+  float3 b1 = float3(0.0f, 1.0f, 0.0f);
+  float3 b2 = float3(0.0f, 0.0f, 1.0f);
+
+  uint mask = ((d0 >= 0.0f) ? 1u : 0u) |
+              ((d1 >= 0.0f) ? 2u : 0u) |
+              ((d2 >= 0.0f) ? 4u : 0u);
+
+  bool all_in = (mask == 7u);
+  bool one_in = (mask == 1u) | (mask == 2u) | (mask == 4u);
+  bool two_in = (mask == 3u) | (mask == 5u) | (mask == 6u);
+
+  bool r1 = (mask == 2u) | (mask == 6u);
+  bool r2 = (mask == 4u) | (mask == 5u);
+
+  float4 ca = bsel4(r1, c1, bsel4(r2, c2, c0));
+  float4 cb = bsel4(r1, c2, bsel4(r2, c0, c1));
+  float4 cc = bsel4(r1, c0, bsel4(r2, c1, c2));
+  float3 qa = bsel3(r1, b1, bsel3(r2, b2, b0));
+  float3 qb = bsel3(r1, b2, bsel3(r2, b0, b1));
+  float3 qc = bsel3(r1, b0, bsel3(r2, b1, b2));
+  float  da = bsel(r1, d1, bsel(r2, d2, d0));
+  float  db = bsel(r1, d2, bsel(r2, d0, d1));
+  float  dc = bsel(r1, d0, bsel(r2, d1, d2));
+
+  float denom_ab = da - db;
+  bool nz_ab = denom_ab != 0.0f;
+  float t_ab = bsel(nz_ab, da / bsel(nz_ab, denom_ab, 1.0f), 0.0f);
+  float denom_bc = db - dc;
+  bool nz_bc = denom_bc != 0.0f;
+  float t_bc = bsel(nz_bc, db / bsel(nz_bc, denom_bc, 1.0f), 0.0f);
+  float denom_ac = da - dc;
+  bool nz_ac = denom_ac != 0.0f;
+  float t_ac = bsel(nz_ac, da / bsel(nz_ac, denom_ac, 1.0f), 0.0f);
+
+  float4 m_ab = ca + t_ab * (cb - ca);
+  float3 b_ab = qa + t_ab * (qb - qa);
+  float4 m_bc = cb + t_bc * (cc - cb);
+  float3 b_bc = qb + t_bc * (qc - qb);
+  float4 m_ac = ca + t_ac * (cc - ca);
+  float3 b_ac = qa + t_ac * (qc - qa);
+
+  bool use_second = two_in & (sub_idx == 1u);
+  oa = bsel4(all_in, c0, ca);
+  ba = bsel3(all_in, b0, qa);
+  ob = bsel4(all_in, c1, bsel4(one_in, m_ab, bsel4(use_second, m_bc, cb)));
+  bb = bsel3(all_in, b1, bsel3(one_in, b_ab, bsel3(use_second, b_bc, qb)));
+  oc = bsel4(all_in, c2, bsel4(use_second, m_ac, bsel4(one_in, m_ac, m_bc)));
+  bc = bsel3(all_in, b2, bsel3(use_second, b_ac, bsel3(one_in, b_ac, b_bc)));
+
+  return ((all_in | one_in) & (sub_idx == 0u)) | (two_in & (sub_idx < 2u));
 }
 
 #endif // BARYGRAD_COMMON_HLSLI

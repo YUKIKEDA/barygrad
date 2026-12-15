@@ -18,10 +18,12 @@
 #include <wrl/client.h>
 
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <deque>
 #include <format>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -51,8 +53,12 @@ enum class ShaderId : std::size_t
 {
   ProjectVertices = 0,
   RasterizeDepthId,
+  RasterizeDepthIdClip,
+  RasterizeDepthIdRay,
   RasterizeDepthIdProj,
   RasterizeGeom,
+  RasterizeGeomClip,
+  RasterizeGeomRay,
   RasterizeGeomInterp,
   RasterizeBwd,
   InterpRasterBwd,
@@ -62,6 +68,8 @@ enum class ShaderId : std::size_t
   AntialiasFwd,
   AntialiasLossFwd,
   AntialiasBwd,
+  EdgeGradBwd,
+  ExtractSilhouette,
   TextureFwd,
   TextureBwd,
   LossMse,
@@ -70,6 +78,85 @@ enum class ShaderId : std::size_t
   ClipWBwd,
   Count
 };
+
+inline constexpr uint32_t kRasterFlagYDown = 1u << 0;
+inline constexpr uint32_t kRasterFlagDepthGreater = 1u << 1;
+inline constexpr uint32_t kRasterFlagDepthZeroToOne = 1u << 2;
+inline constexpr uint32_t kRasterFlagClipDepthRange = 1u << 3;
+inline constexpr uint32_t kRasterFlagTopLeft = 1u << 4;
+inline constexpr uint32_t kRasterFlagClipWNegative = 1u << 5;
+inline constexpr uint32_t kRasterFlagClipWDelMsh = 1u << 6;
+inline constexpr uint32_t kRasterFlagRayPlane = 1u << 7;
+inline constexpr uint32_t kRasterFlagClipNearPlane = 1u << 8;
+
+[[nodiscard]] inline uint32_t encode_raster_flags(const RasterizeOptions &opts) noexcept
+{
+  uint32_t flags = 0u;
+  if (opts.y_direction == YDirection::Down)
+    flags |= kRasterFlagYDown;
+  if (opts.depth_compare == DepthCompare::Greater)
+    flags |= kRasterFlagDepthGreater;
+  if (opts.depth_mapping == DepthMapping::ZeroToOne)
+    flags |= kRasterFlagDepthZeroToOne;
+  if (opts.clip_depth_range)
+    flags |= kRasterFlagClipDepthRange;
+  if (opts.fill_rule == FillRule::TopLeft)
+    flags |= kRasterFlagTopLeft;
+  if (opts.clip_w_mode == ClipWMode::Negative)
+    flags |= kRasterFlagClipWNegative;
+  else if (opts.clip_w_mode == ClipWMode::DelMsh)
+    flags |= kRasterFlagClipWDelMsh;
+  if (opts.geometry_mode == GeometryMode::RayPlane)
+    flags |= kRasterFlagRayPlane;
+  if (opts.clip_near_plane)
+    flags |= kRasterFlagClipNearPlane;
+  return flags;
+}
+
+[[nodiscard]] inline ShaderId select_raster_depth_shader(const RasterizeOptions &opts) noexcept
+{
+  if (opts.geometry_mode == GeometryMode::RayPlane)
+    return ShaderId::RasterizeDepthIdRay;
+  if (opts.clip_near_plane || opts.fill_rule == FillRule::TopLeft)
+    return ShaderId::RasterizeDepthIdClip;
+  return ShaderId::RasterizeDepthId;
+}
+
+[[nodiscard]] inline ShaderId select_raster_geom_shader(const RasterizeOptions &opts) noexcept
+{
+  if (opts.geometry_mode == GeometryMode::RayPlane)
+    return ShaderId::RasterizeGeomRay;
+  if (opts.clip_near_plane)
+    return ShaderId::RasterizeGeomClip;
+  return ShaderId::RasterizeGeom;
+}
+
+[[nodiscard]] inline uint32_t float_to_ordered_uint_host(float f) noexcept
+{
+  const uint32_t u = std::bit_cast<uint32_t>(f);
+  const uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+  return u ^ mask;
+}
+
+[[nodiscard]] inline uint32_t encode_depth_u32_host(float depth, DepthCompare cmp) noexcept
+{
+  const uint32_t u = float_to_ordered_uint_host(depth);
+  return (cmp == DepthCompare::Greater) ? ~u : u;
+}
+
+[[nodiscard]] inline bool viewports_cover_canvas(std::span<const Viewport> vps, Resolution res) noexcept
+{
+  if (!res.valid())
+    return false;
+  uint64_t area = 0;
+  for (const auto &vp : vps)
+  {
+    if (vp.width <= 0 || vp.height <= 0)
+      return false;
+    area += static_cast<uint64_t>(vp.width) * static_cast<uint64_t>(vp.height);
+  }
+  return area == static_cast<uint64_t>(res.num_pixels());
+}
 
 struct GpuBuffer
 {
@@ -612,12 +699,12 @@ struct Context::Impl
     return {};
   }
 
-  [[nodiscard]] Result<void> fill_u32(
+  [[nodiscard]] Result<void> fill_u32_mode(
       detail::GpuBuffer &dst,
       UINT64 num_u32,
       uint32_t fill_lo,
-      uint32_t fill_hi = 0,
-      bool use_64bit_pair = false)
+      uint32_t fill_hi,
+      uint32_t fill_mode)
   {
     if (num_u32 == 0)
       return {};
@@ -629,13 +716,13 @@ struct Context::Impl
       uint32_t num_u32;
       uint32_t fill_lo;
       uint32_t fill_hi;
-      uint32_t use_64bit_pair;
+      uint32_t fill_mode;
     };
     const BufferFillCb cb{
         static_cast<uint32_t>(num_u32),
         fill_lo,
         fill_hi,
-        use_64bit_pair ? 1u : 0u};
+        fill_mode};
     auto *cbuf = scratch.acquire_cbv(device.Get(), &cb, sizeof(cb));
     if (cbuf == nullptr)
       return std::unexpected(Error{ErrorCode::DeviceError, "Failed to acquire BufferFillU32 constant buffer"});
@@ -647,6 +734,24 @@ struct Context::Impl
     cmd_list->Dispatch(detail::dispatch_groups_1d(static_cast<std::size_t>(num_u32)), 1, 1);
     detail::uav_barrier(cmd_list.Get(), dst.resource.Get());
     return {};
+  }
+
+  [[nodiscard]] Result<void> fill_u32(
+      detail::GpuBuffer &dst,
+      UINT64 num_u32,
+      uint32_t fill_lo,
+      uint32_t fill_hi = 0,
+      bool use_64bit_pair = false)
+  {
+    return fill_u32_mode(dst, num_u32, fill_lo, fill_hi, use_64bit_pair ? 1u : 0u);
+  }
+
+  [[nodiscard]] Result<void> fill_geom_bg(
+      detail::GpuBuffer &dst,
+      UINT64 num_pixels,
+      float bg_depth)
+  {
+    return fill_u32_mode(dst, num_pixels * 4ULL, 0u, std::bit_cast<uint32_t>(bg_depth), 2u);
   }
 
   [[nodiscard]] ID3D12PipelineState *pso(detail::ShaderId id) const noexcept

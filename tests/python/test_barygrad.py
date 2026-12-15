@@ -244,3 +244,69 @@ def test_d3d12_adapters_and_batch_gpu_loop():
     out_pos = d_pos.download_f32(ctx).reshape(pos.shape)
     assert np.isfinite(final_loss) and final_loss >= 0.0
     assert not np.allclose(out_pos, init_pos)
+
+
+def test_wave2_conventions_multicam_and_silhouette():
+    pos, idx, colors, mvp = _sample_triangle()
+    opts = bg.RasterizeOptions(
+        y_direction=bg.YDirection.DOWN,
+        depth_compare=bg.DepthCompare.GREATER,
+        depth_mapping=bg.DepthMapping.ZERO_TO_ONE,
+        clip_depth_range=False,
+        z_buffer_init=-1.0,
+        background_depth=0.0,
+        sample_offset_x=0.5,
+        sample_offset_y=0.5,
+        fill_rule=bg.FillRule.TOP_LEFT,
+        clip_w_mode=bg.ClipWMode.POSITIVE,
+        geometry_mode=bg.GeometryMode.RAY_PLANE,
+        edge_epsilon=0.0,
+    )
+    geom = bg.cpu.rasterize(pos, idx, mvp, (20, 20), opts)
+    sil = geom.silhouette()
+    assert sil.shape == (20, 20)
+    assert set(np.unique(sil).tolist()).issubset({0.0, 1.0})
+
+    mvps = np.stack([mvp, mvp], axis=0)
+    vps = [bg.Viewport(0, 0, 16, 16), bg.Viewport(16, 0, 16, 16)]
+    mc_geom = bg.cpu.rasterize(pos, idx, mvps, (32, 16), viewports=vps)
+    mc_img = bg.cpu.interpolate(pos, idx, mvps, mc_geom, colors)
+    mc_aa = bg.cpu.antialias(pos, idx, mvps, mc_geom, mc_img, mode=bg.AntialiasMode.EDGE_GRAD_PASSTHROUGH)
+    np.testing.assert_allclose(mc_aa, mc_img)
+    _, _, mc_w = bg.cpu.interpolate_backward(pos, idx, mvps, mc_geom, colors, np.ones_like(mc_img))
+    assert mc_w.shape == (2, 3)
+
+    if bg.HAS_D3D12:
+        ctx = bg.d3d12.Context()
+        d3d_geom = bg.d3d12.rasterize(ctx, pos, idx, mvps, (32, 16), viewports=vps)
+        d3d_img = bg.d3d12.interpolate(ctx, pos, idx, mvps, d3d_geom, colors)
+        np.testing.assert_allclose(d3d_img, mc_img, atol=1e-4)
+
+    torch = pytest.importorskip("torch")
+    import barygrad.torch as bgt
+
+    tgt_pos, idx_np, _, _ = _sample_triangle()
+    init_pos = tgt_pos + np.array([[0.15, -0.1, 0.0], [0.0, 0.12, 0.0], [-0.08, 0.0, 0.0]], dtype=np.float32)
+    tgt_g = bg.cpu.rasterize(tgt_pos, idx_np, mvp, (24, 24))
+    tgt_sil = torch.from_numpy(tgt_g.silhouette())
+
+    def run_sil_check(d3d_ctx=None):
+        p = torch.tensor(init_pos, requires_grad=True)
+        g, _ = bgt.rasterize(p, idx_np, mvps, (32, 16), viewports=vps, ctx=d3d_ctx)
+        img = bgt.interpolate(p, idx_np, mvps, g, torch.tensor(colors), viewports=vps, ctx=d3d_ctx)
+        assert img.shape == (16, 32, 3)
+        img.sum().backward()
+        assert p.grad is not None and torch.any(p.grad != 0)
+
+        p2 = torch.tensor(init_pos, requires_grad=True)
+        g2, _ = bgt.rasterize(p2, idx_np, mvp, (24, 24), ctx=d3d_ctx)
+        sil_t = bgt.silhouette(p2, idx_np, mvp, g2, mode=bg.AntialiasMode.EDGE_GRAD_PASSTHROUGH, ctx=d3d_ctx)
+        assert set(torch.unique(sil_t.detach()).tolist()).issubset({0.0, 1.0})
+        loss = torch.mean((sil_t - tgt_sil) ** 2)
+        loss.backward()
+        assert p2.grad is not None and torch.any(p2.grad != 0)
+
+    run_sil_check(None)
+    if bg.HAS_D3D12:
+        run_sil_check(bg.d3d12.Context())
+

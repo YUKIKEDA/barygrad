@@ -1,4 +1,4 @@
-// interpolate_bwd.hlsl — Backward pass for arbitrary-channel perspective-correct interpolation
+// interpolate_bwd.hlsl — Backward pass for perspective-correct or 3D RayPlane interpolation
 #include "common.hlsli"
 
 cbuffer Constants : register(b0)
@@ -9,7 +9,11 @@ cbuffer Constants : register(b0)
   uint flags; // bit 0: write_attr, bit 1: write_clip_w
   uint num_vertices;
   uint num_triangles;
-  uint2 _pad;
+  uint raster_flags;
+  uint w_offset;
+  uint4 viewport; // x, y, width, height
+  float2 sample_offset;
+  float2 _pad3;
 };
 
 StructuredBuffer<float> positions : register(t0);
@@ -31,8 +35,11 @@ float clip_w_of(uint vi)
 [numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
 {
-  uint pi = dtid.x;
-  uint pj = dtid.y;
+  if (dtid.x >= viewport.z || dtid.y >= viewport.w)
+    return;
+
+  uint pi = viewport.x + dtid.x;
+  uint pj = viewport.y + dtid.y;
   if (pi >= resolution.x || pj >= resolution.y)
     return;
 
@@ -58,14 +65,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
   float v = gp.v;
   float b0 = 1.0f - u - v;
 
-  float inv_w0 = 1.0f / clip_w_of(i0);
-  float inv_w1 = 1.0f / clip_w_of(i1);
-  float inv_w2 = 1.0f / clip_w_of(i2);
-  float bw0 = b0 * inv_w0;
-  float uw1 = u * inv_w1;
-  float vw2 = v * inv_w2;
-  float w_interp = 1.0f / (bw0 + uw1 + vw2);
-
   uint base0 = i0 * num_channels;
   uint base1 = i1 * num_channels;
   uint base2 = i2 * num_channels;
@@ -73,6 +72,52 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
   bool write_attr = (flags & 1u) != 0;
   bool write_w = (flags & 2u) != 0;
+
+  if ((raster_flags & kRasterFlagRayPlane) != 0u)
+  {
+    float dL_du = 0.0f;
+    float dL_dv = 0.0f;
+    for (uint c = 0; c < num_channels; ++c)
+    {
+      float g_c = dL_d_image[img_base + c];
+      float A0 = vtx_attr[base0 + c];
+      float A1 = vtx_attr[base1 + c];
+      float A2 = vtx_attr[base2 + c];
+      dL_du += g_c * (A1 - A0);
+      dL_dv += g_c * (A2 - A0);
+      if (write_attr)
+      {
+        atomicAddFloat(dL_d_vtx_attr_u32, base0 + c, g_c * b0);
+        atomicAddFloat(dL_d_vtx_attr_u32, base1 + c, g_c * u);
+        atomicAddFloat(dL_d_vtx_attr_u32, base2 + c, g_c * v);
+      }
+    }
+    dL_d_uv[idx] = float2(dL_du, dL_dv);
+    return;
+  }
+
+  float cw0 = clip_w_of(i0);
+  float cw1 = clip_w_of(i1);
+  float cw2 = clip_w_of(i2);
+  if (abs(cw0) <= 1e-12f || abs(cw1) <= 1e-12f || abs(cw2) <= 1e-12f)
+  {
+    dL_d_uv[idx] = float2(0.0f, 0.0f);
+    return;
+  }
+
+  float inv_w0 = 1.0f / cw0;
+  float inv_w1 = 1.0f / cw1;
+  float inv_w2 = 1.0f / cw2;
+  float bw0 = b0 * inv_w0;
+  float uw1 = u * inv_w1;
+  float vw2 = v * inv_w2;
+  float denom = bw0 + uw1 + vw2;
+  if (abs(denom) <= 1e-20f)
+  {
+    dL_d_uv[idx] = float2(0.0f, 0.0f);
+    return;
+  }
+  float w_interp = 1.0f / denom;
 
   float dL_d_inv_w = 0.0f;
   float dL_du = 0.0f;
@@ -84,9 +129,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
   for (uint c = 0; c < num_channels; ++c)
   {
     float g_c = dL_d_image[img_base + c];
-    if (g_c == 0.0f)
-      continue;
-
     float A0 = vtx_attr[base0 + c];
     float A1 = vtx_attr[base1 + c];
     float A2 = vtx_attr[base2 + c];
@@ -125,8 +167,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
   if (write_w)
   {
-    atomicAddFloat(dL_d_clip_w_u32, i0, -bw0 * inv_w0 * (sum_dLdN_A0 + dL_d_inv_w));
-    atomicAddFloat(dL_d_clip_w_u32, i1, -uw1 * inv_w1 * (sum_dLdN_A1 + dL_d_inv_w));
-    atomicAddFloat(dL_d_clip_w_u32, i2, -vw2 * inv_w2 * (sum_dLdN_A2 + dL_d_inv_w));
+    atomicAddFloat(dL_d_clip_w_u32, w_offset + i0, -bw0 * inv_w0 * (sum_dLdN_A0 + dL_d_inv_w));
+    atomicAddFloat(dL_d_clip_w_u32, w_offset + i1, -uw1 * inv_w1 * (sum_dLdN_A1 + dL_d_inv_w));
+    atomicAddFloat(dL_d_clip_w_u32, w_offset + i2, -vw2 * inv_w2 * (sum_dLdN_A2 + dL_d_inv_w));
   }
 }

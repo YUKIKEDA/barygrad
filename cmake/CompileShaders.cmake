@@ -14,8 +14,12 @@ function(barygrad_compile_shaders TARGET_NAME OUT_HEADER_DIR)
   set(_shader_list
     project_vertices
     rasterize_depth_id
+    rasterize_depth_id_clip
+    rasterize_depth_id_ray
     rasterize_depth_id_proj
     rasterize_geom
+    rasterize_geom_clip
+    rasterize_geom_ray
     rasterize_geom_interp
     rasterize_bwd
     interp_raster_bwd
@@ -25,6 +29,8 @@ function(barygrad_compile_shaders TARGET_NAME OUT_HEADER_DIR)
     antialias_fwd
     antialias_loss_fwd
     antialias_bwd
+    edgegrad_bwd
+    extract_silhouette
     texture_fwd
     texture_bwd
     loss_mse

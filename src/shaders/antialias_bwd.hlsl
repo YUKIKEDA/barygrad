@@ -10,7 +10,11 @@ cbuffer Constants : register(b0)
   uint flags_unused;
   uint num_vertices;
   uint num_triangles;
-  uint2 _pad2;
+  uint raster_flags;
+  uint w_offset_unused;
+  uint4 viewport;
+  float2 sample_offset;
+  float2 _pad3;
 };
 
 StructuredBuffer<float> positions : register(t0);
@@ -28,9 +32,10 @@ float2 compute_screen_pos(uint vi)
 {
   float3 p = float3(positions[3 * vi + 0], positions[3 * vi + 1], positions[3 * vi + 2]);
   float4 clip = mul(float4(p, 1.0f), model_view_proj);
-  if (clip.w <= 0.0f)
+  if (abs(clip.w) <= 1e-12f)
     return float2(-1e10f, -1e10f);
-  return ndc_to_screen(clip.xy / clip.w, resolution);
+  bool y_down = (raster_flags & kRasterFlagYDown) != 0u;
+  return ndc_to_viewport_screen(clip.xy / clip.w, viewport, sample_offset, y_down);
 }
 
 struct EdgeInfo
@@ -172,8 +177,9 @@ void process_pair_bwd(
   float dfq_dbx = (sa.y - hy) * inv_L - edge.f_q * ex * inv_L2;
   float dfq_dby = (hx - sa.x) * inv_L - edge.f_q * ey * inv_L2;
 
-  float half_w = 0.5f * (float)resolution.x;
-  float half_h = 0.5f * (float)resolution.y;
+  bool y_down = (raster_flags & kRasterFlagYDown) != 0u;
+  float half_w = 0.5f * (float)viewport.z;
+  float half_h = (y_down ? -0.5f : 0.5f) * (float)viewport.w;
   uint vids[2] = {edge.va, edge.vb};
   float dL_dsx[2] = {dL_d_fp * dfp_dax + dL_d_fq * dfq_dax, dL_d_fp * dfp_dbx + dL_d_fq * dfq_dbx};
   float dL_dsy[2] = {dL_d_fp * dfp_day + dL_d_fq * dfq_day, dL_d_fp * dfp_dby + dL_d_fq * dfq_dby};
@@ -185,7 +191,7 @@ void process_pair_bwd(
       continue;
     float3 p = float3(positions[3 * vi + 0], positions[3 * vi + 1], positions[3 * vi + 2]);
     float4 clip = mul(float4(p, 1.0f), model_view_proj);
-    if (clip.w <= 0.0f)
+    if (abs(clip.w) <= 1e-12f)
       continue;
     float inv_cw = 1.0f / clip.w;
     float inv_cw2 = inv_cw * inv_cw;
@@ -204,8 +210,12 @@ void process_pair_bwd(
 [numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
 {
-  int base_x = (int)(gid.x * 8) - 1;
-  int base_y = (int)(gid.y * 8) - 1;
+  int vx0 = (int)viewport.x;
+  int vy0 = (int)viewport.y;
+  int vx1 = vx0 + (int)viewport.z;
+  int vy1 = vy0 + (int)viewport.w;
+  int base_x = vx0 + (int)(gid.x * 8) - 1;
+  int base_y = vy0 + (int)(gid.y * 8) - 1;
   uint flat_tid = gtid.y * 8 + gtid.x;
   for (uint i = flat_tid; i < 100u; i += 64u)
   {
@@ -214,15 +224,17 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3
     int gx = base_x + (int)lx;
     int gy = base_y + (int)ly;
     uint tid_val = 0u;
-    if (gx >= 0 && gx < (int)resolution.x && gy >= 0 && gy < (int)resolution.y)
+    if (gx >= vx0 && gx < vx1 && gy >= vy0 && gy < vy1)
       tid_val = geometry_buffer[(uint)gy * resolution.x + (uint)gx].tri_id;
     gs_tri[ly][lx] = tid_val;
   }
   GroupMemoryBarrierWithGroupSync();
 
-  uint px = dtid.x, py = dtid.y;
-  if (px >= resolution.x || py >= resolution.y)
+  uint lx = dtid.x, ly = dtid.y;
+  if (lx >= viewport.z || ly >= viewport.w)
     return;
+  uint px = viewport.x + lx;
+  uint py = viewport.y + ly;
 
   uint idx = py * resolution.x + px;
   uint base_p = idx * num_channels;
@@ -232,10 +244,10 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3
   uint sx = gtid.x + 1u;
   uint sy = gtid.y + 1u;
   uint tri_p = gs_tri[sy][sx];
-  uint tri_r = (px + 1 < resolution.x) ? gs_tri[sy][sx + 1u] : tri_p;
-  uint tri_l = (px > 0) ? gs_tri[sy][sx - 1u] : tri_p;
-  uint tri_d = (py + 1 < resolution.y) ? gs_tri[sy + 1u][sx] : tri_p;
-  uint tri_u = (py > 0) ? gs_tri[sy - 1u][sx] : tri_p;
+  uint tri_r = (lx + 1u < viewport.z) ? gs_tri[sy][sx + 1u] : tri_p;
+  uint tri_l = (lx > 0u) ? gs_tri[sy][sx - 1u] : tri_p;
+  uint tri_d = (ly + 1u < viewport.w) ? gs_tri[sy + 1u][sx] : tri_p;
+  uint tri_u = (ly > 0u) ? gs_tri[sy - 1u][sx] : tri_p;
 
   if (tri_p == tri_r && tri_p == tri_l && tri_p == tri_d && tri_p == tri_u)
     return;
