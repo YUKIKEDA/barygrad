@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -321,12 +322,73 @@ Result<void> tri_normals_backward(
     return {};
   }
 
-  std::vector<std::vector<float>> tl(n_threads);
-  for (auto &b : tl)
-    b.assign(V * 3, 0.0f);
+  // Reusable thread-local vertex-window scratch pool: avoids 192 MB single-threaded
+  // zeroing / reduction per call by clearing only each thread's active [v_min, v_max] slice.
+  struct ScratchPool
+  {
+    std::mutex mu;
+    std::vector<std::vector<std::vector<float>>> pool;
+  };
+  static ScratchPool scratch_pool;
+
+  struct PoolLease
+  {
+    ScratchPool *owner = nullptr;
+    std::vector<std::vector<float>> bufs;
+    explicit PoolLease(ScratchPool &p, std::size_t n) : owner(&p)
+    {
+      std::lock_guard<std::mutex> lk(owner->mu);
+      if (!owner->pool.empty())
+      {
+        bufs = std::move(owner->pool.back());
+        owner->pool.pop_back();
+      }
+      if (bufs.size() < n)
+        bufs.resize(n);
+    }
+    ~PoolLease()
+    {
+      if (owner)
+      {
+        std::lock_guard<std::mutex> lk(owner->mu);
+        if (owner->pool.size() < 4)
+          owner->pool.push_back(std::move(bufs));
+      }
+    }
+  };
+
+  PoolLease lease(scratch_pool, n_threads);
+  auto &tl = lease.bufs;
+  std::vector<uint32_t> v_mins(n_threads, 0u);
+  std::vector<uint32_t> v_maxs(n_threads, 0u);
+  std::vector<uint8_t> has_work(n_threads, 0u);
 
   parallel_for_indexed(T, [&](std::size_t t_begin, std::size_t t_end, std::size_t tid) {
+    if (t_begin >= t_end)
+      return;
+    uint32_t vmin = static_cast<uint32_t>(V - 1);
+    uint32_t vmax = 0u;
+    for (std::size_t t = t_begin; t < t_end; ++t)
+    {
+      const uint32_t i0 = mesh.indices[3 * t + 0];
+      const uint32_t i1 = mesh.indices[3 * t + 1];
+      const uint32_t i2 = mesh.indices[3 * t + 2];
+      vmin = std::min(vmin, std::min(i0, std::min(i1, i2)));
+      vmax = std::max(vmax, std::max(i0, std::max(i1, i2)));
+    }
+    if (vmin > vmax)
+      return;
+
+    v_mins[tid] = vmin;
+    v_maxs[tid] = vmax;
+    has_work[tid] = 1u;
+
+    const std::size_t span_floats = static_cast<std::size_t>(vmax - vmin + 1u) * 3ULL;
+    if (tl[tid].size() < span_floats)
+      tl[tid].resize(span_floats);
     float *acc = tl[tid].data();
+    std::fill_n(acc, span_floats, 0.0f);
+
     for (std::size_t t = t_begin; t < t_end; ++t)
     {
       const uint32_t i0 = mesh.indices[3 * t + 0];
@@ -339,20 +401,37 @@ Result<void> tri_normals_backward(
       const Vec3 g0 = cross3(sub3(p1, p2), gn);
       const Vec3 g1 = cross3(sub3(p2, p0), gn);
       const Vec3 g2 = cross3(sub3(p0, p1), gn);
-      for (std::size_t d = 0; d < 3; ++d)
-      {
-        acc[3 * static_cast<std::size_t>(i0) + d] += g0[d];
-        acc[3 * static_cast<std::size_t>(i1) + d] += g1[d];
-        acc[3 * static_cast<std::size_t>(i2) + d] += g2[d];
-      }
+      const std::size_t o0 = static_cast<std::size_t>(i0 - vmin) * 3ULL;
+      const std::size_t o1 = static_cast<std::size_t>(i1 - vmin) * 3ULL;
+      const std::size_t o2 = static_cast<std::size_t>(i2 - vmin) * 3ULL;
+      acc[o0 + 0] += g0[0]; acc[o0 + 1] += g0[1]; acc[o0 + 2] += g0[2];
+      acc[o1 + 0] += g1[0]; acc[o1 + 1] += g1[1]; acc[o1 + 2] += g1[2];
+      acc[o2 + 0] += g2[0]; acc[o2 + 1] += g2[1]; acc[o2 + 2] += g2[2];
     }
   });
 
-  for (const auto &b : tl)
-  {
-    for (std::size_t k = 0; k < V * 3; ++k)
-      dL_d_positions[k] += b[k];
-  }
+  parallel_for(V, [&](std::size_t v_begin, std::size_t v_end) {
+    if (v_begin >= v_end)
+      return;
+    const uint32_t c_min = static_cast<uint32_t>(v_begin);
+    const uint32_t c_max = static_cast<uint32_t>(v_end - 1);
+    for (std::size_t tid = 0; tid < n_threads; ++tid)
+    {
+      if (!has_work[tid])
+        continue;
+      const uint32_t t_min = v_mins[tid];
+      const uint32_t t_max = v_maxs[tid];
+      const uint32_t lo = std::max(c_min, t_min);
+      const uint32_t hi = std::min(c_max, t_max);
+      if (lo > hi)
+        continue;
+      const float *src = tl[tid].data() + static_cast<std::size_t>(lo - t_min) * 3ULL;
+      float *dst = dL_d_positions.data() + static_cast<std::size_t>(lo) * 3ULL;
+      const std::size_t count = static_cast<std::size_t>(hi - lo + 1u) * 3ULL;
+      for (std::size_t k = 0; k < count; ++k)
+        dst[k] += src[k];
+    }
+  });
   return {};
 }
 
@@ -366,17 +445,25 @@ Result<NormalRegularizer> NormalRegularizer::create(
     return std::unexpected(Error{ErrorCode::InvalidArgument, "init_eps must be finite and positive"});
 
   const std::size_t T = initial_mesh.num_triangles();
+  if (T > (std::numeric_limits<uint32_t>::max() >> 2u))
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "Triangle count exceeds CSR incidence index limit"});
+
   NormalRegularizer reg;
   reg.num_vertices_ = initial_mesh.num_vertices();
   reg.indices_.assign(initial_mesh.indices.begin(), initial_mesh.indices.end());
   reg.u0_.assign(T * 3, 0.0f);
   reg.valid_mask_.assign(T, 0.0f);
+  reg.vtx2inc_offset_.assign(reg.num_vertices_ + 1, 0u);
+  reg.inc2tri_corner_.resize(T * 3);
 
   for (std::size_t t = 0; t < T; ++t)
   {
     const uint32_t i0 = reg.indices_[3 * t + 0];
     const uint32_t i1 = reg.indices_[3 * t + 1];
     const uint32_t i2 = reg.indices_[3 * t + 2];
+    reg.vtx2inc_offset_[i0 + 1] += 1u;
+    reg.vtx2inc_offset_[i1 + 1] += 1u;
+    reg.vtx2inc_offset_[i2 + 1] += 1u;
     const Vec3 p0 = load_v3(initial_mesh.positions, i0);
     const Vec3 p1 = load_v3(initial_mesh.positions, i1);
     const Vec3 p2 = load_v3(initial_mesh.positions, i2);
@@ -389,6 +476,20 @@ Result<NormalRegularizer> NormalRegularizer::create(
       reg.u0_[3 * t + 1] = n[1] * inv_len;
       reg.u0_[3 * t + 2] = n[2] * inv_len;
       reg.valid_mask_[t] = 1.0f;
+    }
+  }
+
+  for (std::size_t v = 0; v < reg.num_vertices_; ++v)
+    reg.vtx2inc_offset_[v + 1] += reg.vtx2inc_offset_[v];
+
+  std::vector<uint32_t> write_pos = reg.vtx2inc_offset_;
+  for (std::size_t t = 0; t < T; ++t)
+  {
+    const uint32_t t_base = static_cast<uint32_t>(t) << 2u;
+    for (uint32_t c = 0; c < 3u; ++c)
+    {
+      const uint32_t vi = reg.indices_[3 * t + c];
+      reg.inc2tri_corner_[write_pos[vi]++] = t_base | c;
     }
   }
   return reg;
@@ -414,57 +515,97 @@ Result<float> NormalRegularizer::forward_backward(
   const float w_inv_3T_f = static_cast<float>(w_inv_3T);
   const bool need_grad = !dL_d_positions.empty();
 
-  double loss_sum = 0.0;
-  for (std::size_t t = 0; t < T; ++t)
-  {
-    if (valid_mask_[t] <= 0.0f)
-      continue;
+  std::vector<float> grad_n;
+  if (need_grad)
+    grad_n.assign(T * 3, 0.0f);
 
-    const uint32_t i0 = indices_[3 * t + 0];
-    const uint32_t i1 = indices_[3 * t + 1];
-    const uint32_t i2 = indices_[3 * t + 2];
-    const Vec3 p0 = load_v3(positions, i0);
-    const Vec3 p1 = load_v3(positions, i1);
-    const Vec3 p2 = load_v3(positions, i2);
-    const Vec3 n = cross3(sub3(p1, p0), sub3(p2, p0));
-    const float len = std::sqrt(dot3(n, n));
-    const float denom = std::max(len, opts.eps);
-    const float inv_len = 1.0f / denom;
-    const Vec3 u{n[0] * inv_len, n[1] * inv_len, n[2] * inv_len};
-    const Vec3 u0{u0_[3 * t + 0], u0_[3 * t + 1], u0_[3 * t + 2]};
-    const Vec3 diff = sub3(u, u0);
+  const std::size_t n_threads = parallel_num_threads();
+  std::vector<double> thread_loss(n_threads, 0.0);
 
-    loss_sum += w_inv_3T * static_cast<double>(dot3(diff, diff));
-
-    if (need_grad)
+  parallel_for_indexed(T, [&](std::size_t t_begin, std::size_t t_end, std::size_t tid) {
+    double acc = 0.0;
+    for (std::size_t t = t_begin; t < t_end; ++t)
     {
-      const Vec3 g_u{
-          2.0f * w_inv_3T_f * diff[0],
-          2.0f * w_inv_3T_f * diff[1],
-          2.0f * w_inv_3T_f * diff[2]};
-      Vec3 g_n{};
-      if (len > opts.eps)
+      if (valid_mask_[t] <= 0.0f)
+        continue;
+
+      const uint32_t i0 = indices_[3 * t + 0];
+      const uint32_t i1 = indices_[3 * t + 1];
+      const uint32_t i2 = indices_[3 * t + 2];
+      const Vec3 p0 = load_v3(positions, i0);
+      const Vec3 p1 = load_v3(positions, i1);
+      const Vec3 p2 = load_v3(positions, i2);
+      const Vec3 n = cross3(sub3(p1, p0), sub3(p2, p0));
+      const float len = std::sqrt(dot3(n, n));
+      const float denom = std::max(len, opts.eps);
+      const float inv_len = 1.0f / denom;
+      const Vec3 u{n[0] * inv_len, n[1] * inv_len, n[2] * inv_len};
+      const Vec3 u0{u0_[3 * t + 0], u0_[3 * t + 1], u0_[3 * t + 2]};
+      const Vec3 diff = sub3(u, u0);
+
+      acc += w_inv_3T * static_cast<double>(dot3(diff, diff));
+
+      if (need_grad)
       {
-        const float ug = dot3(u, g_u);
-        g_n = Vec3{
-            (g_u[0] - u[0] * ug) * inv_len,
-            (g_u[1] - u[1] * ug) * inv_len,
-            (g_u[2] - u[2] * ug) * inv_len};
-      }
-      else
-      {
-        g_n = Vec3{g_u[0] * inv_len, g_u[1] * inv_len, g_u[2] * inv_len};
-      }
-      const Vec3 g0 = cross3(sub3(p1, p2), g_n);
-      const Vec3 g1 = cross3(sub3(p2, p0), g_n);
-      const Vec3 g2 = cross3(sub3(p0, p1), g_n);
-      for (std::size_t d = 0; d < 3; ++d)
-      {
-        dL_d_positions[3 * static_cast<std::size_t>(i0) + d] += g0[d];
-        dL_d_positions[3 * static_cast<std::size_t>(i1) + d] += g1[d];
-        dL_d_positions[3 * static_cast<std::size_t>(i2) + d] += g2[d];
+        const Vec3 g_u{
+            2.0f * w_inv_3T_f * diff[0],
+            2.0f * w_inv_3T_f * diff[1],
+            2.0f * w_inv_3T_f * diff[2]};
+        Vec3 g_n{};
+        if (len > opts.eps)
+        {
+          const float ug = dot3(u, g_u);
+          g_n = Vec3{
+              (g_u[0] - u[0] * ug) * inv_len,
+              (g_u[1] - u[1] * ug) * inv_len,
+              (g_u[2] - u[2] * ug) * inv_len};
+        }
+        else
+        {
+          g_n = Vec3{g_u[0] * inv_len, g_u[1] * inv_len, g_u[2] * inv_len};
+        }
+        grad_n[3 * t + 0] = g_n[0];
+        grad_n[3 * t + 1] = g_n[1];
+        grad_n[3 * t + 2] = g_n[2];
       }
     }
+    thread_loss[tid] += acc;
+  });
+
+  double loss_sum = 0.0;
+  for (double s : thread_loss)
+    loss_sum += s;
+
+  if (need_grad)
+  {
+    parallel_for(num_vertices_, [&](std::size_t v_begin, std::size_t v_end) {
+      for (std::size_t v = v_begin; v < v_end; ++v)
+      {
+        const uint32_t row_beg = vtx2inc_offset_[v];
+        const uint32_t row_end = vtx2inc_offset_[v + 1];
+        Vec3 sum{0.0f, 0.0f, 0.0f};
+        for (uint32_t k = row_beg; k < row_end; ++k)
+        {
+          const uint32_t packed = inc2tri_corner_[k];
+          const uint32_t t = packed >> 2u;
+          const uint32_t c = packed & 3u;
+          const uint32_t i0 = indices_[3 * t + 0];
+          const uint32_t i1 = indices_[3 * t + 1];
+          const uint32_t i2 = indices_[3 * t + 2];
+          const uint32_t va = (c == 0u) ? i1 : ((c == 1u) ? i2 : i0);
+          const uint32_t vb = (c == 0u) ? i2 : ((c == 1u) ? i0 : i1);
+          const Vec3 edge = sub3(load_v3(positions, va), load_v3(positions, vb));
+          const Vec3 gn = load_v3(grad_n, t);
+          const Vec3 g = cross3(edge, gn);
+          sum[0] += g[0];
+          sum[1] += g[1];
+          sum[2] += g[2];
+        }
+        dL_d_positions[3 * v + 0] += sum[0];
+        dL_d_positions[3 * v + 1] += sum[1];
+        dL_d_positions[3 * v + 2] += sum[2];
+      }
+    });
   }
   return static_cast<float>(loss_sum);
 }

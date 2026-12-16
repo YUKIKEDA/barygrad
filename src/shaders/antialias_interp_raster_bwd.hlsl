@@ -378,8 +378,8 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3
         dL_dsx * half_w * (-cx * inv_cw2) + dL_dsy * half_h * (-cy * inv_cw2));
   }
 
-  // Fast wave-coalesced path when all active lanes hit the same triangle,
-  // with race-free per-lane atomic fallback for dense sub-tile geometry.
+  // Fast wave-coalesced path + uniform 6-stage ballot-peel partition reduction
+  // in clip-gradient space so transpose MVP multiply runs once per distinct triangle.
   if (WaveActiveAllEqual(tri))
   {
     float3 c0_sum = WaveActiveSum(dclip[0]);
@@ -390,30 +390,43 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3
       float3 g0 = mul(model_view_proj, float4(c0_sum.x, c0_sum.y, 0.0f, c0_sum.z)).xyz;
       float3 g1 = mul(model_view_proj, float4(c1_sum.x, c1_sum.y, 0.0f, c1_sum.z)).xyz;
       float3 g2 = mul(model_view_proj, float4(c2_sum.x, c2_sum.y, 0.0f, c2_sum.z)).xyz;
-      atomicAddFloat(dL_d_positions_u32, 3 * i0 + 0, g0.x);
-      atomicAddFloat(dL_d_positions_u32, 3 * i0 + 1, g0.y);
-      atomicAddFloat(dL_d_positions_u32, 3 * i0 + 2, g0.z);
-      atomicAddFloat(dL_d_positions_u32, 3 * i1 + 0, g1.x);
-      atomicAddFloat(dL_d_positions_u32, 3 * i1 + 1, g1.y);
-      atomicAddFloat(dL_d_positions_u32, 3 * i1 + 2, g1.z);
-      atomicAddFloat(dL_d_positions_u32, 3 * i2 + 0, g2.x);
-      atomicAddFloat(dL_d_positions_u32, 3 * i2 + 1, g2.y);
-      atomicAddFloat(dL_d_positions_u32, 3 * i2 + 2, g2.z);
+      atomicAddFloat3(dL_d_positions_u32, i0, g0);
+      atomicAddFloat3(dL_d_positions_u32, i1, g1);
+      atomicAddFloat3(dL_d_positions_u32, i2, g2);
     }
   }
   else
   {
-    float3 g0 = mul(model_view_proj, float4(dclip[0].x, dclip[0].y, 0.0f, dclip[0].z)).xyz;
-    float3 g1 = mul(model_view_proj, float4(dclip[1].x, dclip[1].y, 0.0f, dclip[1].z)).xyz;
-    float3 g2 = mul(model_view_proj, float4(dclip[2].x, dclip[2].y, 0.0f, dclip[2].z)).xyz;
-    atomicAddFloat(dL_d_positions_u32, 3 * i0 + 0, g0.x);
-    atomicAddFloat(dL_d_positions_u32, 3 * i0 + 1, g0.y);
-    atomicAddFloat(dL_d_positions_u32, 3 * i0 + 2, g0.z);
-    atomicAddFloat(dL_d_positions_u32, 3 * i1 + 0, g1.x);
-    atomicAddFloat(dL_d_positions_u32, 3 * i1 + 1, g1.y);
-    atomicAddFloat(dL_d_positions_u32, 3 * i1 + 2, g1.z);
-    atomicAddFloat(dL_d_positions_u32, 3 * i2 + 0, g2.x);
-    atomicAddFloat(dL_d_positions_u32, 3 * i2 + 1, g2.y);
-    atomicAddFloat(dL_d_positions_u32, 3 * i2 + 2, g2.z);
+    bool pending = true;
+    [unroll] for (int stage = 0; stage < 6; ++stage)
+    {
+      uint4 pmask = WaveActiveBallot(pending);
+      bool any_p = (pmask.x | pmask.y | pmask.z | pmask.w) != 0u;
+      uint leader = any_p ? ballot_first_bit(pmask) : WaveGetLaneIndex();
+      uint target_tri = WaveReadLaneAt(tri, leader);
+      bool match = any_p && pending && (tri == target_tri);
+      float3 c0_sum = WaveActiveSum(match ? dclip[0] : float3(0.0f, 0.0f, 0.0f));
+      float3 c1_sum = WaveActiveSum(match ? dclip[1] : float3(0.0f, 0.0f, 0.0f));
+      float3 c2_sum = WaveActiveSum(match ? dclip[2] : float3(0.0f, 0.0f, 0.0f));
+      if (match && (WaveGetLaneIndex() == leader))
+      {
+        float3 g0 = mul(model_view_proj, float4(c0_sum.x, c0_sum.y, 0.0f, c0_sum.z)).xyz;
+        float3 g1 = mul(model_view_proj, float4(c1_sum.x, c1_sum.y, 0.0f, c1_sum.z)).xyz;
+        float3 g2 = mul(model_view_proj, float4(c2_sum.x, c2_sum.y, 0.0f, c2_sum.z)).xyz;
+        atomicAddFloat3(dL_d_positions_u32, i0, g0);
+        atomicAddFloat3(dL_d_positions_u32, i1, g1);
+        atomicAddFloat3(dL_d_positions_u32, i2, g2);
+      }
+      pending = pending && !match;
+    }
+    if (pending)
+    {
+      float3 g0 = mul(model_view_proj, float4(dclip[0].x, dclip[0].y, 0.0f, dclip[0].z)).xyz;
+      float3 g1 = mul(model_view_proj, float4(dclip[1].x, dclip[1].y, 0.0f, dclip[1].z)).xyz;
+      float3 g2 = mul(model_view_proj, float4(dclip[2].x, dclip[2].y, 0.0f, dclip[2].z)).xyz;
+      atomicAddFloat3(dL_d_positions_u32, i0, g0);
+      atomicAddFloat3(dL_d_positions_u32, i1, g1);
+      atomicAddFloat3(dL_d_positions_u32, i2, g2);
+    }
   }
 }

@@ -78,8 +78,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
       float u_row = u_base + dy * du_dy;
       float v_row = v_base + dy * dv_dy;
       uint row = (uint)pj * resolution.x;
+      int span_xmin, span_xmax;
+      compute_scanline_span(ixmin, ixmax, u_row, v_row, du_dx, dv_dx, -edge_epsilon, span_xmin, span_xmax);
 
-      for (int pi = ixmin; pi <= ixmax; ++pi)
+      for (int pi = span_xmin; pi <= span_xmax; ++pi)
       {
         float dx = (float)(pi - ixmin);
         float u_bary = u_row + dx * du_dx;

@@ -43,7 +43,7 @@ using namespace barygrad;
   return static_cast<float>(dot / (std::sqrt(na) * std::sqrt(nb)));
 }
 
-TEST(Wave3Losses, L1ZeroSubgradientAndDenominators)
+TEST(CompositeLossTest, L1ZeroSubgradientAndDenominators)
 {
   // 2x2 image, 2 channels -> n_pixels = 4, total = 8
   constexpr Resolution res{2, 2};
@@ -131,7 +131,7 @@ TEST(Wave3Losses, L1ZeroSubgradientAndDenominators)
   EXPECT_FALSE(cpu::loss(res, C, pred, target, {}, LossKind::L1, LossDenominator::AllPixels, 1.0f, nullptr, true).has_value());
 }
 
-TEST(Wave3Losses, CompositeLossCpuAndD3D12Parity)
+TEST(CompositeLossTest, CompositeLossCpuAndD3D12Parity)
 {
   constexpr Resolution res{3, 2};
   constexpr int C = 3;
@@ -258,7 +258,7 @@ TEST(Wave3Losses, CompositeLossCpuAndD3D12Parity)
 #endif
 }
 
-TEST(Wave3LaplacianRegularizer, GraphBuildZeroAtInitFiniteDiffAndD3D12Parity)
+TEST(LaplacianRegularizerTest, GraphBuildZeroAtInitFiniteDiffAndD3D12Parity)
 {
   // 5 vertices: quad [0,1,2,3] split into two triangles + isolated vertex 4
   const std::vector<float> init_pos{
@@ -413,7 +413,7 @@ TEST(Wave3LaplacianRegularizer, GraphBuildZeroAtInitFiniteDiffAndD3D12Parity)
 #endif
 }
 
-TEST(Wave3NormalRegularizer, TriNormalsDegenerateMaskFiniteDiffAndD3D12Parity)
+TEST(NormalRegularizerTest, TriNormalsDegenerateMaskFiniteDiffAndD3D12Parity)
 {
   // 5 vertices, 3 triangles:
   // tri 0: non-degenerate right triangle
@@ -571,10 +571,59 @@ TEST(Wave3NormalRegularizer, TriNormalsDegenerateMaskFiniteDiffAndD3D12Parity)
   EXPECT_NEAR(*gpu_loss, *cpu_loss, 1e-5f);
   for (std::size_t k = 0; k < 15; ++k)
     EXPECT_NEAR(gpu_grad[k], cpu_grad[k], 1e-5f);
+
+  // Higher-valence mesh CSR gather + zero-area masked triangle stress check
+  {
+    constexpr int kG = 4;
+    constexpr int kS = kG + 1;
+    std::vector<float> g_init(kS * kS * 3, 0.0f);
+    std::vector<float> g_def(kS * kS * 3, 0.0f);
+    for (int y = 0; y < kS; ++y)
+    {
+      for (int x = 0; x < kS; ++x)
+      {
+        const std::size_t vi = static_cast<std::size_t>(y * kS + x);
+        const float fx = static_cast<float>(x);
+        const float fy = static_cast<float>(y);
+        g_init[3 * vi + 0] = fx;
+        g_init[3 * vi + 1] = fy;
+        g_init[3 * vi + 2] = 0.1f * std::sin(fx) * std::cos(fy);
+        g_def[3 * vi + 0] = fx + 0.07f * std::cos(fy);
+        g_def[3 * vi + 1] = fy - 0.05f * std::sin(fx);
+        g_def[3 * vi + 2] = g_init[3 * vi + 2] + 0.15f * std::sin(fx + fy);
+      }
+    }
+    std::vector<uint32_t> g_idx;
+    for (int y = 0; y < kG; ++y)
+    {
+      for (int x = 0; x < kG; ++x)
+      {
+        const uint32_t v00 = static_cast<uint32_t>(y * kS + x);
+        const uint32_t v10 = v00 + 1u;
+        const uint32_t v01 = v00 + static_cast<uint32_t>(kS);
+        const uint32_t v11 = v01 + 1u;
+        g_idx.insert(g_idx.end(), {v00, v10, v11, v00, v11, v01});
+      }
+    }
+    // Append a degenerate triangle touching vertex 0 to exercise invalid-face masking in CSR gather
+    g_idx.insert(g_idx.end(), {0u, 0u, 1u});
+
+    const MeshView g_init_m{g_init, g_idx};
+    auto c_grid_reg = cpu::NormalRegularizer::create(g_init_m, 1e-12f);
+    auto g_grid_reg = d3d12::GpuNormalRegularizer::create(ctx, g_init_m, 1e-12f);
+    ASSERT_TRUE(c_grid_reg && g_grid_reg);
+    std::vector<float> c_gg(g_init.size(), 0.0f), g_gg(g_init.size(), 0.0f);
+    auto cl = c_grid_reg->forward_backward(g_def, c_gg, opts);
+    auto gl = g_grid_reg->forward_backward(ctx, g_def, g_gg, opts);
+    ASSERT_TRUE(cl && gl);
+    EXPECT_NEAR(*gl, *cl, 1e-5f);
+    for (std::size_t k = 0; k < c_gg.size(); ++k)
+      EXPECT_NEAR(g_gg[k], c_gg[k], 1e-5f);
+  }
 #endif
 }
 
-TEST(Wave3UniformAdam, ClosedFormDynamicLrNonFinitePolicyAndD3D12Parity)
+TEST(UniformAdamTest, ClosedFormDynamicLrNonFinitePolicyAndD3D12Parity)
 {
   UniformAdamOptions opts{};
   opts.lr = 0.05f;

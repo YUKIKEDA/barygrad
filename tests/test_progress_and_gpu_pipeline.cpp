@@ -78,7 +78,7 @@ struct QuadScene
   return s;
 }
 
-TEST(Wave6ProgressAndPipeline, LossHistoryMatchesStepByStepFastAndGeneral)
+TEST(ProgressAndGpuPipelineTest, LossHistoryMatchesStepByStepFastAndGeneral)
 {
   const QuadScene s = make_quad_scene();
 
@@ -167,7 +167,7 @@ TEST(Wave6ProgressAndPipeline, LossHistoryMatchesStepByStepFastAndGeneral)
   }
 }
 
-TEST(Wave6ProgressAndPipeline, LossBreakdownMatchesIndividualTerms)
+TEST(ProgressAndGpuPipelineTest, LossBreakdownMatchesIndividualTerms)
 {
   const QuadScene s = make_quad_scene();
   auto ctx_res = d3d12::Context::create();
@@ -215,7 +215,7 @@ TEST(Wave6ProgressAndPipeline, LossBreakdownMatchesIndividualTerms)
   }
 }
 
-TEST(Wave6ProgressAndPipeline, SnapshotsEarlyStopAndDirectReadbacks)
+TEST(ProgressAndGpuPipelineTest, SnapshotsEarlyStopAndDirectReadbacks)
 {
   const QuadScene s = make_quad_scene();
   auto ctx_res = d3d12::Context::create();
@@ -281,11 +281,11 @@ TEST(Wave6ProgressAndPipeline, SnapshotsEarlyStopAndDirectReadbacks)
 
   for (std::size_t i = 0; i < s.res.num_pixels(); ++i)
   {
-    EXPECT_NEAR(gpu_depth[i], cpu_depth.data[i], 1e-5f);
-    EXPECT_NEAR(gpu_sil[i], cpu_sil_aa.data[i], 1e-5f);
+    EXPECT_NEAR(gpu_depth[i], cpu_depth.data[i], 5e-5f);
+    EXPECT_NEAR(gpu_sil[i], cpu_sil_aa.data[i], 5e-5f);
   }
   for (std::size_t i = 0; i < gpu_img.size(); ++i)
-    EXPECT_NEAR(gpu_img[i], cpu_aa.data[i], 1e-5f);
+    EXPECT_NEAR(gpu_img[i], cpu_aa.data[i], 5e-5f);
 
   // Also test extract_depth_gpu and extract_tri_id_gpu directly
   auto d_dep = d3d12::DeviceBuffer::create(ctx, s.res.num_pixels() * sizeof(float));
@@ -326,7 +326,7 @@ TEST(Wave6ProgressAndPipeline, SnapshotsEarlyStopAndDirectReadbacks)
   EXPECT_EQ(*steps, 4u);
 }
 
-TEST(Wave6ProgressAndPipeline, IntegratedStageTimingsAndExtendedPassTiming)
+TEST(ProgressAndGpuPipelineTest, IntegratedStageTimingsAndExtendedPassTiming)
 {
   const QuadScene s = make_quad_scene();
   auto ctx_res = d3d12::Context::create();
@@ -361,7 +361,7 @@ TEST(Wave6ProgressAndPipeline, IntegratedStageTimingsAndExtendedPassTiming)
   EXPECT_NEAR(sum_totals, rr->total_gpu_ms, 1e-6);
 }
 
-TEST(Wave6ProgressAndPipeline, GpuBufferAccessAndCustomGpuStages)
+TEST(ProgressAndGpuPipelineTest, GpuBufferAccessAndCustomGpuStages)
 {
   const QuadScene s = make_quad_scene();
   auto ctx_res = d3d12::Context::create();

@@ -27,7 +27,7 @@ Mat4 make_perspective_mvp() noexcept
 }
 #endif // BARYGRAD_HAS_D3D12
 
-TEST(Wave1Validation, CpuInvalidInputsRejected)
+TEST(InputValidationTest, CpuInvalidInputsRejected)
 {
   const std::vector<float> pos = {
       -0.5f, -0.5f, 0.2f,
@@ -79,7 +79,7 @@ TEST(Wave1Validation, CpuInvalidInputsRejected)
 
 #ifdef BARYGRAD_HAS_D3D12
 
-TEST(Wave1D3D12Test, InvalidInputsRejectedSafely)
+TEST(D3D12DeviceAndSafetyTest, InvalidInputsRejectedSafely)
 {
   auto ctx_res = d3d12::Context::create();
   ASSERT_TRUE(ctx_res.has_value()) << ctx_res.error().message;
@@ -112,7 +112,7 @@ TEST(Wave1D3D12Test, InvalidInputsRejectedSafely)
   EXPECT_FALSE(ctx.is_recording_batch());
 }
 
-TEST(Wave1D3D12Test, AdapterEnumAndSelection)
+TEST(D3D12DeviceAndSafetyTest, AdapterEnumAndSelection)
 {
   auto adapters_res = d3d12::enumerate_adapters();
   ASSERT_TRUE(adapters_res.has_value()) << adapters_res.error().message;
@@ -171,7 +171,7 @@ TEST(Wave1D3D12Test, AdapterEnumAndSelection)
   EXPECT_EQ(oob_ctx.error().code, ErrorCode::InvalidArgument);
 }
 
-TEST(Wave1D3D12Test, LargeDispatchExceeding65535Groups)
+TEST(D3D12DeviceAndSafetyTest, LargeDispatchExceeding65535Groups)
 {
   auto ctx_res = d3d12::Context::create();
   ASSERT_TRUE(ctx_res.has_value()) << ctx_res.error().message;
@@ -229,7 +229,7 @@ TEST(Wave1D3D12Test, LargeDispatchExceeding65535Groups)
   }
 }
 
-TEST(Wave1D3D12Test, TdrChunkingProducesIdenticalResults)
+TEST(D3D12DeviceAndSafetyTest, TdrChunkingProducesIdenticalResults)
 {
   auto ctx_default_res = d3d12::Context::create();
   ASSERT_TRUE(ctx_default_res.has_value()) << ctx_default_res.error().message;
@@ -290,7 +290,7 @@ TEST(Wave1D3D12Test, TdrChunkingProducesIdenticalResults)
   EXPECT_EQ(timings->size(), 6u);
 }
 
-TEST(Wave1D3D12Test, BatchGpuResidentLoopParityVsOptimizerAndTextureParity)
+TEST(D3D12DeviceAndSafetyTest, BatchGpuResidentLoopParityVsOptimizerAndTextureParity)
 {
   auto ctx_res = d3d12::Context::create();
   ASSERT_TRUE(ctx_res.has_value()) << ctx_res.error().message;

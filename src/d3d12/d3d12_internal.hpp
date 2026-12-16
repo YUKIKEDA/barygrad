@@ -54,6 +54,7 @@ inline constexpr UINT kRootParamCount = 11;
 enum class ShaderId : std::size_t
 {
   ProjectVertices = 0,
+  ProjectVerticesGeneral,
   RasterizeDepthId,
   RasterizeDepthIdClip,
   RasterizeDepthIdRay,
@@ -65,6 +66,7 @@ enum class ShaderId : std::size_t
   RasterizeBwd,
   InterpRasterBwd,
   AntialiasInterpRasterBwd,
+  InterpolateRasterizeBwd,
   InterpolateFwd,
   InterpolateBwd,
   AntialiasFwd,
@@ -85,6 +87,7 @@ enum class ShaderId : std::size_t
   TriNormalsFwd,
   TriNormalsBwd,
   NormalRegFwdBwd,
+  NormalRegGatherBwd,
   UniformAdamReduce,
   UniformAdamStepState,
   UniformAdamApply,
@@ -113,6 +116,7 @@ inline constexpr uint32_t kRasterFlagClipWNegative = 1u << 5;
 inline constexpr uint32_t kRasterFlagClipWMatrixSign = 1u << 6;
 inline constexpr uint32_t kRasterFlagRayPlane = 1u << 7;
 inline constexpr uint32_t kRasterFlagClipNearPlane = 1u << 8;
+inline constexpr uint32_t kRasterFlagUseProjVerts = 1u << 9;
 
 [[nodiscard]] inline uint32_t encode_raster_flags(const RasterizeOptions &opts) noexcept
 {
@@ -427,12 +431,17 @@ inline void copy_to_readback(
 
 inline constexpr UINT kBlockSize1D = 256u;
 inline constexpr UINT kMaxGroups1D = 65535u;
-[[nodiscard]] inline UINT dispatch_groups_1d(std::size_t count) noexcept
+[[nodiscard]] inline UINT dispatch_groups_1d_block(std::size_t count, UINT block_size) noexcept
 {
   if (count == 0)
     return 0u;
-  const std::size_t groups = (count + kBlockSize1D - 1u) / kBlockSize1D;
+  const std::size_t groups = (count + block_size - 1u) / block_size;
   return static_cast<UINT>(groups > kMaxGroups1D ? kMaxGroups1D : groups);
+}
+
+[[nodiscard]] inline UINT dispatch_groups_1d(std::size_t count) noexcept
+{
+  return dispatch_groups_1d_block(count, kBlockSize1D);
 }
 
 [[nodiscard]] inline UINT div_ceil(UINT num, UINT denom) noexcept
@@ -981,9 +990,51 @@ struct alignas(16) ExtractGeomChannelCb
 {
   uint32_t num_pixels;
   uint32_t mode;
-  uint32_t pad[2];
+  uint32_t num_triangles;
+  uint32_t raster_flags;
+  float clear_depth;
+  uint32_t pad[3];
 };
-static_assert(sizeof(ExtractGeomChannelCb) == 16);
+static_assert(sizeof(ExtractGeomChannelCb) == 32);
+
+struct alignas(16) ProjectVertsGeneralCb
+{
+  HlslMat4 mvp;
+  uint32_t res_x;
+  uint32_t res_y;
+  uint32_t num_vertices;
+  uint32_t raster_flags;
+  uint32_t vp_x;
+  uint32_t vp_y;
+  uint32_t vp_w;
+  uint32_t vp_h;
+  float sample_offset_x;
+  float sample_offset_y;
+  float near_w_epsilon;
+  float m11;
+};
+static_assert(sizeof(ProjectVertsGeneralCb) == 112);
+
+struct alignas(16) InterpRastBwdCb
+{
+  HlslMat4 mvp;
+  HlslMat4 ndc_to_world;
+  uint32_t res_x;
+  uint32_t res_y;
+  uint32_t num_channels;
+  uint32_t flags;
+  uint32_t num_vertices;
+  uint32_t num_triangles;
+  uint32_t raster_flags;
+  float sample_offset_x;
+  uint32_t vp_x;
+  uint32_t vp_y;
+  uint32_t vp_w;
+  uint32_t vp_h;
+  float sample_offset_y;
+  uint32_t pad[3];
+};
+static_assert(sizeof(InterpRastBwdCb) == 192);
 
 [[nodiscard]] inline uint32_t encode_loss_term_flags(
     const LossTermConfig &cfg,

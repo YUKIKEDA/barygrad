@@ -80,7 +80,7 @@ using namespace barygrad;
   return out;
 }
 
-TEST(Wave4ElasticFilter, SinglePointIdentityNormalizationAndValidation)
+TEST(ElasticFilterTest, SinglePointIdentityNormalizationAndValidation)
 {
   const std::vector<float> p0{0.35f, -1.2f, 2.75f};
   const std::vector<float> rhs{-0.8f, 1.4f, 0.25f};
@@ -144,7 +144,7 @@ TEST(Wave4ElasticFilter, SinglePointIdentityNormalizationAndValidation)
   }
 }
 
-TEST(Wave4ElasticFilter, VertexAreasAdaptiveRadiiAndMultiTileParity)
+TEST(ElasticFilterTest, VertexAreasAdaptiveRadiiAndMultiTileParity)
 {
   // Quad [0,1,2,3] + isolated vertex 4
   const std::vector<float> pos{
@@ -289,7 +289,7 @@ TEST(Wave4ElasticFilter, VertexAreasAdaptiveRadiiAndMultiTileParity)
 }
 
 #ifdef BARYGRAD_HAS_D3D12
-TEST(Wave4ElasticFilter, OptimizerIntegrationWithAdaptiveRadiiAndProfile)
+TEST(ElasticFilterTest, OptimizerIntegrationWithAdaptiveRadiiAndProfile)
 {
   auto ctx_res = d3d12::Context::create();
   ASSERT_TRUE(ctx_res.has_value()) << ctx_res.error().message;

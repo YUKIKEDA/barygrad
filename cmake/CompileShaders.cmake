@@ -13,6 +13,7 @@ function(barygrad_compile_shaders TARGET_NAME OUT_HEADER_DIR)
   file(MAKE_DIRECTORY "${OUT_HEADER_DIR}")
   set(_shader_list
     project_vertices
+    project_vertices_general
     rasterize_depth_id
     rasterize_depth_id_clip
     rasterize_depth_id_ray
@@ -24,6 +25,7 @@ function(barygrad_compile_shaders TARGET_NAME OUT_HEADER_DIR)
     rasterize_bwd
     interp_raster_bwd
     antialias_interp_raster_bwd
+    interpolate_rasterize_bwd
     interpolate_fwd
     interpolate_bwd
     antialias_fwd
@@ -44,6 +46,7 @@ function(barygrad_compile_shaders TARGET_NAME OUT_HEADER_DIR)
     tri_normals_fwd
     tri_normals_bwd
     normal_reg_fwd_bwd
+    normal_reg_gather_bwd
     uniform_adam_reduce
     uniform_adam_step_state
     uniform_adam_apply

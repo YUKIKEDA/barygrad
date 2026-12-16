@@ -246,7 +246,7 @@ def test_d3d12_adapters_and_batch_gpu_loop():
     assert not np.allclose(out_pos, init_pos)
 
 
-def test_wave2_conventions_multicam_and_silhouette():
+def test_conventions_multicam_and_silhouette():
     pos, idx, colors, mvp = _sample_triangle()
     opts = bg.RasterizeOptions(
         y_direction=bg.YDirection.DOWN,
@@ -311,7 +311,7 @@ def test_wave2_conventions_multicam_and_silhouette():
         run_sil_check(bg.d3d12.Context())
 
 
-def test_wave3_losses_regularizers_and_uniform_adam():
+def test_losses_regularizers_and_uniform_adam():
     # 1. CPU L1 zero-error subgradient and denominators
     pos, idx, colors, mvp = _sample_triangle()
     geom = bg.cpu.rasterize(pos, idx, mvp, (4, 4))
@@ -501,7 +501,7 @@ def test_wave3_losses_regularizers_and_uniform_adam():
         assert opt.read_step_count() == 16 and opt.read_skipped_steps() == 0
 
 
-def test_wave3_torch_regularizers():
+def test_torch_regularizers():
     torch = pytest.importorskip("torch")
     import barygrad.torch as bgt
 
@@ -546,7 +546,7 @@ def test_wave3_torch_regularizers():
         )
 
 
-def test_wave4_elastic_filter():
+def test_elastic_filter():
     pos = np.array(
         [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 1.0, 0.0], [0.0, 1.0, 0.0], [3.0, 3.0, 0.0]],
         dtype=np.float32,
@@ -612,7 +612,7 @@ def test_wave4_elastic_filter():
         assert any(p.name == "ElasticFilter" for p in opt.profile(2))
 
 
-def test_wave4_torch_elastic_filter():
+def test_torch_elastic_filter():
     torch = pytest.importorskip("torch")
     import barygrad.torch as bgt
 
@@ -636,7 +636,7 @@ def test_wave4_torch_elastic_filter():
         run_elastic(bg.d3d12.Context())
 
 
-def test_wave5_elastic_filter_accelerated():
+def test_elastic_filter_accelerated():
     side = 30
     gx, gy = np.meshgrid(np.linspace(-1.0, 1.0, side), np.linspace(-1.0, 1.0, side))
     pos = np.stack([gx, gy, 0.25 * np.sin(gx * 4.0) * np.cos(gy * 3.0)], axis=-1).reshape(-1, 3).astype(np.float32)
@@ -674,7 +674,7 @@ def test_wave5_elastic_filter_accelerated():
         assert float(np.linalg.norm(g_bh - ref) / np.linalg.norm(ref)) < 1e-2
 
 
-def test_wave6_progress_and_gpu_pipeline():
+def test_progress_and_gpu_pipeline():
     if not bg.HAS_D3D12:
         pytest.skip("D3D12 backend unavailable")
 
@@ -768,4 +768,45 @@ def test_wave6_progress_and_gpu_pipeline():
     after = opt.read_positions()
     assert np.allclose(after, before, atol=1e-7)
     opt.clear_all_gpu_stage_callbacks()
+
+
+def test_fused_backward_and_direct_raster_ops():
+    if not bg.HAS_D3D12:
+        pytest.skip("D3D12 backend not available")
+
+    ctx = bg.d3d12.Context()
+    pos, idx, attr, mvp = _sample_triangle()
+    res = (32, 32)
+    geom = bg.cpu.rasterize(pos, idx, mvp, res)
+    dL_img = np.ones((32, 32, 3), dtype=np.float32) * 0.25
+    dL_dep = np.ones((32, 32), dtype=np.float32) * 0.1
+
+    gp_c, ga_c = bg.cpu.interpolate_rasterize_backward(pos, idx, mvp, geom, attr, dL_img, dL_dep, return_attr_grad=True)
+    gp_g, ga_g = bg.d3d12.interpolate_rasterize_backward(ctx, pos, idx, mvp, geom, attr, dL_img, dL_dep, return_attr_grad=True)
+    np.testing.assert_allclose(gp_g, gp_c, atol=1e-4)
+    np.testing.assert_allclose(ga_g, ga_c, atol=1e-4)
+
+    d_pos = bg.d3d12.DeviceBuffer.from_numpy(ctx, pos)
+    d_idx = bg.d3d12.DeviceBuffer.from_numpy(ctx, idx)
+    gmesh = bg.d3d12.GpuMeshView(d_pos, d_idx, len(pos), len(idx))
+    d_geom = bg.d3d12.DeviceBuffer.create(ctx, 32 * 32 * 16)
+    d_dep = bg.d3d12.DeviceBuffer.create(ctx, 32 * 32 * 4)
+    d_tri = bg.d3d12.DeviceBuffer.create(ctx, 32 * 32 * 4)
+    d_dep_dual = bg.d3d12.DeviceBuffer.create(ctx, 32 * 32 * 4)
+    d_tri_dual = bg.d3d12.DeviceBuffer.create(ctx, 32 * 32 * 4)
+
+    ropts = bg.RasterizeOptions(fill_rule=bg.FillRule.TOP_LEFT, background_depth=1.0)
+    bg.d3d12.rasterize_gpu(ctx, gmesh, mvp, res, d_geom, opts=ropts)
+    bg.d3d12.pix2tri_gpu(ctx, gmesh, mvp, res, d_tri, opts=ropts)
+    bg.d3d12.pix2depth_gpu(ctx, gmesh, mvp, res, d_dep, opts=ropts)
+    bg.d3d12.extract_depth_and_tri_id_gpu(ctx, res, d_geom, d_dep_dual, d_tri_dual)
+    np.testing.assert_array_equal(d_tri.download_u32(ctx), d_tri_dual.download_u32(ctx))
+    np.testing.assert_allclose(d_dep.download_f32(ctx), d_dep_dual.download_f32(ctx), atol=1e-5)
+
+    bg.d3d12.pix2depth_and_tri_gpu(ctx, gmesh, mvp, res, d_dep_dual, d_tri_dual, opts=ropts)
+    np.testing.assert_array_equal(d_tri.download_u32(ctx), d_tri_dual.download_u32(ctx))
+    np.testing.assert_allclose(d_dep.download_f32(ctx), d_dep_dual.download_f32(ctx), atol=1e-5)
+    np.testing.assert_array_equal(d_tri.download_u32(ctx).reshape(res), bg.d3d12.pix2tri(ctx, pos, idx, mvp, res, ropts))
+    np.testing.assert_allclose(d_dep.download_f32(ctx).reshape(res), bg.d3d12.pix2depth(ctx, pos, idx, mvp, res, ropts), atol=1e-5)
+
 

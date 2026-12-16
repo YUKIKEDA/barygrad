@@ -1,5 +1,5 @@
 // rasterize_geom.hlsl — Pass 2 of 2-pass race-free rasterizer (viewport-parallel)
-// Lean unclipped ScreenBarycentric path matching Wave 1 complexity.
+// Lean unclipped ScreenBarycentric path for default raster conventions.
 #include "common.hlsli"
 
 cbuffer Constants : register(b0)

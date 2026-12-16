@@ -417,4 +417,87 @@ Result<void> interpolate_backward(
       dL_d_clip_w);
 }
 
+Result<void> interpolate_rasterize_backward(
+    const MeshView &mesh,
+    std::span<const Mat4> mvps,
+    std::span<const Viewport> viewports,
+    const GeometryBuffer &geom,
+    VertexAttrView vtx_attr,
+    std::span<const float> dL_d_image,
+    std::span<float> dL_d_positions,
+    VertexAttrGradView dL_d_vtx_attr,
+    std::span<const float> dL_d_depth)
+{
+  if (auto ok = validate_mesh_indices(mesh); !ok)
+    return ok;
+  if (auto ok = validate_geometry_buffer(geom, mesh.num_triangles()); !ok)
+    return ok;
+  if (auto ok = validate_rasterize_options(geom.options); !ok)
+    return ok;
+  if (auto ok = validate_viewports(mvps, viewports, geom.resolution); !ok)
+    return ok;
+
+  const std::size_t nv = mesh.num_vertices();
+  const std::size_t n_pixels = geom.pixels.size();
+  const bool write_pos = !dL_d_positions.empty();
+  const bool write_attr = !dL_d_vtx_attr.data.empty();
+  const bool has_depth = !dL_d_depth.empty();
+
+  if (write_pos && dL_d_positions.size() < nv * 3)
+    return std::unexpected(Error{ErrorCode::DimensionMismatch, "dL_d_positions span too small"});
+  if (has_depth && dL_d_depth.size() < n_pixels)
+    return std::unexpected(Error{ErrorCode::DimensionMismatch, "dL_d_depth span too small"});
+
+  std::vector<float> tmp_uv;
+  std::vector<float> tmp_cw;
+  if (write_pos)
+  {
+    tmp_uv.assign(n_pixels * 2, 0.0f);
+    if (geom.options.geometry_mode != GeometryMode::RayPlane)
+      tmp_cw.assign(mvps.size() * nv, 0.0f);
+  }
+
+  if (auto ok = interpolate_backward(
+          mesh, mvps, viewports, geom, vtx_attr, dL_d_image, dL_d_vtx_attr, tmp_uv, tmp_cw);
+      !ok)
+    return ok;
+
+  if (!write_pos || nv == 0)
+    return {};
+  (void)write_attr;
+
+  return rasterize_backward(
+      mesh,
+      mvps,
+      viewports,
+      geom,
+      RasterizeBackwardInput{tmp_uv, dL_d_depth, tmp_cw},
+      dL_d_positions);
+}
+
+Result<void> interpolate_rasterize_backward(
+    const MeshView &mesh,
+    const Mat4 &mvp,
+    const GeometryBuffer &geom,
+    VertexAttrView vtx_attr,
+    std::span<const float> dL_d_image,
+    std::span<float> dL_d_positions,
+    VertexAttrGradView dL_d_vtx_attr,
+    std::span<const float> dL_d_depth)
+{
+  auto vps = resolve_geom_viewports(geom, 1);
+  if (!vps)
+    return std::unexpected(vps.error());
+  return interpolate_rasterize_backward(
+      mesh,
+      std::span<const Mat4>(&mvp, 1),
+      *vps,
+      geom,
+      vtx_attr,
+      dL_d_image,
+      dL_d_positions,
+      dL_d_vtx_attr,
+      dL_d_depth);
+}
+
 } // namespace barygrad::cpu

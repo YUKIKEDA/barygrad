@@ -5,12 +5,12 @@ set(_test_sources
   test_gradient_check.cpp
   test_reference_compare.cpp
   test_texture_and_clip.cpp
-  test_wave1_device_safety_buffers.cpp
-  test_wave2_conventions_multicam_edgegrad.cpp
-  test_wave3_losses_regularizers_uadam.cpp
-  test_wave4_elastic_filter.cpp
-  test_wave5_elastic_filter_accel.cpp
-  test_wave6_progress_and_gpu_pipeline.cpp
+  test_device_safety_and_buffers.cpp
+  test_conventions_multicam_and_silhouette.cpp
+  test_losses_regularizers_and_uniform_adam.cpp
+  test_elastic_filter.cpp
+  test_elastic_filter_accelerated.cpp
+  test_progress_and_gpu_pipeline.cpp
 )
 
 if(BARYGRAD_ENABLE_D3D12)

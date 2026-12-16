@@ -39,7 +39,7 @@ using namespace barygrad;
 }
 #endif // BARYGRAD_HAS_D3D12
 
-TEST(Wave5ElasticFilterAccel, ThetaConvergenceOrder2AndModeAccuracyParity)
+TEST(ElasticFilterAcceleratedTest, ThetaConvergenceOrder2AndModeAccuracyParity)
 {
   // Non-trivial 1,296-vertex 3D rippled grid
   const int side = 36;
@@ -149,7 +149,7 @@ TEST(Wave5ElasticFilterAccel, ThetaConvergenceOrder2AndModeAccuracyParity)
 #endif
 }
 
-TEST(Wave5ElasticFilterAccel, TopologyReuseDegeneratePointsAndMultiViewOptimizer)
+TEST(ElasticFilterAcceleratedTest, TopologyReuseDegeneratePointsAndMultiViewOptimizer)
 {
   // Stress test 1: Duplicate points & planar z=0 layout (never hangs, stays finite)
   {

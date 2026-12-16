@@ -1,5 +1,5 @@
 // rasterize_depth_id.hlsl — Pass 1 of 2-pass race-free rasterizer (Shader Model 6.6)
-// Pure EdgeEpsilon ScreenBarycentric path with zero-diamond CFG matching rasterize_depth_id_proj.
+// Pure EdgeEpsilon ScreenBarycentric path with pre-projected vertex cache and scanline spans.
 #include "common.hlsli"
 
 cbuffer Constants : register(b0)
@@ -24,6 +24,7 @@ cbuffer Constants : register(b0)
 
 StructuredBuffer<float> positions : register(t0); // 3 * num_vertices
 StructuredBuffer<uint> indices : register(t1);    // 3 * num_triangles
+StructuredBuffer<ProjectedVertex> proj_verts : register(t2);
 RWStructuredBuffer<uint64_t> depth_id_buf : register(u0);
 
 float3 load_pos(uint vi)
@@ -44,6 +45,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
   bool no_clip_depth = (raster_flags & kRasterFlagClipDepthRange) == 0u;
   bool is_mat_sign_w = (raster_flags & kRasterFlagClipWMatrixSign) != 0u;
   bool is_neg_w = (raster_flags & kRasterFlagClipWNegative) != 0u;
+  bool use_proj_verts = (raster_flags & kRasterFlagUseProjVerts) != 0u;
 
   uint depth_xor_mask = depth_greater ? 0xFFFFFFFFu : 0u;
   float neg_edge_eps = -edge_epsilon;
@@ -64,23 +66,45 @@ void main(uint3 dtid : SV_DispatchThreadID)
     if ((i0 >= num_vertices) | (i1 >= num_vertices) | (i2 >= num_vertices))
       continue;
 
-    float4 c0 = mul(float4(load_pos(i0), 1.0f), model_view_proj);
-    float4 c1 = mul(float4(load_pos(i1), 1.0f), model_view_proj);
-    float4 c2 = mul(float4(load_pos(i2), 1.0f), model_view_proj);
+    float2 s0, s1, s2;
+    float d0, d1, d2;
+    if (use_proj_verts)
+    {
+      ProjectedVertex pv0 = proj_verts[i0];
+      ProjectedVertex pv1 = proj_verts[i1];
+      ProjectedVertex pv2 = proj_verts[i2];
+      if ((pv0.inv_w == 0.0f) | (pv1.inv_w == 0.0f) | (pv2.inv_w == 0.0f))
+        continue;
+      s0 = pv0.scr;
+      s1 = pv1.scr;
+      s2 = pv2.scr;
+      d0 = pv0.depth;
+      d1 = pv1.depth;
+      d2 = pv2.depth;
+    }
+    else
+    {
+      float4 c0 = mul(float4(load_pos(i0), 1.0f), model_view_proj);
+      float4 c1 = mul(float4(load_pos(i1), 1.0f), model_view_proj);
+      float4 c2 = mul(float4(load_pos(i2), 1.0f), model_view_proj);
 
-    float tw0 = w_abs_mode ? (abs(c0.w) - 1e-12f) : (c0.w * w_mul - w_thr);
-    float tw1 = w_abs_mode ? (abs(c1.w) - 1e-12f) : (c1.w * w_mul - w_thr);
-    float tw2 = w_abs_mode ? (abs(c2.w) - 1e-12f) : (c2.w * w_mul - w_thr);
-    if ((tw0 <= 0.0f) | (tw1 <= 0.0f) | (tw2 <= 0.0f))
-      continue;
+      float tw0 = w_abs_mode ? (abs(c0.w) - 1e-12f) : (c0.w * w_mul - w_thr);
+      float tw1 = w_abs_mode ? (abs(c1.w) - 1e-12f) : (c1.w * w_mul - w_thr);
+      float tw2 = w_abs_mode ? (abs(c2.w) - 1e-12f) : (c2.w * w_mul - w_thr);
+      if ((tw0 <= 0.0f) | (tw1 <= 0.0f) | (tw2 <= 0.0f))
+        continue;
 
-    float inv_w0 = 1.0f / c0.w;
-    float inv_w1 = 1.0f / c1.w;
-    float inv_w2 = 1.0f / c2.w;
+      float inv_w0 = 1.0f / c0.w;
+      float inv_w1 = 1.0f / c1.w;
+      float inv_w2 = 1.0f / c2.w;
 
-    float2 s0 = ndc_to_viewport_screen(c0.xy * inv_w0, viewport, sample_offset, y_down);
-    float2 s1 = ndc_to_viewport_screen(c1.xy * inv_w1, viewport, sample_offset, y_down);
-    float2 s2 = ndc_to_viewport_screen(c2.xy * inv_w2, viewport, sample_offset, y_down);
+      s0 = ndc_to_viewport_screen(c0.xy * inv_w0, viewport, sample_offset, y_down);
+      s1 = ndc_to_viewport_screen(c1.xy * inv_w1, viewport, sample_offset, y_down);
+      s2 = ndc_to_viewport_screen(c2.xy * inv_w2, viewport, sample_offset, y_down);
+      d0 = c0.z * inv_w0;
+      d1 = c1.z * inv_w1;
+      d2 = c2.z * inv_w2;
+    }
 
     float two_a = (s0.x - s1.x) * (s2.y - s1.y) - (s0.y - s1.y) * (s2.x - s1.x);
     float signed_two_a = y_down ? -two_a : two_a;
@@ -101,10 +125,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
       continue;
 
     float inv_two_a = 1.0f / two_a;
-    float d0 = c0.z * inv_w0;
-    float d1 = c1.z * inv_w1;
-    float d2 = c2.z * inv_w2;
-
     float du_dx = (s0.y - s2.y) * inv_two_a;
     float du_dy = -(s0.x - s2.x) * inv_two_a;
     float dv_dx = (s1.y - s0.y) * inv_two_a;
@@ -122,8 +142,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
       float u_row = u_base + dy * du_dy;
       float v_row = v_base + dy * dv_dy;
       uint row = (uint)pj * resolution.x;
+      int span_xmin, span_xmax;
+      compute_scanline_span(ixmin, ixmax, u_row, v_row, du_dx, dv_dx, neg_edge_eps, span_xmin, span_xmax);
 
-      for (int pi = ixmin; pi <= ixmax; ++pi)
+      for (int pi = span_xmin; pi <= span_xmax; ++pi)
       {
         float dx = (float)(pi - ixmin);
         float u_bary = u_row + dx * du_dx;

@@ -45,7 +45,7 @@ tools/bench/
 3. **理論最小 3 フルスクリーンパス融合 (`Optimizer::run`, `depth_weight == 0`)**:
    - 1 イテレーションを全 6 ディスパッチ（`ProjectVertices` → `RasterizeDepthIdProj` → `RasterizeGeomInterp` → `AntialiasLossFwd` → `AntialiasInterpRasterBwd` → `VertexUpdate`）に圧縮し、中間 `d_aa` および `d_dL_d_img` の VRAM 読み書きを完全に排除しています（`depth_weight > 0` 時は深度勾配対応の 9 ディスパッチ経路へ自動フォールバック）。
 4. **SM 6.6 Wave 集約 + Lock-free CAS `atomicAddFloat`**:
-   - 逆伝播では同一三角形に属するレーン同士がクリップ空間勾配 `(dx, dy, dw)` を `WaveReadLaneFirst` + `WaveActiveSum` でレジスタ集約し、`WaveIsFirstLane()` のみが転置 MVP 乗算と `InterlockedCompareExchange` ベースの FP32 原子加算を実行します。
+   - 逆伝播では同一三角形に属するレーン同士がクリップ空間勾配 `(dx, dy, dw)` を `WaveActiveAllEqual` 高速パスと `WaveActiveBallot` ベースの均一ペール縮約でレジスタ集約し、代表レーンのみが転置 MVP 乗算と `InterlockedCompareExchange` ベースの FP32 原子加算を実行します。
 5. **ルートディスクリプタ共通レイアウト & `ScratchPool`**:
    - 全 17 シェーダが共通の Root Signature（`b0`, `t0..t5`, `u0..u3`）を使用し、ディスクリプタヒープ管理を不要にしています。
    - 単体 `d3d12::*` 演算は `Context::Impl` 内の永続マップ済み `ScratchPool` を使い回し、呼び出しごとの WDDM リソース確保を排除しています。

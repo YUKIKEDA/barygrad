@@ -887,7 +887,7 @@ Result<void> tri_normals_backward_gpu(
   cmd->SetComputeRootShaderResourceView(kRootSrv1, idx_buf->gpu_va());
   cmd->SetComputeRootShaderResourceView(kRootSrv2, (*gn_buf)->gpu_va());
   cmd->SetComputeRootUnorderedAccessView(kRootUav0, (*gp_buf)->gpu_va());
-  cmd->Dispatch(dispatch_groups_1d(mesh.num_triangles), 1, 1);
+  cmd->Dispatch(dispatch_groups_1d_block(mesh.num_triangles, 128u), 1, 1);
   uav_barrier(cmd, (*gp_buf)->resource.Get());
 
   return end_gpu_op(ctx);
@@ -969,6 +969,9 @@ struct GpuNormalRegularizer::Impl
   DeviceBuffer d_indices;
   DeviceBuffer d_u0;
   DeviceBuffer d_valid_mask;
+  DeviceBuffer d_vtx2inc_offset;
+  DeviceBuffer d_inc2tri_corner;
+  mutable DeviceBuffer d_grad_normals;
 };
 
 GpuNormalRegularizer::GpuNormalRegularizer() noexcept = default;
@@ -1002,16 +1005,31 @@ Result<GpuNormalRegularizer> GpuNormalRegularizer::create(
   auto idx_span = (impl->num_triangles == 0) ? std::span<const uint32_t>(dummy_idx, 3) : initial_mesh.indices;
   auto u0_span = (impl->num_triangles == 0) ? std::span<const float>(dummy_f3, 3) : cpu_reg->initial_unit_normals();
   auto mask_span = (impl->num_triangles == 0) ? std::span<const float>(dummy_f3, 1) : cpu_reg->valid_mask();
+  auto inc_off_span = cpu_reg->vtx2inc_offset().empty()
+                          ? std::span<const uint32_t>(dummy_idx, 1)
+                          : cpu_reg->vtx2inc_offset();
+  auto inc_ent_span = (impl->num_triangles == 0)
+                          ? std::span<const uint32_t>(dummy_idx, 1)
+                          : cpu_reg->inc2tri_corner();
 
   auto r_i = DeviceBuffer::from_span(ctx, idx_span);
   auto r_u = DeviceBuffer::from_span(ctx, u0_span);
   auto r_m = DeviceBuffer::from_span(ctx, mask_span);
+  auto r_vo = DeviceBuffer::from_span(ctx, inc_off_span);
+  auto r_ve = DeviceBuffer::from_span(ctx, inc_ent_span);
+  auto r_gn = DeviceBuffer::create(ctx, std::max<std::size_t>(1ULL, impl->num_triangles) * 3ULL * sizeof(float));
   if (!r_i) return std::unexpected(r_i.error());
   if (!r_u) return std::unexpected(r_u.error());
   if (!r_m) return std::unexpected(r_m.error());
+  if (!r_vo) return std::unexpected(r_vo.error());
+  if (!r_ve) return std::unexpected(r_ve.error());
+  if (!r_gn) return std::unexpected(r_gn.error());
   impl->d_indices = std::move(*r_i);
   impl->d_u0 = std::move(*r_u);
   impl->d_valid_mask = std::move(*r_m);
+  impl->d_vtx2inc_offset = std::move(*r_vo);
+  impl->d_inc2tri_corner = std::move(*r_ve);
+  impl->d_grad_normals = std::move(*r_gn);
 
   return GpuNormalRegularizer(std::move(impl));
 }
@@ -1064,7 +1082,8 @@ Result<void> GpuNormalRegularizer::forward_backward_gpu(
     return {};
   }
 
-  if (auto ok = begin_gpu_op(ctx, nt); !ok)
+  const uint64_t work_units = static_cast<uint64_t>(nt) + ((b_gpos != nullptr) ? static_cast<uint64_t>(nv) : 0ULL);
+  if (auto ok = begin_gpu_op(ctx, work_units); !ok)
     return ok;
   auto *cimpl = ctx.impl();
   auto *dev = cimpl->device.Get();
@@ -1080,8 +1099,9 @@ Result<void> GpuNormalRegularizer::forward_backward_gpu(
   if (!d_dummy)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate GpuNormalRegularizer scratch"});
 
-  GpuBuffer *gpos_target = (b_gpos != nullptr) ? b_gpos : d_dummy;
   GpuBuffer *loss_target = (b_loss != nullptr) ? b_loss : d_dummy;
+  auto *b_gn = &impl_->d_grad_normals.impl()->gpu;
+  GpuBuffer *gn_target = (b_gpos != nullptr) ? b_gn : d_dummy;
 
   NormalRegCb cb_data{};
   cb_data.num_vertices = static_cast<uint32_t>(nv);
@@ -1089,7 +1109,7 @@ Result<void> GpuNormalRegularizer::forward_backward_gpu(
   cb_data.weight_inv_3T = static_cast<float>(static_cast<double>(opts.weight) / (3.0 * static_cast<double>(nt)));
   cb_data.eps = opts.eps;
   cb_data.accumulate_loss = (b_loss != nullptr) ? 1u : 0u;
-  cb_data.write_grad = (b_gpos != nullptr) ? 1u : 0u;
+  cb_data.write_grad = (b_gpos != nullptr) ? 2u : 0u;
   auto *cb = cimpl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
   if (!cb)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate NormalRegFwdBwd CBV"});
@@ -1102,8 +1122,9 @@ Result<void> GpuNormalRegularizer::forward_backward_gpu(
   transition(cmd, *b_idx, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *b_u0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *b_mask, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-  transition_uav(cmd, *gpos_target);
+  transition_uav(cmd, *d_dummy);
   transition_uav(cmd, *loss_target);
+  transition_uav(cmd, *gn_target);
 
   cmd->SetPipelineState(cimpl->pso(ShaderId::NormalRegFwdBwd));
   cmd->SetComputeRootConstantBufferView(kRootCbv0, cb->gpu_va());
@@ -1111,11 +1132,36 @@ Result<void> GpuNormalRegularizer::forward_backward_gpu(
   cmd->SetComputeRootShaderResourceView(kRootSrv1, b_idx->gpu_va());
   cmd->SetComputeRootShaderResourceView(kRootSrv2, b_u0->gpu_va());
   cmd->SetComputeRootShaderResourceView(kRootSrv3, b_mask->gpu_va());
-  cmd->SetComputeRootUnorderedAccessView(kRootUav0, gpos_target->gpu_va());
+  cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_dummy->gpu_va());
   cmd->SetComputeRootUnorderedAccessView(kRootUav1, loss_target->gpu_va());
+  cmd->SetComputeRootUnorderedAccessView(kRootUav2, gn_target->gpu_va());
   cmd->Dispatch(dispatch_groups_1d(nt), 1, 1);
+
   if (b_gpos != nullptr)
+  {
+    TriNormalsCb cb_gather{static_cast<uint32_t>(nv), static_cast<uint32_t>(nt), {0u, 0u}};
+    auto *cbg = cimpl->scratch.acquire_cbv(dev, &cb_gather, sizeof(cb_gather));
+    if (!cbg)
+      return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate NormalRegGatherBwd CBV"});
+
+    auto *b_vo = &impl_->d_vtx2inc_offset.impl()->gpu;
+    auto *b_ve = &impl_->d_inc2tri_corner.impl()->gpu;
+    transition(cmd, *b_gn, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    transition(cmd, *b_vo, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    transition(cmd, *b_ve, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    transition_uav(cmd, *b_gpos);
+
+    cmd->SetPipelineState(cimpl->pso(ShaderId::NormalRegGatherBwd));
+    cmd->SetComputeRootConstantBufferView(kRootCbv0, cbg->gpu_va());
+    cmd->SetComputeRootShaderResourceView(kRootSrv0, (*b_pos)->gpu_va());
+    cmd->SetComputeRootShaderResourceView(kRootSrv1, b_idx->gpu_va());
+    cmd->SetComputeRootShaderResourceView(kRootSrv2, b_vo->gpu_va());
+    cmd->SetComputeRootShaderResourceView(kRootSrv3, b_ve->gpu_va());
+    cmd->SetComputeRootShaderResourceView(kRootSrv4, b_gn->gpu_va());
+    cmd->SetComputeRootUnorderedAccessView(kRootUav0, b_gpos->gpu_va());
+    cmd->Dispatch(dispatch_groups_1d(nv), 1, 1);
     uav_barrier(cmd, b_gpos->resource.Get());
+  }
 
   return end_gpu_op(ctx);
 }
