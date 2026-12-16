@@ -12,6 +12,14 @@
 #include "buffer_fill_u32_dxil.h"
 #include "clip_w_bwd_dxil.h"
 #include "count_foreground_dxil.h"
+#include "elastic_bbox_reduce_dxil.h"
+#include "elastic_eval_bh_dxil.h"
+#include "elastic_eval_fmm_dxil.h"
+#include "elastic_filter_brute_dxil.h"
+#include "elastic_gather_sources_dxil.h"
+#include "elastic_lbvh_build_dxil.h"
+#include "elastic_lbvh_moments_dxil.h"
+#include "elastic_morton_keys_dxil.h"
 #include "edgegrad_bwd_dxil.h"
 #include "extract_silhouette_dxil.h"
 #include "interp_raster_bwd_dxil.h"
@@ -22,6 +30,9 @@
 #include "loss_mse_dxil.h"
 #include "normal_reg_fwd_bwd_dxil.h"
 #include "project_vertices_dxil.h"
+#include "radix_histogram_dxil.h"
+#include "radix_scan_dxil.h"
+#include "radix_scatter_dxil.h"
 #include "rasterize_bwd_dxil.h"
 #include "rasterize_depth_id_clip_dxil.h"
 #include "rasterize_depth_id_dxil.h"
@@ -41,7 +52,6 @@
 #include "vertex_areas_dxil.h"
 #include "vertex_radii_from_areas_dxil.h"
 #include "vertex_update_dxil.h"
-#include "elastic_filter_brute_dxil.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -521,6 +531,16 @@ Result<Context> Context::create(const ContextOptions &opts)
       {ShaderId::VertexAreas, g_vertex_areas_dxil, sizeof(g_vertex_areas_dxil), "vertex_areas"},
       {ShaderId::VertexRadiiFromAreas, g_vertex_radii_from_areas_dxil, sizeof(g_vertex_radii_from_areas_dxil), "vertex_radii_from_areas"},
       {ShaderId::ElasticFilterBrute, g_elastic_filter_brute_dxil, sizeof(g_elastic_filter_brute_dxil), "elastic_filter_brute"},
+      {ShaderId::ElasticBboxReduce, g_elastic_bbox_reduce_dxil, sizeof(g_elastic_bbox_reduce_dxil), "elastic_bbox_reduce"},
+      {ShaderId::ElasticMortonKeys, g_elastic_morton_keys_dxil, sizeof(g_elastic_morton_keys_dxil), "elastic_morton_keys"},
+      {ShaderId::RadixHistogram, g_radix_histogram_dxil, sizeof(g_radix_histogram_dxil), "radix_histogram"},
+      {ShaderId::RadixScan, g_radix_scan_dxil, sizeof(g_radix_scan_dxil), "radix_scan"},
+      {ShaderId::RadixScatter, g_radix_scatter_dxil, sizeof(g_radix_scatter_dxil), "radix_scatter"},
+      {ShaderId::ElasticGatherSources, g_elastic_gather_sources_dxil, sizeof(g_elastic_gather_sources_dxil), "elastic_gather_sources"},
+      {ShaderId::ElasticLbvhBuild, g_elastic_lbvh_build_dxil, sizeof(g_elastic_lbvh_build_dxil), "elastic_lbvh_build"},
+      {ShaderId::ElasticLbvhMoments, g_elastic_lbvh_moments_dxil, sizeof(g_elastic_lbvh_moments_dxil), "elastic_lbvh_moments"},
+      {ShaderId::ElasticEvalBh, g_elastic_eval_bh_dxil, sizeof(g_elastic_eval_bh_dxil), "elastic_eval_bh"},
+      {ShaderId::ElasticEvalFmm, g_elastic_eval_fmm_dxil, sizeof(g_elastic_eval_fmm_dxil), "elastic_eval_fmm"},
   }};
 
   for (const auto &s : shaders)

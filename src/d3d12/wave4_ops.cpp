@@ -206,85 +206,22 @@ Result<void> adaptive_vertex_radii(
   return d_rad->download(ctx, out_radii.subspan(0, nv));
 }
 
-Result<void> elastic_filter_gpu(
+namespace detail
+{
+
+Result<void> elastic_filter_brute_gpu_impl(
     Context &ctx,
     std::size_t num_sources,
-    const DeviceBuffer &source_positions,
+    GpuBuffer &b_src,
     std::size_t num_queries,
-    const DeviceBuffer &query_positions,
-    const DeviceBuffer &in_rhs,
-    DeviceBuffer &out_lhs,
+    GpuBuffer &b_qry,
+    GpuBuffer &b_rhs,
+    GpuBuffer &b_lhs,
     const ElasticFilterOptions &opts,
-    const DeviceBuffer *source_radii)
+    GpuBuffer *b_rad)
 {
-  if (auto ok = require_valid(ctx); !ok)
-    return ok;
-  if (auto ok = ::barygrad::detail::validate_elastic_filter_options(opts); !ok)
-    return ok;
-  if (num_sources > ::barygrad::detail::kMaxUint32SafeCount / 3ULL ||
-      num_queries > ::barygrad::detail::kMaxUint32SafeCount / 3ULL)
-  {
-    return std::unexpected(Error{
-        ErrorCode::InvalidArgument,
-        "elastic_filter_gpu source/query count exceeds safe 32-bit limit"});
-  }
-  if (&out_lhs == &source_positions ||
-      &out_lhs == &query_positions ||
-      &out_lhs == &in_rhs ||
-      (source_radii != nullptr && &out_lhs == source_radii))
-  {
-    return std::unexpected(Error{
-        ErrorCode::InvalidArgument,
-        "out_lhs cannot alias input buffers in elastic_filter_gpu"});
-  }
-
-  auto src_f = ::barygrad::detail::checked_mul_size(num_sources, 3ULL, "source_positions");
-  auto qry_f = ::barygrad::detail::checked_mul_size(num_queries, 3ULL, "query_positions");
-  if (!src_f) return std::unexpected(src_f.error());
-  if (!qry_f) return std::unexpected(qry_f.error());
-
-  auto src_bytes = ::barygrad::detail::checked_mul_size(*src_f, sizeof(float), "source_positions");
-  auto qry_bytes = ::barygrad::detail::checked_mul_size(*qry_f, sizeof(float), "query_positions");
-  auto rad_bytes = ::barygrad::detail::checked_mul_size(num_sources, sizeof(float), "source_radii");
-  if (!src_bytes) return std::unexpected(src_bytes.error());
-  if (!qry_bytes) return std::unexpected(qry_bytes.error());
-  if (!rad_bytes) return std::unexpected(rad_bytes.error());
-
-  auto b_src = validate_dev_buf(ctx, &source_positions, *src_bytes, "source_positions");
-  auto b_qry = validate_dev_buf(ctx, &query_positions, *qry_bytes, "query_positions");
-  auto b_rhs = validate_dev_buf(ctx, &in_rhs, *src_bytes, "in_rhs");
-  auto b_lhs = validate_dev_buf(ctx, &out_lhs, *qry_bytes, "out_lhs");
-  if (!b_src) return std::unexpected(b_src.error());
-  if (!b_qry) return std::unexpected(b_qry.error());
-  if (!b_rhs) return std::unexpected(b_rhs.error());
-  if (!b_lhs) return std::unexpected(b_lhs.error());
-
-  GpuBuffer *b_rad = nullptr;
-  if (opts.radius_mode == ElasticRadiusMode::PerVertex)
-  {
-    if (source_radii == nullptr)
-      return std::unexpected(Error{ErrorCode::InvalidArgument, "source_radii is required for ElasticRadiusMode::PerVertex"});
-    auto r = validate_dev_buf(ctx, source_radii, *rad_bytes, "source_radii");
-    if (!r)
-      return std::unexpected(r.error());
-    b_rad = *r;
-  }
-
-  if (num_queries == 0)
-    return {};
-
   auto *impl = ctx.impl();
   auto *dev = impl->device.Get();
-
-  if (num_sources == 0)
-  {
-    if (auto ok = begin_gpu_op(ctx, num_queries); !ok)
-      return ok;
-    if (auto ok = impl->fill_u32(**b_lhs, static_cast<UINT64>(*qry_f), 0u); !ok)
-      return ok;
-    return end_gpu_op(ctx);
-  }
-
   const ::barygrad::detail::ElasticKernelCoeffs coeffs =
       ::barygrad::detail::compute_elastic_kernel_coeffs(opts.nu);
   const uint64_t tdr_limit = impl->auto_tdr_work_limit();
@@ -325,24 +262,24 @@ Result<void> elastic_filter_gpu(
     if (!cb)
       return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate ElasticFilterBrute CBV"});
 
-    transition(cmd, **b_src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    transition(cmd, **b_qry, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    transition(cmd, **b_rhs, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    transition(cmd, b_src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    transition(cmd, b_qry, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    transition(cmd, b_rhs, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     transition(cmd, *rad_srv, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    transition_uav(cmd, **b_lhs);
+    transition_uav(cmd, b_lhs);
 
     cmd->SetPipelineState(impl->pso(ShaderId::ElasticFilterBrute));
     cmd->SetComputeRootConstantBufferView(kRootCbv0, cb->gpu_va());
-    cmd->SetComputeRootShaderResourceView(kRootSrv0, (*b_src)->gpu_va());
-    cmd->SetComputeRootShaderResourceView(kRootSrv1, (*b_qry)->gpu_va());
-    cmd->SetComputeRootShaderResourceView(kRootSrv2, (*b_rhs)->gpu_va());
+    cmd->SetComputeRootShaderResourceView(kRootSrv0, b_src.gpu_va());
+    cmd->SetComputeRootShaderResourceView(kRootSrv1, b_qry.gpu_va());
+    cmd->SetComputeRootShaderResourceView(kRootSrv2, b_rhs.gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv3, rad_srv->gpu_va());
-    cmd->SetComputeRootUnorderedAccessView(kRootUav0, (*b_lhs)->gpu_va());
+    cmd->SetComputeRootUnorderedAccessView(kRootUav0, b_lhs.gpu_va());
 
     const std::size_t q_groups = (q_len + 255ULL) / 256ULL;
     const UINT dispatch_x = static_cast<UINT>(std::min<std::size_t>(q_groups, kMaxGroups1D));
     cmd->Dispatch(dispatch_x, 1, 1);
-    uav_barrier(cmd, (*b_lhs)->resource.Get());
+    uav_barrier(cmd, b_lhs.resource.Get());
 
     if (auto ok = end_gpu_op(ctx); !ok)
       return ok;
@@ -352,6 +289,8 @@ Result<void> elastic_filter_gpu(
 
   return {};
 }
+
+} // namespace detail
 
 Result<void> elastic_filter_gpu(
     Context &ctx,
@@ -410,16 +349,21 @@ Result<void> elastic_filter(
     return {};
   }
 
+  const bool self_queries = (query_positions.data() == source_positions.data() && nw == nv);
   auto src_span = source_positions.subspan(0, nv * 3);
-  auto qry_span = query_positions.subspan(0, nw * 3);
   auto rhs_span = in_rhs.subspan(0, nv * 3);
 
   auto d_src = DeviceBuffer::from_span(ctx, src_span);
-  auto d_qry = DeviceBuffer::from_span(ctx, qry_span);
+  DeviceBuffer d_qry;
+  if (!self_queries)
+  {
+    auto r = DeviceBuffer::from_span(ctx, query_positions.subspan(0, nw * 3));
+    if (!r) return std::unexpected(r.error());
+    d_qry = std::move(*r);
+  }
   auto d_rhs = DeviceBuffer::from_span(ctx, rhs_span);
   auto d_lhs = DeviceBuffer::create(ctx, nw * 3ULL * sizeof(float));
   if (!d_src) return std::unexpected(d_src.error());
-  if (!d_qry) return std::unexpected(d_qry.error());
   if (!d_rhs) return std::unexpected(d_rhs.error());
   if (!d_lhs) return std::unexpected(d_lhs.error());
 
@@ -434,7 +378,8 @@ Result<void> elastic_filter(
     rad_ptr = &d_rad;
   }
 
-  if (auto ok = elastic_filter_gpu(ctx, nv, *d_src, nw, *d_qry, *d_rhs, *d_lhs, opts, rad_ptr); !ok)
+  const DeviceBuffer &qry_ref = self_queries ? *d_src : d_qry;
+  if (auto ok = elastic_filter_gpu(ctx, nv, *d_src, nw, qry_ref, *d_rhs, *d_lhs, opts, rad_ptr); !ok)
     return ok;
 
   return d_lhs->download(ctx, out_lhs.subspan(0, nw * 3));

@@ -394,6 +394,197 @@ void run_profile_mode(const std::string &backend, int samples)
 #endif
 }
 
+void run_elastic_scale_bench()
+{
+  constexpr std::array<int, 5> kGridNs{31, 99, 315, 999, 3161}; // 1k, 10k, 100k, 1M, 10M verts
+  std::cout << "\n[Elastic Filter 1K -> 10M Scaling & Accuracy Comparison]\n";
+  std::cout << std::left << std::setw(26) << "Case"
+            << std::right << std::setw(10) << "Verts"
+            << std::setw(11) << "Build(ms)"
+            << std::setw(11) << "Eval(ms)"
+            << std::setw(11) << "Total(ms)"
+            << std::setw(10) << "VRAM(MB)"
+            << std::setw(11) << "RelL2"
+            << std::setw(11) << "RelMax"
+            << "\n";
+  std::cout << std::string(101, '-') << "\n";
+
+  auto rel_errors = [](std::span<const float> approx, std::span<const float> ref) -> std::pair<double, double>
+  {
+    double diff2 = 0.0, ref2 = 0.0, max_d = 0.0, max_r = 0.0;
+    for (std::size_t i = 0; i < approx.size(); ++i)
+    {
+      const double d = static_cast<double>(approx[i]) - static_cast<double>(ref[i]);
+      const double r = static_cast<double>(ref[i]);
+      diff2 += d * d;
+      ref2 += r * r;
+      max_d = std::max(max_d, std::abs(d));
+      max_r = std::max(max_r, std::abs(r));
+    }
+    const double l2 = (ref2 > 0.0) ? std::sqrt(diff2 / ref2) : 0.0;
+    const double mx = (max_r > 0.0) ? (max_d / max_r) : 0.0;
+    return {l2, mx};
+  };
+
+#ifdef BARYGRAD_HAS_D3D12
+  auto ctx_res = d3d12::Context::create();
+  if (!ctx_res)
+  {
+    std::cerr << "D3D12 unavailable: " << ctx_res.error().message << "\n";
+    return;
+  }
+  auto &ctx = *ctx_res;
+  if (ctx.is_warp())
+  {
+    std::cout << "Skipping 10M D3D12 scale bench on WARP adapter.\n";
+    return;
+  }
+
+  auto gf_res = d3d12::GpuElasticFilter::create(ctx);
+  if (!gf_res)
+  {
+    std::cerr << "GpuElasticFilter::create failed: " << gf_res.error().message << "\n";
+    return;
+  }
+  auto &gf = *gf_res;
+
+  for (int gn : kGridNs)
+  {
+    const int side = gn + 1;
+    const std::size_t nv = static_cast<std::size_t>(side) * static_cast<std::size_t>(side);
+    std::vector<float> pos(nv * 3);
+    std::vector<float> rhs(nv * 3);
+    for (int y = 0; y < side; ++y)
+    {
+      const float fy = static_cast<float>(y) / static_cast<float>(gn);
+      for (int x = 0; x < side; ++x)
+      {
+        const float fx = static_cast<float>(x) / static_cast<float>(gn);
+        const std::size_t vi = static_cast<std::size_t>(y * side + x);
+        pos[3 * vi + 0] = -0.85f + 1.70f * fx;
+        pos[3 * vi + 1] = -0.85f + 1.70f * fy;
+        pos[3 * vi + 2] = 0.25f * std::sin(fx * 6.283185f) * std::cos(fy * 6.283185f);
+        rhs[3 * vi + 0] = std::sin(fx * 3.14159f + fy);
+        rhs[3 * vi + 1] = std::cos(fy * 4.0f - fx);
+        rhs[3 * vi + 2] = 0.5f * (fx - fy);
+      }
+    }
+
+    auto d_pos = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(pos));
+    auto d_rhs = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(rhs));
+    auto d_lhs = d3d12::DeviceBuffer::create(ctx, nv * 3ULL * sizeof(float));
+    if (!d_pos || !d_rhs || !d_lhs)
+    {
+      std::cerr << "Allocation failed at nv=" << nv << "\n";
+      break;
+    }
+
+    // Exact ground-truth on 256 strided sample vertices
+    constexpr std::size_t kSample = 256;
+    std::vector<std::size_t> sample_idx(kSample);
+    std::vector<float> sample_qpos(kSample * 3);
+    for (std::size_t s = 0; s < kSample; ++s)
+    {
+      const std::size_t vi = (s * nv) / kSample;
+      sample_idx[s] = vi;
+      sample_qpos[3 * s + 0] = pos[3 * vi + 0];
+      sample_qpos[3 * s + 1] = pos[3 * vi + 1];
+      sample_qpos[3 * s + 2] = pos[3 * vi + 2];
+    }
+    auto d_sq = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(sample_qpos));
+    auto d_sref = d3d12::DeviceBuffer::create(ctx, kSample * 3ULL * sizeof(float));
+    std::vector<float> ref_vals(kSample * 3);
+    if (d_sq && d_sref)
+    {
+      ElasticFilterOptions brute{};
+      brute.enabled = true;
+      brute.method = ElasticFilterMethod::BruteForce;
+      brute.fixed_radius = 0.05f;
+      (void)d3d12::elastic_filter_gpu(ctx, nv, *d_pos, kSample, *d_sq, *d_rhs, *d_sref, brute);
+      (void)d_sref->download(ctx, std::span<float>(ref_vals));
+    }
+
+    auto bench_variant = [&](std::string_view label, ElasticFilterMethod m, uint32_t order, uint32_t rebuild_iv)
+    {
+      ElasticFilterOptions ef{};
+      ef.enabled = true;
+      ef.method = m;
+      ef.theta = 0.5f;
+      ef.fixed_radius = 0.05f;
+      ef.multipole_order = order;
+      ef.rebuild_interval = rebuild_iv;
+
+      gf.invalidate_topology();
+      // Warmup / initial topology build
+      const auto t_b0 = Clock::now();
+      (void)gf.apply_gpu(ctx, nv, *d_pos, *d_rhs, *d_lhs, ef);
+      const auto t_b1 = Clock::now();
+      const double full_ms = std::chrono::duration<double, std::milli>(t_b1 - t_b0).count();
+
+      // Measure reuse (refit + eval) if rebuild_iv > 1, else 2nd full run
+      double reuse_ms = full_ms;
+      if (rebuild_iv > 1)
+      {
+        const auto t_r0 = Clock::now();
+        (void)gf.apply_gpu(ctx, nv, *d_pos, *d_rhs, *d_lhs, ef);
+        const auto t_r1 = Clock::now();
+        reuse_ms = std::chrono::duration<double, std::milli>(t_r1 - t_r0).count();
+      }
+      else
+      {
+        const auto t_r0 = Clock::now();
+        (void)gf.apply_gpu(ctx, nv, *d_pos, *d_rhs, *d_lhs, ef);
+        const auto t_r1 = Clock::now();
+        reuse_ms = std::chrono::duration<double, std::milli>(t_r1 - t_r0).count();
+      }
+
+      std::vector<float> sample_approx(kSample * 3);
+      std::vector<float> all_lhs;
+      if (nv <= 100'000)
+      {
+        all_lhs.resize(nv * 3);
+        (void)d_lhs->download(ctx, std::span<float>(all_lhs));
+        for (std::size_t s = 0; s < kSample; ++s)
+          for (int d = 0; d < 3; ++d)
+            sample_approx[3 * s + d] = all_lhs[3 * sample_idx[s] + d];
+      }
+      else
+      {
+        // Partial verification download via apply_gpu onto sample_qpos
+        ElasticFilterOptions ef_q = ef;
+        ef_q.rebuild_interval = 1;
+        if (d_sq && d_sref)
+        {
+          (void)gf.apply_gpu(ctx, nv, *d_pos, kSample, *d_sq, *d_rhs, *d_sref, ef_q);
+          (void)d_sref->download(ctx, std::span<float>(sample_approx));
+        }
+      }
+      const auto [l2, mx] = rel_errors(sample_approx, ref_vals);
+      const auto st = gf.stats();
+      const double vram_mb = static_cast<double>(st.workspace_bytes + nv * 36ULL) / (1024.0 * 1024.0);
+      const double eval_ms = (rebuild_iv > 1) ? reuse_ms : full_ms;
+      const double build_ms = (rebuild_iv > 1) ? std::max(0.0, full_ms - reuse_ms) : 0.0;
+      std::cout << std::left << std::setw(26) << label
+                << std::right << std::setw(10) << nv
+                << std::fixed << std::setprecision(2)
+                << std::setw(11) << build_ms
+                << std::setw(11) << eval_ms
+                << std::setw(11) << (rebuild_iv > 1 ? reuse_ms : full_ms)
+                << std::setw(10) << vram_mb
+                << std::scientific << std::setprecision(2)
+                << std::setw(11) << l2
+                << std::setw(11) << mx
+                << "\n";
+    };
+
+    bench_variant("d3d12/bh_order1", ElasticFilterMethod::BarnesHut, 1, 1);
+    bench_variant("d3d12/bh_order2", ElasticFilterMethod::BarnesHut, 2, 1);
+    bench_variant("d3d12/fmm_order2", ElasticFilterMethod::FastMultipole, 2, 1);
+    bench_variant("d3d12/fmm_topo_reuse", ElasticFilterMethod::FastMultipole, 2, 100);
+  }
+#endif
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -404,6 +595,7 @@ int main(int argc, char **argv)
   int warmup = 3;
   int samples = 15;
   bool profile_mode = false;
+  bool elastic_scale_mode = false;
 
   for (int i = 1; i < argc; ++i)
   {
@@ -420,12 +612,20 @@ int main(int argc, char **argv)
       samples = std::max(1, std::stoi(argv[++i]));
     else if (arg == "--profile")
       profile_mode = true;
+    else if (arg == "--elastic-scale")
+      elastic_scale_mode = true;
     else if (arg == "--help" || arg == "-h")
     {
       std::cout << "Usage: barygrad_bench [--backend all|cpu|d3d12] [--filter substr] "
-                   "[--warmup N] [--samples N] [--json out.json] [--profile]\n";
+                   "[--warmup N] [--samples N] [--json out.json] [--profile] [--elastic-scale]\n";
       return 0;
     }
+  }
+
+  if (elastic_scale_mode)
+  {
+    run_elastic_scale_bench();
+    return 0;
   }
 
   if (profile_mode)
@@ -565,6 +765,7 @@ int main(int argc, char **argv)
       std::vector<float> lhs(ef_1k.positions.size(), 0.0f);
       ElasticFilterOptions ef{};
       ef.enabled = true;
+      ef.method = ElasticFilterMethod::BruteForce;
       results.push_back(measure_case(
           "cpu/elastic_filter_1k", "cpu", res_256, ef_1k.indices.size() / 3, warmup, samples, 1,
           [&]() { (void)cpu::elastic_filter(ef_1k.positions, ef_1k.colors, lhs, ef); }));
@@ -576,9 +777,36 @@ int main(int argc, char **argv)
       std::vector<float> lhs(ef_10k.positions.size(), 0.0f);
       ElasticFilterOptions ef{};
       ef.enabled = true;
+      ef.method = ElasticFilterMethod::BruteForce;
       results.push_back(measure_case(
           "cpu/elastic_filter_10k", "cpu", res_512, ef_10k.indices.size() / 3, 1, std::max(3, samples / 5), 1,
           [&]() { (void)cpu::elastic_filter(ef_10k.positions, ef_10k.colors, lhs, ef); }));
+    }
+
+    if (should_run("cpu/elastic_fmm_10k", "cpu"))
+    {
+      auto ef_10k = make_grid_scene(99); // 10,000 vertices
+      std::vector<float> lhs(ef_10k.positions.size(), 0.0f);
+      ElasticFilterOptions ef{};
+      ef.enabled = true;
+      ef.method = ElasticFilterMethod::FastMultipole;
+      cpu::ElasticFilter filt;
+      results.push_back(measure_case(
+          "cpu/elastic_fmm_10k", "cpu", res_512, ef_10k.indices.size() / 3, 1, std::max(3, samples / 3), 1,
+          [&]() { (void)filt.apply(ef_10k.positions, ef_10k.colors, lhs, ef); }));
+    }
+
+    if (should_run("cpu/elastic_fmm_100k", "cpu"))
+    {
+      auto ef_100k = make_grid_scene(315); // ~100k vertices
+      std::vector<float> lhs(ef_100k.positions.size(), 0.0f);
+      ElasticFilterOptions ef{};
+      ef.enabled = true;
+      ef.method = ElasticFilterMethod::FastMultipole;
+      cpu::ElasticFilter filt;
+      results.push_back(measure_case(
+          "cpu/elastic_fmm_100k", "cpu", res_512, ef_100k.indices.size() / 3, 1, 3, 1,
+          [&]() { (void)filt.apply(ef_100k.positions, ef_100k.colors, lhs, ef); }));
     }
   }
 
@@ -739,6 +967,7 @@ int main(int argc, char **argv)
         {
           ElasticFilterOptions ef{};
           ef.enabled = true;
+          ef.method = ElasticFilterMethod::BruteForce;
           constexpr int kBatch = 20;
           results.push_back(measure_case(
               "d3d12/elastic_filter_1k", "d3d12", res_256, ef_1k.indices.size() / 3, 1, std::max(3, samples / 3), kBatch,
@@ -763,6 +992,7 @@ int main(int argc, char **argv)
         {
           ElasticFilterOptions ef{};
           ef.enabled = true;
+          ef.method = ElasticFilterMethod::BruteForce;
           constexpr int kBatch = 5;
           results.push_back(measure_case(
               "d3d12/elastic_filter_10k", "d3d12", res_512, ef_10k.indices.size() / 3, 1, std::max(3, samples / 3), kBatch,
@@ -787,9 +1017,91 @@ int main(int argc, char **argv)
         {
           ElasticFilterOptions ef{};
           ef.enabled = true;
+          ef.method = ElasticFilterMethod::BruteForce;
           results.push_back(measure_case(
               "d3d12/elastic_filter_50k", "d3d12", Resolution{512, 512}, scene_50k.indices.size() / 3, 1, 3, 1,
               [&]() { (void)d3d12::elastic_filter_gpu(ctx, nv, *d_p, *d_r, *d_l, ef); }));
+        }
+      }
+
+      if (!ctx.is_warp() && should_run("d3d12/elastic_bh_100k", "d3d12"))
+      {
+        auto sc = make_grid_scene(315); // ~100k vertices
+        const std::size_t nv = sc.positions.size() / 3;
+        auto d_p = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(sc.positions));
+        auto d_r = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(sc.colors));
+        auto d_l = d3d12::DeviceBuffer::create(ctx, sc.positions.size() * sizeof(float));
+        auto gf = d3d12::GpuElasticFilter::create(ctx);
+        if (d_p && d_r && d_l && gf)
+        {
+          ElasticFilterOptions ef{};
+          ef.enabled = true;
+          ef.method = ElasticFilterMethod::BarnesHut;
+          results.push_back(measure_case(
+              "d3d12/elastic_bh_100k", "d3d12", Resolution{512, 512}, sc.indices.size() / 3, 1, 5, 1,
+              [&]() { (void)gf->apply_gpu(ctx, nv, *d_p, *d_r, *d_l, ef); }));
+        }
+      }
+
+      if (!ctx.is_warp() && should_run("d3d12/elastic_fmm_100k", "d3d12"))
+      {
+        auto sc = make_grid_scene(315);
+        const std::size_t nv = sc.positions.size() / 3;
+        auto d_p = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(sc.positions));
+        auto d_r = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(sc.colors));
+        auto d_l = d3d12::DeviceBuffer::create(ctx, sc.positions.size() * sizeof(float));
+        auto gf = d3d12::GpuElasticFilter::create(ctx);
+        if (d_p && d_r && d_l && gf)
+        {
+          ElasticFilterOptions ef{};
+          ef.enabled = true;
+          ef.method = ElasticFilterMethod::FastMultipole;
+          results.push_back(measure_case(
+              "d3d12/elastic_fmm_100k", "d3d12", Resolution{512, 512}, sc.indices.size() / 3, 1, 5, 1,
+              [&]() { (void)gf->apply_gpu(ctx, nv, *d_p, *d_r, *d_l, ef); }));
+        }
+      }
+
+      if (!ctx.is_warp() && should_run("d3d12/elastic_fmm_1m", "d3d12"))
+      {
+        auto sc = make_grid_scene(999); // 1,000,000 vertices
+        const std::size_t nv = sc.positions.size() / 3;
+        auto d_p = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(sc.positions));
+        auto d_r = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(sc.colors));
+        auto d_l = d3d12::DeviceBuffer::create(ctx, sc.positions.size() * sizeof(float));
+        auto gf = d3d12::GpuElasticFilter::create(ctx);
+        if (d_p && d_r && d_l && gf)
+        {
+          ElasticFilterOptions ef{};
+          ef.enabled = true;
+          ef.method = ElasticFilterMethod::FastMultipole;
+          results.push_back(measure_case(
+              "d3d12/elastic_fmm_1m", "d3d12", Resolution{512, 512}, sc.indices.size() / 3, 1, 3, 1,
+              [&]() { (void)gf->apply_gpu(ctx, nv, *d_p, *d_r, *d_l, ef); }));
+        }
+      }
+
+      if (!ctx.is_warp() && should_run("d3d12/elastic_fmm_10m", "d3d12"))
+      {
+        auto sc = make_grid_scene(3161); // 10,000,000 vertices (3162^2 ~ 9,998,244)
+        const std::size_t nv = sc.positions.size() / 3;
+        auto d_p = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(sc.positions));
+        auto d_r = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(sc.colors));
+        auto d_l = d3d12::DeviceBuffer::create(ctx, sc.positions.size() * sizeof(float));
+        auto gf = d3d12::GpuElasticFilter::create(ctx);
+        if (d_p && d_r && d_l && gf)
+        {
+          ElasticFilterOptions ef{};
+          ef.enabled = true;
+          ef.method = ElasticFilterMethod::FastMultipole;
+          results.push_back(measure_case(
+              "d3d12/elastic_fmm_10m", "d3d12", Resolution{512, 512}, sc.indices.size() / 3, 1, 3, 1,
+              [&]() { (void)gf->apply_gpu(ctx, nv, *d_p, *d_r, *d_l, ef); }));
+
+          ef.rebuild_interval = 100;
+          results.push_back(measure_case(
+              "d3d12/elastic_fmm_10m_reuse", "d3d12", Resolution{512, 512}, sc.indices.size() / 3, 1, 3, 1,
+              [&]() { (void)gf->apply_gpu(ctx, nv, *d_p, *d_r, *d_l, ef); }));
         }
       }
     }

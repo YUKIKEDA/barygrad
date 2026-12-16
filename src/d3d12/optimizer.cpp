@@ -324,6 +324,7 @@ struct Optimizer::Impl
   GpuBuffer d_elastic_radii;
   GpuBuffer d_dL_d_pos_filtered;
   GpuBuffer d_loss_accum; // 8 bytes: [0]=loss_f32_bits, [1]=fg_count_u32
+  std::unique_ptr<GpuElasticFilter> elastic_filter;
 
   [[nodiscard]] bool is_fast_path() const noexcept
   {
@@ -420,15 +421,22 @@ struct Optimizer::Impl
     const bool use_lap = (laplacian_opts.weight > 0.0f);
     const bool use_norm = (normal_opts.weight > 0.0f);
     const bool use_elastic = elastic_opts.enabled;
+    const ElasticFilterMethod elastic_method =
+        use_elastic
+            ? resolve_elastic_gpu_method(elastic_opts, num_vertices, num_vertices)
+            : ElasticFilterMethod::BruteForce;
     const bool any_fg_denom =
         (use_img_loss && loss_opts.image.denominator == LossDenominator::ForegroundPixels) ||
         (use_depth_loss && loss_opts.depth.denominator == LossDenominator::ForegroundPixels) ||
         (use_sil_loss && loss_opts.silhouette.denominator == LossDenominator::ForegroundPixels);
 
-    const uint64_t elastic_work =
-        use_elastic
-            ? std::max<uint64_t>(1ULL, (static_cast<uint64_t>(num_vertices) * static_cast<uint64_t>(num_vertices)) / 16ULL)
-            : 0ULL;
+    uint64_t elastic_work = 0ULL;
+    if (use_elastic)
+    {
+      elastic_work = (elastic_method == ElasticFilterMethod::BruteForce)
+                         ? std::max<uint64_t>(1ULL, (static_cast<uint64_t>(num_vertices) * static_cast<uint64_t>(num_vertices)) / 16ULL)
+                         : std::max<uint64_t>(1ULL, static_cast<uint64_t>(num_vertices) * 64ULL);
+    }
     const uint64_t work_per_iter = std::max<uint64_t>(
         1ULL,
         static_cast<uint64_t>(num_vertices) * 4ULL +
@@ -767,28 +775,45 @@ struct Optimizer::Impl
       {
         VertexAreasCb va_cb{static_cast<uint32_t>(num_vertices), static_cast<uint32_t>(num_triangles), {0u, 0u}};
         VertexRadiiCb vr_cb{static_cast<uint32_t>(num_vertices), elastic_opts.adaptive_scale, elastic_opts.min_radius, 0u};
-        const ::barygrad::detail::ElasticKernelCoeffs coeffs =
-            ::barygrad::detail::compute_elastic_kernel_coeffs(elastic_opts.nu);
-        ElasticFilterBruteCb ef_cb{};
-        ef_cb.num_sources = static_cast<uint32_t>(num_vertices);
-        ef_cb.query_offset = 0u;
-        ef_cb.query_count = static_cast<uint32_t>(num_vertices);
-        ef_cb.use_per_vertex_rad = (elastic_opts.radius_mode == ElasticRadiusMode::PerVertex) ? 1u : 0u;
-        ef_cb.fixed_radius = elastic_opts.fixed_radius;
-        ef_cb.min_radius = elastic_opts.min_radius;
-        ef_cb.a_minus_b = coeffs.a_minus_b;
-        ef_cb.half_a = coeffs.half_a;
-        ef_cb.b_val = coeffs.b_val;
-        ef_cb.inv_denom = coeffs.inv_denom;
-
         auto r_va = create_cbv_buffer(dev, &va_cb, sizeof(va_cb));
         auto r_vr = create_cbv_buffer(dev, &vr_cb, sizeof(vr_cb));
-        auto r_ef = create_cbv_buffer(dev, &ef_cb, sizeof(ef_cb));
-        if (!r_va || !r_vr || !r_ef)
+        if (!r_va || !r_vr)
           return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer ElasticFilter CBVs"});
         cb_el_areas = std::move(*r_va);
         cb_el_radii = std::move(*r_vr);
-        cb_el_filter = std::move(*r_ef);
+
+        if (elastic_method == ElasticFilterMethod::BruteForce)
+        {
+          const ::barygrad::detail::ElasticKernelCoeffs coeffs =
+              ::barygrad::detail::compute_elastic_kernel_coeffs(elastic_opts.nu);
+          ElasticFilterBruteCb ef_cb{};
+          ef_cb.num_sources = static_cast<uint32_t>(num_vertices);
+          ef_cb.query_offset = 0u;
+          ef_cb.query_count = static_cast<uint32_t>(num_vertices);
+          ef_cb.use_per_vertex_rad = (elastic_opts.radius_mode == ElasticRadiusMode::PerVertex) ? 1u : 0u;
+          ef_cb.fixed_radius = elastic_opts.fixed_radius;
+          ef_cb.min_radius = elastic_opts.min_radius;
+          ef_cb.a_minus_b = coeffs.a_minus_b;
+          ef_cb.half_a = coeffs.half_a;
+          ef_cb.b_val = coeffs.b_val;
+          ef_cb.inv_denom = coeffs.inv_denom;
+          auto r_ef = create_cbv_buffer(dev, &ef_cb, sizeof(ef_cb));
+          if (!r_ef)
+            return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer ElasticFilterBrute CBV"});
+          cb_el_filter = std::move(*r_ef);
+        }
+        else
+        {
+          if (!elastic_filter)
+          {
+            auto gf = GpuElasticFilter::create(*ctx);
+            if (!gf)
+              return std::unexpected(gf.error());
+            elastic_filter = std::make_unique<GpuElasticFilter>(std::move(*gf));
+          }
+          if (auto ok = elastic_filter->reserve(num_vertices, 0); !ok)
+            return std::unexpected(ok.error());
+        }
       }
     }
 
@@ -1343,18 +1368,32 @@ struct Optimizer::Impl
               uav_barrier(cmd, d_elastic_radii.resource.Get());
             }
 
-            transition(cmd, d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            transition(cmd, d_dL_d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            transition(cmd, d_elastic_radii, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            transition_uav(cmd, d_dL_d_pos_filtered);
-            cmd->SetPipelineState(cimpl->pso(ShaderId::ElasticFilterBrute));
-            cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_el_filter.gpu_va());
-            cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
-            cmd->SetComputeRootShaderResourceView(kRootSrv1, d_pos.gpu_va());
-            cmd->SetComputeRootShaderResourceView(kRootSrv2, d_dL_d_pos.gpu_va());
-            cmd->SetComputeRootShaderResourceView(kRootSrv3, d_elastic_radii.gpu_va());
-            cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_dL_d_pos_filtered.gpu_va());
-            cmd->Dispatch(dispatch_groups_1d(num_vertices), 1, 1);
+            if (elastic_method == ElasticFilterMethod::BruteForce)
+            {
+              transition(cmd, d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+              transition(cmd, d_dL_d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+              transition(cmd, d_elastic_radii, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+              transition_uav(cmd, d_dL_d_pos_filtered);
+              cmd->SetPipelineState(cimpl->pso(ShaderId::ElasticFilterBrute));
+              cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_el_filter.gpu_va());
+              cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
+              cmd->SetComputeRootShaderResourceView(kRootSrv1, d_pos.gpu_va());
+              cmd->SetComputeRootShaderResourceView(kRootSrv2, d_dL_d_pos.gpu_va());
+              cmd->SetComputeRootShaderResourceView(kRootSrv3, d_elastic_radii.gpu_va());
+              cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_dL_d_pos_filtered.gpu_va());
+              cmd->Dispatch(dispatch_groups_1d(num_vertices), 1, 1);
+            }
+            else
+            {
+              if (auto ok = elastic_filter_accel_record(
+                      cimpl, *elastic_filter->impl(), num_vertices, d_pos, num_vertices, d_pos,
+                      d_dL_d_pos, d_dL_d_pos_filtered, elastic_opts, &d_elastic_radii,
+                      0, num_vertices, true, false);
+                  !ok)
+              {
+                return std::unexpected(ok.error());
+              }
+            }
             uav_barrier(cmd, d_dL_d_pos_filtered.resource.Get());
             copy_default_to_default(cmd, d_dL_d_pos, d_dL_d_pos_filtered, num_vertices * 3ULL * sizeof(float));
             uav_barrier(cmd, d_dL_d_pos.resource.Get());
@@ -1622,6 +1661,8 @@ Result<uint64_t> Optimizer::read_skipped_steps() const
 Result<void> Optimizer::reset_state()
 {
   impl_->adam_step = 0;
+  if (impl_->elastic_filter)
+    impl_->elastic_filter->invalidate_topology();
   if (!impl_->scene_ready)
     return {};
   if (impl_->ctx->is_recording_batch())
@@ -1817,6 +1858,8 @@ Result<void> Optimizer::set_scene(
   impl_->d_elastic_radii = std::move(*d_elastic_radii);
   impl_->d_dL_d_pos_filtered = std::move(*d_dL_d_pos_filtered);
   impl_->custom_elastic_radii_ready = false;
+  if (impl_->elastic_filter)
+    impl_->elastic_filter->invalidate_topology();
 
   cimpl->scratch.reset_cursors();
   if (auto ok = cimpl->begin_commands(); !ok)

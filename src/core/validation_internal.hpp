@@ -448,6 +448,15 @@ inline constexpr std::size_t kMaxUint32SafeCount =
     return {};
 }
 
+[[nodiscard]] inline Result<void> validate_elastic_filter_method(ElasticFilterMethod method)
+{
+    if (static_cast<uint8_t>(method) > static_cast<uint8_t>(ElasticFilterMethod::Auto))
+    {
+        return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid ElasticFilterMethod"});
+    }
+    return {};
+}
+
 [[nodiscard]] inline Result<void> validate_elastic_filter_options(const ElasticFilterOptions &opts)
 {
     if (!std::isfinite(opts.nu) ||
@@ -459,6 +468,8 @@ inline constexpr std::size_t kMaxUint32SafeCount =
             "ElasticFilterOptions::nu must be finite and in [-1.0, 5/6 - 1e-4)"});
     }
     if (auto ok = validate_elastic_radius_mode(opts.radius_mode); !ok)
+        return ok;
+    if (auto ok = validate_elastic_filter_method(opts.method); !ok)
         return ok;
     if (opts.radius_mode == ElasticRadiusMode::Fixed &&
         (!std::isfinite(opts.fixed_radius) || opts.fixed_radius <= 0.0f))
@@ -478,6 +489,30 @@ inline constexpr std::size_t kMaxUint32SafeCount =
         return std::unexpected(Error{
             ErrorCode::InvalidArgument,
             "ElasticFilterOptions::min_radius must be finite and positive"});
+    }
+    if (!std::isfinite(opts.theta) || opts.theta <= 0.0f || opts.theta > 2.5f)
+    {
+        return std::unexpected(Error{
+            ErrorCode::InvalidArgument,
+            "ElasticFilterOptions::theta must be finite and in (0.0, 2.5]"});
+    }
+    if (opts.multipole_order != 1u && opts.multipole_order != 2u)
+    {
+        return std::unexpected(Error{
+            ErrorCode::InvalidArgument,
+            "ElasticFilterOptions::multipole_order must be 1 or 2"});
+    }
+    if (opts.leaf_size < 8u || opts.leaf_size > 128u)
+    {
+        return std::unexpected(Error{
+            ErrorCode::InvalidArgument,
+            "ElasticFilterOptions::leaf_size must be in [8, 128]"});
+    }
+    if (opts.rebuild_interval == 0u)
+    {
+        return std::unexpected(Error{
+            ErrorCode::InvalidArgument,
+            "ElasticFilterOptions::rebuild_interval must be >= 1"});
     }
     return {};
 }
