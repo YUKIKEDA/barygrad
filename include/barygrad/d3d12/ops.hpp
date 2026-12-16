@@ -843,4 +843,81 @@ namespace barygrad::d3d12
         const ElasticFilterOptions &opts = {},
         std::span<const float> source_radii = {});
 
+    /// @brief LBVH・モートン木・多重極作業バッファを GPU 上に保持し最大 10M 頂点規模まで高速実行する D3D12 弾性フィルター。
+    class GpuElasticFilter
+    {
+    public:
+        /// @brief 空の GPU 弾性フィルター作業オブジェクトを生成する。
+        [[nodiscard]] static Result<GpuElasticFilter> create(Context &ctx);
+
+        GpuElasticFilter() noexcept;
+        ~GpuElasticFilter();
+        GpuElasticFilter(GpuElasticFilter &&) noexcept;
+        GpuElasticFilter &operator=(GpuElasticFilter &&) noexcept;
+        GpuElasticFilter(const GpuElasticFilter &) = delete;
+        GpuElasticFilter &operator=(const GpuElasticFilter &) = delete;
+
+        [[nodiscard]] bool valid() const noexcept;
+
+        /// @brief 指定した最大ソース数・クエリ数に必要な GPU 作業バッファを事前確保する。
+        [[nodiscard]] Result<void> reserve(std::size_t max_sources, std::size_t max_queries = 0);
+
+        /// @brief 保持している GPU LBVH トポロジを無効化し、次回適用時に再構築させる。
+        void invalidate_topology() noexcept;
+
+        /// @brief 直近実行時の LBVH ノード数・VRAM 作業領域サイズ・再構築統計を取得する。
+        [[nodiscard]] ElasticFilterStats stats() const noexcept;
+
+        /// @brief GPU 常駐バッファ間で弾性フィルターを適用する（総当たり / Barnes-Hut / FMM）。
+        [[nodiscard]] Result<void> apply_gpu(
+            Context &ctx,
+            std::size_t num_sources,
+            const DeviceBuffer &source_positions,
+            std::size_t num_queries,
+            const DeviceBuffer &query_positions,
+            const DeviceBuffer &in_rhs,
+            DeviceBuffer &out_lhs,
+            const ElasticFilterOptions &opts = {},
+            const DeviceBuffer *source_radii = nullptr);
+
+        /// @brief 自己メッシュ（`query == source`）に対する GPU 常駐弾性フィルター適用。
+        [[nodiscard]] Result<void> apply_gpu(
+            Context &ctx,
+            std::size_t num_vertices,
+            const DeviceBuffer &positions,
+            const DeviceBuffer &in_rhs,
+            DeviceBuffer &out_lhs,
+            const ElasticFilterOptions &opts = {},
+            const DeviceBuffer *source_radii = nullptr);
+
+        /// @brief ホスト入出力で再利用可能 GPU 弾性フィルターを実行する。
+        [[nodiscard]] Result<void> apply(
+            Context &ctx,
+            std::span<const float> source_positions,
+            std::span<const float> query_positions,
+            std::span<const float> in_rhs,
+            std::span<float> out_lhs,
+            const ElasticFilterOptions &opts = {},
+            std::span<const float> source_radii = {});
+
+        /// @brief 自己メッシュに対するホスト入出力版。
+        [[nodiscard]] Result<void> apply(
+            Context &ctx,
+            std::span<const float> positions,
+            std::span<const float> in_rhs,
+            std::span<float> out_lhs,
+            const ElasticFilterOptions &opts = {},
+            std::span<const float> source_radii = {});
+
+        /// @cond INTERNAL
+        struct Impl;
+        [[nodiscard]] Impl *impl() noexcept { return impl_.get(); }
+        [[nodiscard]] const Impl *impl() const noexcept { return impl_.get(); }
+        /// @endcond
+
+    private:
+        explicit GpuElasticFilter(std::unique_ptr<Impl> impl) noexcept;
+        std::unique_ptr<Impl> impl_;
+    };
+
 } // namespace barygrad::d3d12

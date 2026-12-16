@@ -635,3 +635,41 @@ def test_wave4_torch_elastic_filter():
     if bg.HAS_D3D12:
         run_elastic(bg.d3d12.Context())
 
+
+def test_wave5_elastic_filter_accelerated():
+    side = 30
+    gx, gy = np.meshgrid(np.linspace(-1.0, 1.0, side), np.linspace(-1.0, 1.0, side))
+    pos = np.stack([gx, gy, 0.25 * np.sin(gx * 4.0) * np.cos(gy * 3.0)], axis=-1).reshape(-1, 3).astype(np.float32)
+    rhs = np.stack([np.sin(gx * 3.0), np.cos(gy * 2.5), 0.3 * gx], axis=-1).reshape(-1, 3).astype(np.float32)
+
+    bf_opts = bg.ElasticFilterOptions(enabled=True, nu=0.2, fixed_radius=0.06, method=bg.ElasticFilterMethod.BRUTE_FORCE)
+    ref = bg.cpu.elastic_filter(pos, rhs, opts=bf_opts)
+
+    cpu_f = bg.cpu.ElasticFilter()
+    fmm_opts = bg.ElasticFilterOptions(
+        enabled=True, nu=0.2, fixed_radius=0.06,
+        method=bg.ElasticFilterMethod.FAST_MULTIPOLE, theta=0.5, multipole_order=2, rebuild_interval=3,
+    )
+    out0 = cpu_f.apply(pos, rhs, opts=fmm_opts)
+    rel_l2 = float(np.linalg.norm(out0 - ref) / np.linalg.norm(ref))
+    assert rel_l2 < 5e-3
+    assert cpu_f.stats().topology_builds == 1
+
+    bh_opts = bg.ElasticFilterOptions(
+        enabled=True, nu=0.2, fixed_radius=0.06,
+        method=bg.ElasticFilterMethod.BARNES_HUT, theta=0.5, multipole_order=2,
+    )
+    out_bh = cpu_f.apply(pos, rhs, opts=bh_opts)
+    assert float(np.linalg.norm(out_bh - ref) / np.linalg.norm(ref)) < 1e-2
+
+    if bg.HAS_D3D12:
+        ctx = bg.d3d12.Context()
+        gf = bg.d3d12.GpuElasticFilter.create(ctx)
+        gf.reserve(pos.shape[0])
+        g_out0 = gf.apply(ctx, pos, rhs, opts=fmm_opts)
+        assert float(np.linalg.norm(g_out0 - ref) / np.linalg.norm(ref)) < 5e-3
+        g_out1 = gf.apply(ctx, pos, rhs, opts=fmm_opts)
+        assert gf.stats().topology_builds == 1 and gf.stats().moment_refits == 2
+        g_bh = gf.apply(ctx, pos, rhs, opts=bh_opts)
+        assert float(np.linalg.norm(g_bh - ref) / np.linalg.norm(ref)) < 1e-2
+

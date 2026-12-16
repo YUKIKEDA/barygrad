@@ -49,6 +49,16 @@ function(barygrad_compile_shaders TARGET_NAME OUT_HEADER_DIR)
     vertex_areas
     vertex_radii_from_areas
     elastic_filter_brute
+    elastic_bbox_reduce
+    elastic_morton_keys
+    radix_histogram
+    radix_scan
+    radix_scatter
+    elastic_gather_sources
+    elastic_lbvh_build
+    elastic_lbvh_moments
+    elastic_eval_bh
+    elastic_eval_fmm
   )
 
   set(_generated_headers "")

@@ -252,6 +252,19 @@ namespace barygrad
         PerVertex = 1,
     };
 
+    /// @brief 3次元弾性グリーン関数フィルターの計算手法。
+    enum class ElasticFilterMethod : uint8_t
+    {
+        /// @brief O(N_w * N_v) の総当たり直接評価。
+        BruteForce = 0,
+        /// @brief 63 bit モートン木（クラスタ LBVH）とスタックレス走査による Barnes-Hut 近似評価。
+        BarnesHut = 1,
+        /// @brief クラスタ間 M2L 局所 1 次テイラー展開・L2P・近傍 P2P を組み合わせた高速多重極法（FMM）。
+        FastMultipole = 2,
+        /// @brief 頂点数・ペア数に応じて `BruteForce` と `FastMultipole` を自動選択する（既定）。
+        Auto = 3,
+    };
+
     /// @brief 正則化 3 次元弾性グリーン関数（ケルビンレット）勾配フィルターの設定。
     struct ElasticFilterOptions
     {
@@ -267,6 +280,27 @@ namespace barygrad
         float adaptive_scale = 2.0f;
         /// @brief 正則化半径の最小クランプ値（ゼロ除算および数値発散の防止、`> 0`）。
         float min_radius = 1e-7f;
+        /// @brief 使用する評価アルゴリズム（既定は `ElasticFilterMethod::Auto`）。
+        ElasticFilterMethod method = ElasticFilterMethod::Auto;
+        /// @brief 木構造の開き角パラメータ `theta`（`0 < theta <= 2.5`、小さいほど高精度）。既定は `0.5`。
+        float theta = 0.5f;
+        /// @brief 多重極展開の次数（`1`: モノポールのみ、`2`: モノポール + 3x3 ダイポールテンソル）。既定は `2`。
+        uint32_t multipole_order = 2;
+        /// @brief LBVH リーフクラスタの最大ソース点数（`8..128`、GPU 経路では 32 を使用）。既定は `32`。
+        uint32_t leaf_size = 32;
+        /// @brief 空間ソートと木構造トポロジを再利用する間隔（`>= 1`、1 より大きいと区間内は座標・モーメント再集約のみ実行）。
+        uint32_t rebuild_interval = 1;
+    };
+
+    /// @brief 空間階層構造を用いた弾性グリーン関数フィルターのビルド・再利用診断情報。
+    struct ElasticFilterStats
+    {
+        std::size_t num_sources = 0;
+        std::size_t num_leaves = 0;
+        std::size_t num_nodes = 0;
+        std::size_t workspace_bytes = 0;
+        uint64_t topology_builds = 0;
+        uint64_t moment_refits = 0;
     };
 
     /// @brief ラスタライズ処理の動作を制御するオプション構造体。

@@ -441,4 +441,81 @@ namespace barygrad::cpu
         const ElasticFilterOptions &opts = {},
         std::span<const float> source_radii = {});
 
+    /// @brief LBVH 空間構造・モーメント作業領域を保持し反復間のトポロジ再利用に対応する CPU 弾性フィルター。
+    class ElasticFilter
+    {
+    public:
+        ElasticFilter() = default;
+        ~ElasticFilter() = default;
+        ElasticFilter(ElasticFilter &&) noexcept = default;
+        ElasticFilter &operator=(ElasticFilter &&) noexcept = default;
+        ElasticFilter(const ElasticFilter &) = delete;
+        ElasticFilter &operator=(const ElasticFilter &) = delete;
+
+        /// @brief 保持しているモートン木トポロジを破棄し、次回 `apply()` 時に強制再構築させる。
+        void invalidate_topology() noexcept;
+
+        /// @brief 直近実行時の木構造サイズ・作業メモリ・再構築統計を取得する。
+        [[nodiscard]] ElasticFilterStats stats() const noexcept;
+
+        /// @brief ソース点群・クエリ点群に対して弾性グリーン関数フィルターを適用する。
+        [[nodiscard]] Result<void> apply(
+            std::span<const float> source_positions,
+            std::span<const float> query_positions,
+            std::span<const float> in_rhs,
+            std::span<float> out_lhs,
+            const ElasticFilterOptions &opts = {},
+            std::span<const float> source_radii = {});
+
+        /// @brief 自己メッシュ（`query == source`）に対する弾性フィルター適用オーバーロード。
+        [[nodiscard]] Result<void> apply(
+            std::span<const float> positions,
+            std::span<const float> in_rhs,
+            std::span<float> out_lhs,
+            const ElasticFilterOptions &opts = {},
+            std::span<const float> source_radii = {});
+
+    private:
+        struct Workspace
+        {
+            std::size_t nv = 0;
+            uint32_t leaf_size = 32;
+            uint64_t call_count = 0;
+            uint64_t topology_builds = 0;
+            uint64_t moment_refits = 0;
+            std::vector<uint64_t> src_keys;
+            std::vector<uint64_t> src_keys_tmp;
+            std::vector<uint32_t> src_perm;
+            std::vector<uint32_t> src_perm_tmp;
+            std::vector<uint64_t> qry_keys;
+            std::vector<uint64_t> qry_keys_tmp;
+            std::vector<uint32_t> qry_perm;
+            std::vector<uint32_t> qry_perm_tmp;
+            std::vector<float> sorted_pos;
+            std::vector<float> sorted_eps;
+            std::vector<float> sorted_rhs;
+            std::vector<uint64_t> leaf_keys;
+            struct Node
+            {
+                int32_t left = -1;
+                int32_t right = -1;
+                int32_t parent = -1;
+                int32_t skip_next = -1;
+                uint32_t start = 0;
+                uint32_t count = 0;
+                float bmin[3]{};
+                float bmax[3]{};
+                float center[3]{};
+                float radius = 0.0f;
+                float mean_eps2 = 0.0f;
+                float q[3]{};
+                float h[3]{};
+                float m[9]{}; // 3x3 dipole tensor, row-major
+            };
+            std::vector<Node> nodes;
+            ElasticFilterStats last_stats{};
+        };
+        Workspace ws_{};
+    };
+
 } // namespace barygrad::cpu

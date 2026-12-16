@@ -90,6 +90,16 @@ enum class ShaderId : std::size_t
   VertexAreas,
   VertexRadiiFromAreas,
   ElasticFilterBrute,
+  ElasticBboxReduce,
+  ElasticMortonKeys,
+  RadixHistogram,
+  RadixScan,
+  RadixScatter,
+  ElasticGatherSources,
+  ElasticLbvhBuild,
+  ElasticLbvhMoments,
+  ElasticEvalBh,
+  ElasticEvalFmm,
   Count
 };
 
@@ -437,6 +447,7 @@ struct ScratchPool
   std::deque<GpuBuffer> default_uav;
   std::deque<GpuBuffer> readback;
   std::deque<GpuBuffer> cbv;
+  std::vector<GpuBuffer> retired_buffers;
   std::size_t upload_cursor = 0;
   std::size_t default_cursor = 0;
   std::size_t readback_cursor = 0;
@@ -448,6 +459,7 @@ struct ScratchPool
     default_cursor = 0;
     readback_cursor = 0;
     cbv_cursor = 0;
+    retired_buffers.clear();
   }
 
   [[nodiscard]] static UINT64 grow_size(UINT64 needed) noexcept
@@ -580,6 +592,7 @@ struct Context::Impl
   detail::ComPtr<ID3D12RootSignature> root_sig;
   std::array<detail::ComPtr<ID3D12PipelineState>, static_cast<std::size_t>(detail::ShaderId::Count)> psos;
   detail::ScratchPool scratch;
+  std::shared_ptr<void> elastic_workspace;
 
   ~Impl()
   {
@@ -879,6 +892,84 @@ struct alignas(16) ElasticFilterBruteCb
 };
 static_assert(sizeof(ElasticFilterBruteCb) == 48);
 
+struct alignas(16) ElasticBboxReduceCb
+{
+  uint32_t num_sources;
+  uint32_t num_queries;
+  uint32_t mode;
+  uint32_t num_partials;
+};
+static_assert(sizeof(ElasticBboxReduceCb) == 16);
+
+struct alignas(16) ElasticMortonCb
+{
+  uint32_t count;
+  uint32_t pad[3];
+};
+static_assert(sizeof(ElasticMortonCb) == 16);
+
+struct alignas(16) RadixPassCb
+{
+  uint32_t count;
+  uint32_t num_tiles;
+  uint32_t pass_idx;
+  uint32_t pad;
+};
+static_assert(sizeof(RadixPassCb) == 16);
+
+struct alignas(16) RadixScanCb
+{
+  uint32_t total_entries;
+  uint32_t num_blocks;
+  uint32_t mode;
+  uint32_t pad;
+};
+static_assert(sizeof(RadixScanCb) == 16);
+
+struct alignas(16) ElasticGatherCb
+{
+  uint32_t num_sources;
+  uint32_t use_per_vertex_rad;
+  float fixed_radius;
+  float min_radius;
+  uint32_t write_leaf_keys;
+  uint32_t pad[3];
+};
+static_assert(sizeof(ElasticGatherCb) == 32);
+
+struct alignas(16) ElasticLbvhBuildCb
+{
+  uint32_t num_sources;
+  uint32_t num_leaves;
+  uint32_t mode;
+  uint32_t pad;
+};
+static_assert(sizeof(ElasticLbvhBuildCb) == 16);
+
+struct alignas(16) ElasticLbvhMomentsCb
+{
+  uint32_t num_sources;
+  uint32_t num_leaves;
+  uint32_t multipole_order;
+  uint32_t pad;
+};
+static_assert(sizeof(ElasticLbvhMomentsCb) == 16);
+
+struct alignas(16) ElasticEvalTreeCb
+{
+  uint32_t query_offset;
+  uint32_t query_count;
+  uint32_t num_leaves;
+  uint32_t multipole_order;
+  float inv_theta;
+  float a_minus_b;
+  float half_a;
+  float b_val;
+  float inv_denom;
+  uint32_t pad[3];
+};
+static_assert(sizeof(ElasticEvalTreeCb) == 48);
+
 [[nodiscard]] inline uint32_t encode_loss_term_flags(
     const LossTermConfig &cfg,
     bool sil_from_geom = false) noexcept
@@ -1024,6 +1115,48 @@ inline void accumulate_bitcast_u32(std::span<const uint32_t> src_u32, std::span<
     dst[i] += v;
   }
 }
+
+[[nodiscard]] inline ElasticFilterMethod resolve_elastic_gpu_method(
+    const ElasticFilterOptions &opts,
+    std::size_t num_sources,
+    std::size_t num_queries) noexcept
+{
+  if (num_sources <= 32ULL)
+    return ElasticFilterMethod::BruteForce;
+  if (opts.method == ElasticFilterMethod::Auto)
+  {
+    const uint64_t pairs = static_cast<uint64_t>(num_sources) * static_cast<uint64_t>(num_queries);
+    return (pairs <= 4'000'000ULL) ? ElasticFilterMethod::BruteForce : ElasticFilterMethod::FastMultipole;
+  }
+  return opts.method;
+}
+
+[[nodiscard]] Result<void> elastic_filter_brute_gpu_impl(
+    Context &ctx,
+    std::size_t num_sources,
+    GpuBuffer &b_src,
+    std::size_t num_queries,
+    GpuBuffer &b_qry,
+    GpuBuffer &b_rhs,
+    GpuBuffer &b_lhs,
+    const ElasticFilterOptions &opts,
+    GpuBuffer *b_rad);
+
+[[nodiscard]] Result<void> elastic_filter_accel_record(
+    Context::Impl *cimpl,
+    GpuElasticFilter::Impl &ws,
+    std::size_t num_sources,
+    GpuBuffer &b_src,
+    std::size_t num_queries,
+    GpuBuffer &b_qry,
+    GpuBuffer &b_rhs,
+    GpuBuffer &b_lhs,
+    const ElasticFilterOptions &opts,
+    GpuBuffer *b_rad,
+    std::size_t query_offset,
+    std::size_t query_count,
+    bool do_build_and_moments,
+    bool do_sort_queries);
 
 } // namespace detail
 

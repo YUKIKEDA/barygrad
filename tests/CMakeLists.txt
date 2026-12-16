@@ -9,6 +9,7 @@ set(_test_sources
   test_wave2_conventions_multicam_edgegrad.cpp
   test_wave3_losses_regularizers_uadam.cpp
   test_wave4_elastic_filter.cpp
+  test_wave5_elastic_filter_accel.cpp
 )
 
 if(BARYGRAD_ENABLE_D3D12)
