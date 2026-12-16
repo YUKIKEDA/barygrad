@@ -87,6 +87,14 @@ namespace barygrad::d3d12
         /// @brief 非有限勾配によりスキップされたステップ数を取得する（`UniformAdam` 時）。
         [[nodiscard]] Result<uint64_t> read_skipped_steps() const;
 
+        /// @brief 正則化 3 次元弾性グリーン関数による勾配フィルター設定を行う（`enabled = true` で有効化）。
+        void set_elastic_filter_options(const ElasticFilterOptions &opts) noexcept;
+
+        /// @brief 弾性グリーン関数フィルター用の頂点ごとの正則化半径配列を設定する。
+        /// @details 空スパン `{}` を渡すとカスタム固定半径を解除し、以降 `ElasticRadiusMode::PerVertex` 時は
+        /// 毎イテレーション GPU 上で頂点面積 `sqrt(area_v) * adaptive_scale` から自動更新する。
+        [[nodiscard]] Result<void> set_elastic_filter_radii(std::span<const float> vertex_radii);
+
         /// @brief Adam の 1 次・2 次モーメントバッファおよびステップカウンタを 0 にリセットする。
         /// @return 成功時は空の値、失敗時は `barygrad::Error`。
         [[nodiscard]] Result<void> reset_state();

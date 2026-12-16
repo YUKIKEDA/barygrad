@@ -19,6 +19,8 @@ import numpy as np
 from . import (
     HAS_D3D12,
     AntialiasMode,
+    ElasticFilterOptions,
+    ElasticRadiusMode,
     GeometryBuffer,
     GraphLaplacianCsr,
     LaplacianRegularizerOptions,
@@ -659,8 +661,139 @@ def normal_loss(
     return _NormalLossFn.apply(positions, regularizer, n_opts)
 
 
+def vertex_areas(
+    positions: torch.Tensor,
+    indices: torch.Tensor | np.ndarray,
+    *,
+    ctx: Any = None,
+) -> torch.Tensor:
+    """Compute per-vertex Voronoi/barycentric 1/3 triangle areas ``(V,)``."""
+    pos_np = _to_f32_np(positions)
+    idx_np = _to_u32_np(indices) if isinstance(indices, torch.Tensor) else np.ascontiguousarray(indices, dtype=np.uint32)
+    areas_np = _d3d12.vertex_areas(ctx, pos_np, idx_np) if ctx is not None else _cpu.vertex_areas(pos_np, idx_np)
+    return _from_np(areas_np, positions)
+
+
+def adaptive_vertex_radii(
+    positions: torch.Tensor,
+    indices: torch.Tensor | np.ndarray,
+    scale: float = 2.0,
+    min_radius: float = 1e-7,
+    *,
+    ctx: Any = None,
+) -> torch.Tensor:
+    """Compute adaptive regularization radii ``max(sqrt(area_v) * scale, min_radius)`` of shape ``(V,)``."""
+    pos_np = _to_f32_np(positions)
+    idx_np = _to_u32_np(indices) if isinstance(indices, torch.Tensor) else np.ascontiguousarray(indices, dtype=np.uint32)
+    rad_np = (
+        _d3d12.adaptive_vertex_radii(ctx, pos_np, idx_np, float(scale), float(min_radius))
+        if ctx is not None
+        else _cpu.adaptive_vertex_radii(pos_np, idx_np, float(scale), float(min_radius))
+    )
+    return _from_np(rad_np, positions)
+
+
+def elastic_filter(
+    source_positions: torch.Tensor,
+    in_rhs: torch.Tensor,
+    query_positions: torch.Tensor | None = None,
+    opts: ElasticFilterOptions | None = None,
+    source_radii: torch.Tensor | np.ndarray | None = None,
+    *,
+    ctx: Any = None,
+) -> torch.Tensor:
+    """Apply 3D regularized elastic Green's function filter (detached gradient-preconditioning op)."""
+    f_opts = opts if opts is not None else ElasticFilterOptions()
+    src_np = _to_f32_np(source_positions)
+    rhs_np = _to_f32_np(in_rhs)
+    qry_np = _to_f32_np(query_positions) if query_positions is not None else None
+    rad_np = (
+        _to_f32_np(source_radii)
+        if isinstance(source_radii, torch.Tensor)
+        else (np.ascontiguousarray(source_radii, dtype=np.float32) if source_radii is not None else None)
+    )
+    out_np = (
+        _d3d12.elastic_filter(ctx, src_np, rhs_np, qry_np, f_opts, rad_np)
+        if ctx is not None
+        else _cpu.elastic_filter(src_np, rhs_np, qry_np, f_opts, rad_np)
+    )
+    return _from_np(out_np, source_positions)
+
+
+class _ElasticGradFilterFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx_autograd: Any,
+        positions: torch.Tensor,
+        indices_np: np.ndarray | None,
+        rad_np: np.ndarray | None,
+        f_opts: ElasticFilterOptions,
+        d3d12_ctx: Any,
+    ) -> torch.Tensor:
+        ctx_autograd.pos_np = _to_f32_np(positions)
+        ctx_autograd.indices_np = indices_np
+        ctx_autograd.rad_np = rad_np
+        ctx_autograd.f_opts = f_opts
+        ctx_autograd.d3d12_ctx = d3d12_ctx
+        ctx_autograd.pos_ref = positions
+        return positions.clone()
+
+    @staticmethod
+    def backward(ctx_autograd: Any, grad_positions: torch.Tensor):
+        if grad_positions is None or not ctx_autograd.needs_input_grad[0]:
+            return None, None, None, None, None
+        g_np = _to_f32_np(grad_positions)
+        f_opts = ctx_autograd.f_opts
+        rad_np = ctx_autograd.rad_np
+        d3d = ctx_autograd.d3d12_ctx
+        if f_opts.radius_mode == ElasticRadiusMode.PER_VERTEX and rad_np is None:
+            if ctx_autograd.indices_np is None:
+                raise ValueError("indices or source_radii must be provided when radius_mode == PER_VERTEX")
+            rad_np = (
+                _d3d12.adaptive_vertex_radii(
+                    d3d, ctx_autograd.pos_np, ctx_autograd.indices_np, f_opts.adaptive_scale, f_opts.min_radius
+                )
+                if d3d is not None
+                else _cpu.adaptive_vertex_radii(
+                    ctx_autograd.pos_np, ctx_autograd.indices_np, f_opts.adaptive_scale, f_opts.min_radius
+                )
+            )
+        out_np = (
+            _d3d12.elastic_filter(d3d, ctx_autograd.pos_np, g_np, None, f_opts, rad_np)
+            if d3d is not None
+            else _cpu.elastic_filter(ctx_autograd.pos_np, g_np, None, f_opts, rad_np)
+        )
+        return _from_np(out_np, ctx_autograd.pos_ref), None, None, None, None
+
+
+def elastic_grad_filter(
+    positions: torch.Tensor,
+    opts: ElasticFilterOptions | None = None,
+    indices: torch.Tensor | np.ndarray | None = None,
+    source_radii: torch.Tensor | np.ndarray | None = None,
+    *,
+    ctx: Any = None,
+) -> torch.Tensor:
+    """Identity-forward PyTorch wrapper that preconditions backward vertex gradients via ``elastic_filter``."""
+    f_opts = opts if opts is not None else ElasticFilterOptions()
+    idx_np = (
+        _to_u32_np(indices)
+        if isinstance(indices, torch.Tensor)
+        else (np.ascontiguousarray(indices, dtype=np.uint32) if indices is not None else None)
+    )
+    rad_np = (
+        _to_f32_np(source_radii)
+        if isinstance(source_radii, torch.Tensor)
+        else (np.ascontiguousarray(source_radii, dtype=np.float32) if source_radii is not None else None)
+    )
+    return _ElasticGradFilterFn.apply(positions, idx_np, rad_np, f_opts, ctx)
+
+
 __all__ = [
+    "adaptive_vertex_radii",
     "antialias",
+    "elastic_filter",
+    "elastic_grad_filter",
     "graph_laplacian",
     "interpolate",
     "laplacian_loss",
@@ -669,4 +802,5 @@ __all__ = [
     "silhouette",
     "texture",
     "tri_normals",
+    "vertex_areas",
 ]

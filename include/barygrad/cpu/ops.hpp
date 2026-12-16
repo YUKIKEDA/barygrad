@@ -409,4 +409,36 @@ namespace barygrad::cpu
         std::vector<float> valid_mask_{};
     };
 
+    // ── 5. 頂点面積・弾性グリーン関数空間フィルター ──────────────────────────────
+
+    /// @brief 各三角形面積 `0.5 * ||(p1 - p0) x (p2 - p0)||` の `1/3` を 3 頂点へ加算した頂点面積を求める。
+    [[nodiscard]] Result<void> vertex_areas(
+        const MeshView &mesh,
+        std::span<float> out_areas);
+
+    /// @brief 頂点面積から適応正則化半径 `max(sqrt(area_v) * scale, min_radius)` を計算する。
+    [[nodiscard]] Result<void> adaptive_vertex_radii(
+        const MeshView &mesh,
+        float scale,
+        std::span<float> out_radii,
+        float min_radius = 1e-7f);
+
+    /// @brief 正則化 3 次元弾性グリーン関数（ケルビンレット）フィルターを総当たり `O(N_w * N_v)` で適用する。
+    /// @details クエリ点 `w_i` に対し `lhs_i = sum_j K(w_i - v_j; nu, eps_j) * rhs_j` を計算する（`r = 0` で `K = I` 正規化）。
+    [[nodiscard]] Result<void> elastic_filter(
+        std::span<const float> source_positions,
+        std::span<const float> query_positions,
+        std::span<const float> in_rhs,
+        std::span<float> out_lhs,
+        const ElasticFilterOptions &opts = {},
+        std::span<const float> source_radii = {});
+
+    /// @brief 自己メッシュ上（`wtx == vtx`）で弾性グリーン関数フィルターを適用する便利オーバーロード。
+    [[nodiscard]] Result<void> elastic_filter(
+        std::span<const float> positions,
+        std::span<const float> in_rhs,
+        std::span<float> out_lhs,
+        const ElasticFilterOptions &opts = {},
+        std::span<const float> source_radii = {});
+
 } // namespace barygrad::cpu

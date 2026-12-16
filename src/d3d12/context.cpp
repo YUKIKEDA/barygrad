@@ -38,7 +38,10 @@
 #include "uniform_adam_apply_dxil.h"
 #include "uniform_adam_reduce_dxil.h"
 #include "uniform_adam_step_state_dxil.h"
+#include "vertex_areas_dxil.h"
+#include "vertex_radii_from_areas_dxil.h"
 #include "vertex_update_dxil.h"
+#include "elastic_filter_brute_dxil.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -515,6 +518,9 @@ Result<Context> Context::create(const ContextOptions &opts)
       {ShaderId::UniformAdamReduce, g_uniform_adam_reduce_dxil, sizeof(g_uniform_adam_reduce_dxil), "uniform_adam_reduce"},
       {ShaderId::UniformAdamStepState, g_uniform_adam_step_state_dxil, sizeof(g_uniform_adam_step_state_dxil), "uniform_adam_step_state"},
       {ShaderId::UniformAdamApply, g_uniform_adam_apply_dxil, sizeof(g_uniform_adam_apply_dxil), "uniform_adam_apply"},
+      {ShaderId::VertexAreas, g_vertex_areas_dxil, sizeof(g_vertex_areas_dxil), "vertex_areas"},
+      {ShaderId::VertexRadiiFromAreas, g_vertex_radii_from_areas_dxil, sizeof(g_vertex_radii_from_areas_dxil), "vertex_radii_from_areas"},
+      {ShaderId::ElasticFilterBrute, g_elastic_filter_brute_dxil, sizeof(g_elastic_filter_brute_dxil), "elastic_filter_brute"},
   }};
 
   for (const auto &s : shaders)

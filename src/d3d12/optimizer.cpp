@@ -278,6 +278,7 @@ struct Optimizer::Impl
   NormalRegularizerOptions normal_opts{0.0f, 1e-12f};
   OptimizerKind opt_kind = OptimizerKind::Adam;
   UniformAdamOptions uadam_opts{};
+  ElasticFilterOptions elastic_opts{};
   AdamOptions adam_opts{};
   uint64_t adam_step = 0;
   float lap_initial_area = 0.0f;
@@ -285,6 +286,7 @@ struct Optimizer::Impl
   bool target_img_ready = false;
   bool target_depth_ready = false;
   bool target_sil_ready = false;
+  bool custom_elastic_radii_ready = false;
 
   // Persistent GPU buffers (DEFAULT heap)
   GpuBuffer d_pos;
@@ -319,6 +321,8 @@ struct Optimizer::Impl
   GpuBuffer d_lap_diff;
   GpuBuffer d_norm_u0;
   GpuBuffer d_norm_mask;
+  GpuBuffer d_elastic_radii;
+  GpuBuffer d_dL_d_pos_filtered;
   GpuBuffer d_loss_accum; // 8 bytes: [0]=loss_f32_bits, [1]=fg_count_u32
 
   [[nodiscard]] bool is_fast_path() const noexcept
@@ -338,7 +342,7 @@ struct Optimizer::Impl
          viewports[0].width == res.width && viewports[0].height == res.height);
     return full_single && opts.is_default_fast_path() &&
            (aa_mode == AntialiasMode::AnalyticalBlend) &&
-           img_default && !use_depth_loss && !use_sil_loss && !use_reg &&
+           img_default && !use_depth_loss && !use_sil_loss && !use_reg && !elastic_opts.enabled &&
            (opt_kind == OptimizerKind::Adam);
   }
 
@@ -358,6 +362,11 @@ struct Optimizer::Impl
       return std::unexpected(Error{ErrorCode::InvalidArgument, "Initial mesh surface area is zero for normalize_by_initial_area"});
     if (auto ok = ::barygrad::detail::validate_normal_options(normal_opts); !ok)
       return ok;
+    if (elastic_opts.enabled)
+    {
+      if (auto ok = ::barygrad::detail::validate_elastic_filter_options(elastic_opts); !ok)
+        return ok;
+    }
     if (auto ok = ::barygrad::detail::validate_optimizer_kind(opt_kind); !ok)
       return ok;
     if (opt_kind == OptimizerKind::Adam)
@@ -410,16 +419,22 @@ struct Optimizer::Impl
     const bool use_sil_loss = loss_opts.silhouette.enabled && (loss_opts.silhouette.weight > 0.0f);
     const bool use_lap = (laplacian_opts.weight > 0.0f);
     const bool use_norm = (normal_opts.weight > 0.0f);
+    const bool use_elastic = elastic_opts.enabled;
     const bool any_fg_denom =
         (use_img_loss && loss_opts.image.denominator == LossDenominator::ForegroundPixels) ||
         (use_depth_loss && loss_opts.depth.denominator == LossDenominator::ForegroundPixels) ||
         (use_sil_loss && loss_opts.silhouette.denominator == LossDenominator::ForegroundPixels);
 
+    const uint64_t elastic_work =
+        use_elastic
+            ? std::max<uint64_t>(1ULL, (static_cast<uint64_t>(num_vertices) * static_cast<uint64_t>(num_vertices)) / 16ULL)
+            : 0ULL;
     const uint64_t work_per_iter = std::max<uint64_t>(
         1ULL,
         static_cast<uint64_t>(num_vertices) * 4ULL +
             static_cast<uint64_t>(mvps.size()) * static_cast<uint64_t>(num_triangles) +
-            static_cast<uint64_t>(n_pixels) * 4ULL);
+            static_cast<uint64_t>(n_pixels) * 4ULL +
+            elastic_work);
     int max_chunk = num_iterations;
     if (cimpl->options.max_iterations_per_submit > 0)
     {
@@ -449,6 +464,7 @@ struct Optimizer::Impl
     GpuBuffer cb_ext_sil, cb_fg_cnt, cb_loss_skip, cb_loss_final;
     GpuBuffer cb_lap1_skip, cb_lap1_final, cb_lap2;
     GpuBuffer cb_norm_skip, cb_norm_final;
+    GpuBuffer cb_el_areas, cb_el_radii, cb_el_filter;
     GpuBuffer cb_uadam;
 
     if (fast_path)
@@ -746,6 +762,33 @@ struct Optimizer::Impl
           return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer NormalReg CBVs"});
         cb_norm_skip = std::move(*rns);
         cb_norm_final = std::move(*rnf);
+      }
+      if (use_elastic && num_vertices > 0)
+      {
+        VertexAreasCb va_cb{static_cast<uint32_t>(num_vertices), static_cast<uint32_t>(num_triangles), {0u, 0u}};
+        VertexRadiiCb vr_cb{static_cast<uint32_t>(num_vertices), elastic_opts.adaptive_scale, elastic_opts.min_radius, 0u};
+        const ::barygrad::detail::ElasticKernelCoeffs coeffs =
+            ::barygrad::detail::compute_elastic_kernel_coeffs(elastic_opts.nu);
+        ElasticFilterBruteCb ef_cb{};
+        ef_cb.num_sources = static_cast<uint32_t>(num_vertices);
+        ef_cb.query_offset = 0u;
+        ef_cb.query_count = static_cast<uint32_t>(num_vertices);
+        ef_cb.use_per_vertex_rad = (elastic_opts.radius_mode == ElasticRadiusMode::PerVertex) ? 1u : 0u;
+        ef_cb.fixed_radius = elastic_opts.fixed_radius;
+        ef_cb.min_radius = elastic_opts.min_radius;
+        ef_cb.a_minus_b = coeffs.a_minus_b;
+        ef_cb.half_a = coeffs.half_a;
+        ef_cb.b_val = coeffs.b_val;
+        ef_cb.inv_denom = coeffs.inv_denom;
+
+        auto r_va = create_cbv_buffer(dev, &va_cb, sizeof(va_cb));
+        auto r_vr = create_cbv_buffer(dev, &vr_cb, sizeof(vr_cb));
+        auto r_ef = create_cbv_buffer(dev, &ef_cb, sizeof(ef_cb));
+        if (!r_va || !r_vr || !r_ef)
+          return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer ElasticFilter CBVs"});
+        cb_el_areas = std::move(*r_va);
+        cb_el_radii = std::move(*r_vr);
+        cb_el_filter = std::move(*r_ef);
       }
     }
 
@@ -1271,6 +1314,52 @@ struct Optimizer::Impl
             uav_barrier(cmd, d_dL_d_pos.resource.Get());
             mark_ts();
           }
+
+          // 12. ElasticFilter
+          if (use_elastic && num_vertices > 0)
+          {
+            if (elastic_opts.radius_mode == ElasticRadiusMode::PerVertex && !custom_elastic_radii_ready)
+            {
+              if (auto ok = cimpl->fill_u32(d_elastic_radii, num_vertices, 0u); !ok)
+                return std::unexpected(ok.error());
+              if (num_triangles > 0)
+              {
+                transition(cmd, d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                transition(cmd, d_idx, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                transition_uav(cmd, d_elastic_radii);
+                cmd->SetPipelineState(cimpl->pso(ShaderId::VertexAreas));
+                cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_el_areas.gpu_va());
+                cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
+                cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
+                cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_elastic_radii.gpu_va());
+                cmd->Dispatch(dispatch_groups_1d(num_triangles), 1, 1);
+                uav_barrier(cmd, d_elastic_radii.resource.Get());
+              }
+              transition_uav(cmd, d_elastic_radii);
+              cmd->SetPipelineState(cimpl->pso(ShaderId::VertexRadiiFromAreas));
+              cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_el_radii.gpu_va());
+              cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_elastic_radii.gpu_va());
+              cmd->Dispatch(dispatch_groups_1d(num_vertices), 1, 1);
+              uav_barrier(cmd, d_elastic_radii.resource.Get());
+            }
+
+            transition(cmd, d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            transition(cmd, d_dL_d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            transition(cmd, d_elastic_radii, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            transition_uav(cmd, d_dL_d_pos_filtered);
+            cmd->SetPipelineState(cimpl->pso(ShaderId::ElasticFilterBrute));
+            cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_el_filter.gpu_va());
+            cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
+            cmd->SetComputeRootShaderResourceView(kRootSrv1, d_pos.gpu_va());
+            cmd->SetComputeRootShaderResourceView(kRootSrv2, d_dL_d_pos.gpu_va());
+            cmd->SetComputeRootShaderResourceView(kRootSrv3, d_elastic_radii.gpu_va());
+            cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_dL_d_pos_filtered.gpu_va());
+            cmd->Dispatch(dispatch_groups_1d(num_vertices), 1, 1);
+            uav_barrier(cmd, d_dL_d_pos_filtered.resource.Get());
+            copy_default_to_default(cmd, d_dL_d_pos, d_dL_d_pos_filtered, num_vertices * 3ULL * sizeof(float));
+            uav_barrier(cmd, d_dL_d_pos.resource.Get());
+            mark_ts();
+          }
         }
 
         // Vertex Update (Adam or UniformAdam)
@@ -1447,6 +1536,43 @@ void Optimizer::set_learning_rate(float lr) noexcept
 {
   impl_->adam_opts.lr = lr;
   impl_->uadam_opts.lr = lr;
+}
+
+void Optimizer::set_elastic_filter_options(const ElasticFilterOptions &opts) noexcept
+{
+  impl_->elastic_opts = opts;
+}
+
+Result<void> Optimizer::set_elastic_filter_radii(std::span<const float> vertex_radii)
+{
+  if (impl_->ctx->is_recording_batch())
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "Cannot call Optimizer::set_elastic_filter_radii during an active batch"});
+  if (!impl_->scene_ready)
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "Call set_scene before Optimizer::set_elastic_filter_radii"});
+  if (vertex_radii.empty())
+  {
+    impl_->custom_elastic_radii_ready = false;
+    return {};
+  }
+  if (vertex_radii.size() < impl_->num_vertices)
+    return std::unexpected(Error{ErrorCode::DimensionMismatch, "vertex_radii span smaller than vertex count"});
+  for (std::size_t v = 0; v < impl_->num_vertices; ++v)
+  {
+    if (!std::isfinite(vertex_radii[v]) || vertex_radii[v] <= 0.0f)
+      return std::unexpected(Error{ErrorCode::InvalidArgument, "All vertex_radii entries must be finite and positive"});
+  }
+  auto *cimpl = impl_->ctx->impl();
+  const UINT64 bytes = impl_->num_vertices * sizeof(float);
+  auto up = create_upload_buffer(cimpl->device.Get(), vertex_radii.data(), bytes);
+  if (!up)
+    return std::unexpected(up.error());
+  if (auto ok = cimpl->begin_commands(); !ok)
+    return ok;
+  copy_to_default(cimpl->cmd_list.Get(), impl_->d_elastic_radii, *up, bytes);
+  if (auto ok = cimpl->submit_and_wait(); !ok)
+    return ok;
+  impl_->custom_elastic_radii_ready = true;
+  return {};
 }
 
 Result<uint64_t> Optimizer::read_step_count() const
@@ -1662,11 +1788,14 @@ Result<void> Optimizer::set_scene(
   auto d_lap_diff = create_default_uav_buffer(dev, pos_bytes);
   auto d_norm_u0 = create_default_uav_buffer(dev, norm_tri_f3_bytes);
   auto d_norm_mask = create_default_uav_buffer(dev, norm_mask_bytes);
+  auto d_elastic_radii = create_default_uav_buffer(dev, g2_bytes);
+  auto d_dL_d_pos_filtered = create_default_uav_buffer(dev, pos_bytes);
 
   if (!up_pos || !up_idx || !up_attr || !up_lap_off || !up_lap_nbr || !up_lap_init || !up_norm_u0 || !up_norm_mask ||
       !d_pos || !d_proj || !d_idx || !d_attr ||
       !d_gpos || !d_gw || !d_adam_m || !d_adam_v || !d_uadam_g2 || !d_uadam_state ||
-      !d_lap_offsets || !d_lap_nbrs || !d_lap_init || !d_lap_diff || !d_norm_u0 || !d_norm_mask)
+      !d_lap_offsets || !d_lap_nbrs || !d_lap_init || !d_lap_diff || !d_norm_u0 || !d_norm_mask ||
+      !d_elastic_radii || !d_dL_d_pos_filtered)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer scene buffers"});
 
   impl_->d_pos = std::move(*d_pos);
@@ -1685,6 +1814,9 @@ Result<void> Optimizer::set_scene(
   impl_->d_lap_diff = std::move(*d_lap_diff);
   impl_->d_norm_u0 = std::move(*d_norm_u0);
   impl_->d_norm_mask = std::move(*d_norm_mask);
+  impl_->d_elastic_radii = std::move(*d_elastic_radii);
+  impl_->d_dL_d_pos_filtered = std::move(*d_dL_d_pos_filtered);
+  impl_->custom_elastic_radii_ready = false;
 
   cimpl->scratch.reset_cursors();
   if (auto ok = cimpl->begin_commands(); !ok)
@@ -1847,6 +1979,8 @@ Result<std::vector<PassTiming>> Optimizer::profile(int num_iterations, float lea
       pass_names.push_back("LaplacianRegularizer");
     if (use_norm)
       pass_names.push_back("NormalRegularizer");
+    if (impl_->elastic_opts.enabled && impl_->num_vertices > 0)
+      pass_names.push_back("ElasticFilter");
     pass_names.push_back((impl_->opt_kind == OptimizerKind::UniformAdam) ? "UniformAdam" : "VertexUpdate");
   }
 
