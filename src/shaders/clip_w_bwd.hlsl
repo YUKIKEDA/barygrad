@@ -2,9 +2,12 @@
 cbuffer Constants : register(b0)
 {
   uint num_vertices;
+  uint w_offset;
+  uint2 _pad_w;
   float w_grad_x;
   float w_grad_y;
   float w_grad_z;
+  float _pad2;
 };
 
 StructuredBuffer<float> dL_d_clip_w : register(t0);
@@ -18,7 +21,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
   uint vi = dtid.x;
   while (vi < num_vertices)
   {
-    float gw = dL_d_clip_w[vi];
+    float gw = dL_d_clip_w[w_offset + vi];
     if (gw != 0.0f)
     {
       uint base = vi * 3u;

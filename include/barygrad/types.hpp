@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -51,6 +52,87 @@ namespace barygrad
         /// @brief 幅・高さがともに正であるかを判定する。
         /// @return 有効な解像度であれば true。
         [[nodiscard]] constexpr bool valid() const noexcept { return width > 0 && height > 0; }
+    };
+
+    /// @brief 出力画像キャンバス内の描画先矩形領域（ピクセル単位）。
+    struct Viewport
+    {
+        int x = 0;
+        int y = 0;
+        int width = 0;
+        int height = 0;
+
+        [[nodiscard]] constexpr bool valid() const noexcept
+        {
+            return x >= 0 && y >= 0 && width > 0 && height > 0;
+        }
+
+        [[nodiscard]] friend constexpr bool operator==(const Viewport &, const Viewport &) noexcept = default;
+    };
+
+    /// @brief 画像行方向（Y 軸）の規約。
+    enum class YDirection : uint8_t
+    {
+        /// @brief 行 `0` を画像下端（`ndc_y = -1`）とする（既定）。
+        Up = 0,
+        /// @brief 行 `0` を画像上端（`ndc_y = +1`）とする（一般的な画像ファイル / OpenCV / Direct3D テクスチャ座標系）。
+        Down = 1,
+    };
+
+    /// @brief Z バッファ比較における前後判定方向。
+    enum class DepthCompare : uint8_t
+    {
+        /// @brief 小さい深度を手前とする（既定）。
+        Less = 0,
+        /// @brief 大きい深度を手前とする（Reverse-Z 方式）。
+        Greater = 1,
+    };
+
+    /// @brief 出力される深度値のマッピング規約。
+    enum class DepthMapping : uint8_t
+    {
+        /// @brief NDC 深度 `ndc_z = c_z / c_w` をそのまま出力する（既定）。
+        Ndc = 0,
+        /// @brief `0.5 * (ndc_z + 1.0)`（`[0, 1]` 範囲）へ変換して出力する。
+        ZeroToOne = 1,
+    };
+
+    /// @brief 三角形エッジ上のピクセル内外判定ルール。
+    enum class FillRule : uint8_t
+    {
+        /// @brief 共有エッジ許容誤差 `edge_epsilon` を用いた判定（既定）。
+        EdgeEpsilon = 0,
+        /// @brief 二重描画・隙間を防ぐ厳密な Top-Left Fill Rule。
+        TopLeft = 1,
+    };
+
+    /// @brief 透視投影における `clip.w` の前方判定・近平面クリッピング規約。
+    enum class ClipWMode : uint8_t
+    {
+        /// @brief `clip.w > 0` をカメラ前方とする（既定・OpenGL/D3D 風）。
+        Positive = 0,
+        /// @brief `clip.w < 0` をカメラ前方とする。
+        Negative = 1,
+        /// @brief 射影行列の `(3, 2)` 成分 `m[11]` の符号から前方条件 `clip.w * m[11] < 0` を自動判定する（平行投影 `m[11] == 0` 時は `|clip.w| > 0`、近平面は `c_z - m[11] * c_w >= 0`）。
+        MatrixSign = 2,
+    };
+
+    /// @brief ラスタライズおよび補間・逆伝播の幾何評価モード。
+    enum class GeometryMode : uint8_t
+    {
+        /// @brief スクリーン空間重心座標＋`1/w` 透視補正補間（既定）。
+        ScreenBarycentric = 0,
+        /// @brief `inv(mvp)` から生成したピクセル光線と三角形 3D 平面との交点に基づく評価・逆伝播。
+        RayPlane = 1,
+    };
+
+    /// @brief `antialias` / `antialias_backward` のシルエット処理方式。
+    enum class AntialiasMode : uint8_t
+    {
+        /// @brief 順伝播で境界ブレンドを行い、逆伝播で代表シルエット辺へ微分を流す従来方式（既定）。
+        AnalyticalBlend = 0,
+        /// @brief 順伝播は入力値を変更せずそのまま出力し、逆伝播でシルエット境界エッジからのみ頂点座標へ勾配を流す方式。
+        EdgeGradPassthrough = 1,
     };
 
     /// @brief ラスタライズ時の面カリングモード。
@@ -98,10 +180,55 @@ namespace barygrad
         float min_depth = -1.0f;
         /// @brief 有効な NDC 深度の上限（この値を超えるピクセルはクリップされる）。
         float max_depth = 1.0f;
-        /// @brief カメラ近平面（`w >= near_w_epsilon`）をまたぐ三角形のホモジニアスクリッピングを有効化する。
+        /// @brief カメラ近平面（`w >= near_w_epsilon` 等）をまたぐ三角形のホモジニアスクリッピングを有効化する。
         bool clip_near_plane = false;
         /// @brief ニアプレーンクリッピング時のクリップ空間 `w` の下限しきい値。
         float near_w_epsilon = 1e-4f;
+        /// @brief 画像の行方向（Y 軸）。既定は `YDirection::Up`。
+        YDirection y_direction = YDirection::Up;
+        /// @brief 深度比較方向。既定は `DepthCompare::Less`。
+        DepthCompare depth_compare = DepthCompare::Less;
+        /// @brief 出力深度マッピング。既定は `DepthMapping::Ndc`。
+        DepthMapping depth_mapping = DepthMapping::Ndc;
+        /// @brief `[min_depth, max_depth]` による NDC 深度範囲切り捨てを有効化する。既定は `true`。
+        bool clip_depth_range = true;
+        /// @brief Z バッファ比較用の初期値（未指定時は `Less` なら `+inf` / ただし互換既定は `background_depth` 未指定時は `clear_depth` 相当、`Greater` なら `-inf`）。
+        std::optional<float> z_buffer_init = std::nullopt;
+        /// @brief 背景ピクセル（`tri_id == 0`）へ出力する深度値（未指定時は `clear_depth` を使用）。
+        std::optional<float> background_depth = std::nullopt;
+        /// @brief ピクセル内 X サンプル位置オフセット（0.5 = ピクセル中心、0.0 = 左端格子点）。
+        float sample_offset_x = 0.5f;
+        /// @brief ピクセル内 Y サンプル位置オフセット（0.5 = ピクセル中心、0.0 = 格子点）。
+        float sample_offset_y = 0.5f;
+        /// @brief 三角形エッジ内外判定ルール。既定は `FillRule::EdgeEpsilon`。
+        FillRule fill_rule = FillRule::EdgeEpsilon;
+        /// @brief クリップ空間 `w` 前方判定・ニアクリップ規約。既定は `ClipWMode::Positive`。
+        ClipWMode clip_w_mode = ClipWMode::Positive;
+        /// @brief 深度・重心・逆伝播の幾何計算方式。既定は `GeometryMode::ScreenBarycentric`。
+        GeometryMode geometry_mode = GeometryMode::ScreenBarycentric;
+
+        /// @brief 背景ピクセルに書き込まれる実際の深度値を返す。
+        [[nodiscard]] constexpr float effective_background_depth() const noexcept
+        {
+            return background_depth.value_or(clear_depth);
+        }
+
+        /// @brief Wave 1 以前と同一の単一カメラ高速パス条件を満たすかを判定する。
+        [[nodiscard]] constexpr bool is_default_fast_path() const noexcept
+        {
+            return !clip_near_plane &&
+                   y_direction == YDirection::Up &&
+                   depth_compare == DepthCompare::Less &&
+                   depth_mapping == DepthMapping::Ndc &&
+                   clip_depth_range &&
+                   !z_buffer_init.has_value() &&
+                   !background_depth.has_value() &&
+                   sample_offset_x == 0.5f &&
+                   sample_offset_y == 0.5f &&
+                   fill_rule == FillRule::EdgeEpsilon &&
+                   clip_w_mode == ClipWMode::Positive &&
+                   geometry_mode == GeometryMode::ScreenBarycentric;
+        }
     };
 
     /// @brief テクスチャサンプリング処理の動作を制御するオプション構造体。
@@ -254,6 +381,10 @@ namespace barygrad
         Resolution resolution{};
         /// @brief 行優先で格納されたピクセル配列（要素数は `resolution.num_pixels()`）。
         std::vector<GeometryPixel> pixels;
+        /// @brief このジオメトリバッファ生成時に使用されたラスタライズ設定。
+        RasterizeOptions options{};
+        /// @brief 描画時に使用されたビューポート群（空の場合はキャンバス全体 1 ビュー扱い）。
+        std::vector<Viewport> viewports;
 
         /// @brief 指定解像度へリサイズし、全ピクセルを背景状態で初期化する。
         /// @param[in] res 新しい解像度。

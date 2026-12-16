@@ -6,6 +6,7 @@ set(_test_sources
   test_reference_compare.cpp
   test_texture_and_clip.cpp
   test_wave1_device_safety_buffers.cpp
+  test_wave2_conventions_multicam_edgegrad.cpp
 )
 
 if(BARYGRAD_ENABLE_D3D12)

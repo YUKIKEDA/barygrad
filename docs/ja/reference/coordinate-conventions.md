@@ -30,23 +30,57 @@ $$
 \text{ndc}_z = \frac{c_z}{c_w}
 $$
 
-解像度 $W \times H$ のスクリーン空間座標 $(s_x, s_y)$ への写像は次のとおりです。
+解像度 $W \times H$（またはビューポート `Viewport{x, y, width, height}`）のスクリーン空間座標 $(s_x, s_y)$ への写像は次のとおりです。
 
 $$
-s_x = (\text{ndc}_x \cdot 0.5 + 0.5) \cdot W, \qquad
-s_y = (\text{ndc}_y \cdot 0.5 + 0.5) \cdot H
+s_x = v_x + (\text{ndc}_x \cdot 0.5 + 0.5) \cdot v_w - \text{sample\_offset\_x}, \qquad
+s_y = \begin{cases}
+v_y + (\text{ndc}_y \cdot 0.5 + 0.5) \cdot v_h - \text{sample\_offset\_y} & (\text{YDirection::Up}) \\
+v_y + (0.5 - \text{ndc}_y \cdot 0.5) \cdot v_h - \text{sample\_offset\_y} & (\text{YDirection::Down})
+\end{cases}
 $$
 
-| 項目 | 規約 |
-|---|---|
-| ピクセル `(px, py)` の中心座標 | `(px + 0.5, py + 0.5)` |
-| Y 軸の向き | **Y-up**（`py = 0` が画像下端、`py = H - 1` が画像上端） |
-| 深度比較 | 小さい `ndc_z` が手前（Z-buffer の最小値テスト） |
-| 近平面クリッピング | `RasterizeOptions::clip_near_plane = true` の場合、$c_w \le 0$ の頂点を含む三角形を棄却 |
+ピクセル中心サンプル座標 $(p_x + \text{sample\_offset\_x}, p_y + \text{sample\_offset\_y})$ は上式における連続座標 $(p_x, p_y)$ に対応します（`sample_offset_x/y = 0.5f` のときピクセル中心 `(px + 0.5, py + 0.5)`、`0.0f` のときピクセル原点格子点）。
 
-```{tip}
-一般的な画像ファイル（PNG/PPM など）は Y-down（行 0 が上端）で格納されます。可視化のために画像を書き出す際は、行インデックスを `H - 1 - py` として上下反転するか、カメラの射影行列側で Y 符号を調整してください。
-```
+| 項目 | 既定値 | `RasterizeOptions` で設定可能なオプション |
+|---|---|---|
+| Y 軸の向き | `YDirection::Up`（`py = 0` が下端） | `YDirection::Down`（行 `0` が画像上端となる画像ファイル座標系） |
+| サンプル位置 | `(0.5, 0.5)`（ピクセル中心） | `sample_offset_x/y = 0.0f`（格子点基準）など任意の値 |
+| 深度比較方向 | `DepthCompare::Less` | `DepthCompare::Greater`（Reverse-Z・大きい `ndc_z` が手前） |
+| 出力深度マップ | `DepthMapping::Ndc`（$\text{ndc}_z$） | `DepthMapping::ZeroToOne`（$(\text{ndc}_z + 1)/2$） |
+| 深度クリップ | `clip_depth_range = true`（`[min_depth, max_depth]`） | `clip_depth_range = false`（深度範囲切り捨て OFF） |
+| Z 初期値と背景出力 | `clear_depth`（`effective_background_depth()`） | `z_buffer_init`（Z 比較用初期値）と `background_depth`（背景出力値）を独立指定 |
+| 辺内外判定 | `FillRule::EdgeEpsilon` | `FillRule::TopLeft`（Top-Left Fill Rule：共有辺での二重描画・隙間ゼロ） |
+| クリップ `w` 判定 | `ClipWMode::Positive`（$c_w > 0$） | `ClipWMode::Negative`（$c_w < 0$）、`ClipWMode::MatrixSign`（射影行列成分 `m[11]` の符号に応じた $c_w \cdot m_{11} < 0$ 判定と近平面 $c_z - m_{11} c_w \ge 0$） |
+| 幾何・逆伝播評価 | `GeometryMode::ScreenBarycentric` | `GeometryMode::RayPlane`（$\text{inv}(\text{MVP})$ 光線と 3D 三角形平面の交点に基づく評価・逆伝播） |
+
+### Reverse-Z・Y-down・Top-Left・光線平面交点方式の組み合わせ例
+
+一般的な画像座標系（`y = 0` が画像上端）、Reverse-Z（$z$ が大きい方が手前）、`w < 0` 前方射影（例：`m[11] > 0` でカメラ前方の $c_w$ が負となる射影行列）、Top-Left Fill Rule、光線平面交点ベース微分を組み合わせる場合は以下のように `RasterizeOptions` を設定します。
+
+- `y_direction = YDirection::Down`
+- `depth_compare = DepthCompare::Greater`
+- `clip_w_mode = ClipWMode::MatrixSign`
+- `fill_rule = FillRule::TopLeft`（`edge_epsilon = 0.0f`）
+- `geometry_mode = GeometryMode::RayPlane`
+- `sample_offset_x = 0.5f, sample_offset_y = 0.5f`（必要に応じて `0.0f`）
+- `z_buffer_init = -1.0f`（任意）および `background_depth = 0.0f`（任意）
+
+## 複数カメラ・タイル配置（`Viewport`）
+
+`rasterize` / `interpolate` / `antialias` / `*_backward` および GPU 常駐 `*_gpu` / `d3d12::Optimizer::set_scene` には、`std::span<const Mat4> mvps` と互いに重ならない矩形列 `std::span<const Viewport> viewports` を受け取るオーバーロードが用意されています。
+
+- 各カメラ `cam` はキャンバス内の `Viewport{x, y, width, height}` にのみ描画・評価されます（境界をはみ出す投影や他タイルへの滲みは発生しません）。
+- 逆伝播（`rasterize_backward`, `interpolate_backward`, `antialias_backward`）では、全カメラからの勾配が同一の頂点バッファ `dL_d_positions`・属性バッファ `dL_d_vtx_attr` へ加算（`+=`）合算されます。
+- `dL_d_clip_w` のみカメラごとに長さが `num_cameras * num_vertices`（カメラ `cam` が `[cam * V .. (cam + 1) * V)`）となります。
+- Python / `barygrad.torch` では `mvp` に `(N, 4, 4)` 配列と `viewports=[Viewport(...), ...]` をそのまま渡せます。
+
+## シルエット勾配（`AntialiasMode::EdgeGradPassthrough`）
+
+`antialias` / `antialias_backward` に `AntialiasMode` を指定できます。
+
+- `AntialiasMode::AnalyticalBlend`（既定）: 順伝播で境界画素を解析ブレンドし、逆伝播で境界と画像の両方に勾配を流します。
+- `AntialiasMode::EdgeGradPassthrough`: 順伝播は入力画像（例：`extract_silhouette` / `barygrad.torch.silhouette` による正確な `0.0f / 1.0f` マスク）を変更せずそのまま通し、逆伝播では隣接画素 `tri_id` が異なるシルエット境界のみについてオーバーハング勾配および 2 三角形交差辺勾配を頂点座標へ流します（同じ `0/1` 値を持つ内部共有辺では勾配 `0`）。
 
 ## 三角形の巻き方向とカリング
 

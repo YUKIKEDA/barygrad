@@ -1,4 +1,4 @@
-// interpolate_fwd.hlsl — Perspective-correct arbitrary-channel vertex attribute interpolation
+// interpolate_fwd.hlsl — Perspective-correct or 3D RayPlane vertex attribute interpolation
 #include "common.hlsli"
 
 cbuffer Constants : register(b0)
@@ -9,7 +9,9 @@ cbuffer Constants : register(b0)
   float background_value;
   uint num_vertices;
   uint num_triangles;
-  uint2 _pad;
+  uint raster_flags;
+  uint _pad;
+  uint4 viewport; // x, y, width, height
 };
 
 StructuredBuffer<float> positions : register(t0);
@@ -27,8 +29,11 @@ float clip_w_of(uint vi)
 [numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
 {
-  uint pi = dtid.x;
-  uint pj = dtid.y;
+  if (dtid.x >= viewport.z || dtid.y >= viewport.w)
+    return;
+
+  uint pi = viewport.x + dtid.x;
+  uint pj = viewport.y + dtid.y;
   if (pi >= resolution.x || pj >= resolution.y)
     return;
 
@@ -58,10 +63,25 @@ void main(uint3 dtid : SV_DispatchThreadID)
   float v = gp.v;
   float b0 = 1.0f - u - v;
 
-  float w0 = clip_w_of(i0);
-  float w1 = clip_w_of(i1);
-  float w2 = clip_w_of(i2);
-  float w_interp = 1.0f / (b0 / w0 + u / w1 + v / w2);
+  float tw0 = b0, tw1 = u, tw2 = v;
+  if ((raster_flags & kRasterFlagRayPlane) == 0u)
+  {
+    float cw0 = clip_w_of(i0);
+    float cw1 = clip_w_of(i1);
+    float cw2 = clip_w_of(i2);
+    if (abs(cw0) <= 1e-12f || abs(cw1) <= 1e-12f || abs(cw2) <= 1e-12f)
+      return;
+    float rw0 = b0 / cw0;
+    float rw1 = u / cw1;
+    float rw2 = v / cw2;
+    float denom = rw0 + rw1 + rw2;
+    if (abs(denom) <= 1e-20f)
+      return;
+    float w_interp = 1.0f / denom;
+    tw0 = rw0 * w_interp;
+    tw1 = rw1 * w_interp;
+    tw2 = rw2 * w_interp;
+  }
 
   uint base0 = i0 * num_channels;
   uint base1 = i1 * num_channels;
@@ -72,6 +92,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float A0 = vtx_attr[base0 + c];
     float A1 = vtx_attr[base1 + c];
     float A2 = vtx_attr[base2 + c];
-    out_image[out_base + c] = (b0 * A0 / w0 + u * A1 / w1 + v * A2 / w2) * w_interp;
+    out_image[out_base + c] = tw0 * A0 + tw1 * A1 + tw2 * A2;
   }
 }

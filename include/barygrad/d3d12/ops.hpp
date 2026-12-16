@@ -35,6 +35,16 @@ namespace barygrad::d3d12
         GeometryBuffer &out_geom,
         const RasterizeOptions &opts = {});
 
+    /// @brief GPU 上で複数カメラ（タイル分割ビューポート群）を一枚のジオメトリバッファへラスタライズする。
+    [[nodiscard]] Result<void> rasterize(
+        Context &ctx,
+        const MeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        Resolution canvas_res,
+        GeometryBuffer &out_geom,
+        const RasterizeOptions &opts = {});
+
     /// @brief GPU 上で頂点属性（任意チャンネル数 `C`）を透視補正補間する。
     /// @param[in,out] ctx 有効な D3D12 コンテキスト。
     /// @param[in] mesh 入力三角形メッシュビュー。
@@ -48,6 +58,17 @@ namespace barygrad::d3d12
         Context &ctx,
         const MeshView &mesh,
         const Mat4 &mvp,
+        const GeometryBuffer &geom,
+        VertexAttrView vtx_attr,
+        ImageBuffer &out_image,
+        float background_value = 0.0f);
+
+    /// @brief GPU 上で複数カメラのタイル領域ごとに頂点属性を補間する。
+    [[nodiscard]] Result<void> interpolate(
+        Context &ctx,
+        const MeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
         const GeometryBuffer &geom,
         VertexAttrView vtx_attr,
         ImageBuffer &out_image,
@@ -83,7 +104,19 @@ namespace barygrad::d3d12
         const Mat4 &mvp,
         const GeometryBuffer &geom,
         const ImageBuffer &image,
-        ImageBuffer &out_aa);
+        ImageBuffer &out_aa,
+        AntialiasMode mode = AntialiasMode::AnalyticalBlend);
+
+    /// @brief GPU 上で複数カメラのタイル領域ごとにシルエットアンチエイリアス（またはパススルー）を実行する。
+    [[nodiscard]] Result<void> antialias(
+        Context &ctx,
+        const MeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        const GeometryBuffer &geom,
+        const ImageBuffer &image,
+        ImageBuffer &out_aa,
+        AntialiasMode mode = AntialiasMode::AnalyticalBlend);
 
     // ── 2. コアプリミティブ（逆伝播） ──────────────────────────────────────────
 
@@ -103,6 +136,16 @@ namespace barygrad::d3d12
         const RasterizeBackwardInput &grad_in,
         std::span<float> dL_d_positions);
 
+    /// @brief GPU 上で複数カメラの勾配を同一メッシュの頂点座標勾配へ加算逆伝播する。
+    [[nodiscard]] Result<void> rasterize_backward(
+        Context &ctx,
+        const MeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        const GeometryBuffer &geom,
+        const RasterizeBackwardInput &grad_in,
+        std::span<float> dL_d_positions);
+
     /// @brief GPU 上で補間画像の勾配を頂点属性・重心座標・クリップ空間 `w` へ逆伝播する。
     /// @param[in,out] ctx 有効な D3D12 コンテキスト。
     /// @param[in] mesh 入力三角形メッシュビュー。
@@ -118,6 +161,19 @@ namespace barygrad::d3d12
         Context &ctx,
         const MeshView &mesh,
         const Mat4 &mvp,
+        const GeometryBuffer &geom,
+        VertexAttrView vtx_attr,
+        std::span<const float> dL_d_image,
+        VertexAttrGradView dL_d_vtx_attr,
+        std::span<float> dL_d_uv,
+        std::span<float> dL_d_clip_w = {});
+
+    /// @brief GPU 上で複数カメラの補間勾配を頂点属性・重心・クリップ空間 `w` へ逆伝播する。
+    [[nodiscard]] Result<void> interpolate_backward(
+        Context &ctx,
+        const MeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
         const GeometryBuffer &geom,
         VertexAttrView vtx_attr,
         std::span<const float> dL_d_image,
@@ -163,7 +219,21 @@ namespace barygrad::d3d12
         const ImageBuffer &image,
         std::span<const float> dL_d_aa,
         std::span<float> dL_d_image,
-        std::span<float> dL_d_positions);
+        std::span<float> dL_d_positions,
+        AntialiasMode mode = AntialiasMode::AnalyticalBlend);
+
+    /// @brief GPU 上で複数カメラのタイル領域ごとにシルエット勾配を逆伝播し `dL_d_positions` へ加算する。
+    [[nodiscard]] Result<void> antialias_backward(
+        Context &ctx,
+        const MeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        const GeometryBuffer &geom,
+        const ImageBuffer &image,
+        std::span<const float> dL_d_aa,
+        std::span<float> dL_d_image,
+        std::span<float> dL_d_positions,
+        AntialiasMode mode = AntialiasMode::AnalyticalBlend);
 
     // ── 3. pix2tri / pix2depth およびゼロ再ラスタライズ抽出 ────────────────────
 
@@ -183,6 +253,15 @@ namespace barygrad::d3d12
         ScalarBuffer<uint32_t> &out_tri_id,
         const RasterizeOptions &opts = {});
 
+    [[nodiscard]] Result<void> pix2tri(
+        Context &ctx,
+        const MeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        Resolution canvas_res,
+        ScalarBuffer<uint32_t> &out_tri_id,
+        const RasterizeOptions &opts = {});
+
     /// @brief GPU ラスタライズ結果からピクセルごとの NDC 深度マップを取得する。
     /// @param[in,out] ctx 有効な D3D12 コンテキスト。
     /// @param[in] mesh 入力三角形メッシュビュー。
@@ -196,6 +275,15 @@ namespace barygrad::d3d12
         const MeshView &mesh,
         const Mat4 &mvp,
         Resolution res,
+        ScalarBuffer<float> &out_depth,
+        const RasterizeOptions &opts = {});
+
+    [[nodiscard]] Result<void> pix2depth(
+        Context &ctx,
+        const MeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        Resolution canvas_res,
         ScalarBuffer<float> &out_depth,
         const RasterizeOptions &opts = {});
 
@@ -214,6 +302,18 @@ namespace barygrad::d3d12
     [[nodiscard]] Result<void> extract_depth(
         const GeometryBuffer &geom,
         ScalarBuffer<float> &out_depth);
+
+    /// @brief 既存のジオメトリバッファから再ラスタライズなしで 1 チャンネル二値シルエット画像を抽出する。
+    [[nodiscard]] Result<void> extract_silhouette(
+        const GeometryBuffer &geom,
+        ImageBuffer &out_silhouette,
+        float foreground_value = 1.0f,
+        float background_value = 0.0f);
+
+    /// @brief 既存のジオメトリバッファから再ラスタライズなしで二値シルエットスカラーマップを抽出する。
+    [[nodiscard]] Result<void> extract_silhouette(
+        const GeometryBuffer &geom,
+        ScalarBuffer<float> &out_silhouette);
 
     // ── 4. GPU 常駐・バッチ対応 API ─────────────────────────────────────────
 
@@ -244,6 +344,17 @@ namespace barygrad::d3d12
         DeviceBuffer *scratch_depth_id = nullptr,
         const RasterizeOptions &opts = {});
 
+    /// @brief GPU 常駐バッファで複数カメラ・複数ビューポートの 2-pass ラスタライズを実行する。
+    [[nodiscard]] Result<void> rasterize_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        Resolution canvas_res,
+        DeviceBuffer &out_geom,
+        DeviceBuffer *scratch_depth_id = nullptr,
+        const RasterizeOptions &opts = {});
+
     /// @brief GPU 常駐バッファで頂点属性の透視補正補間を実行する。
     [[nodiscard]] Result<void> interpolate_gpu(
         Context &ctx,
@@ -254,7 +365,22 @@ namespace barygrad::d3d12
         const DeviceBuffer &vtx_attr,
         int num_channels,
         DeviceBuffer &out_image,
-        float background_value = 0.0f);
+        float background_value = 0.0f,
+        const RasterizeOptions &opts = {});
+
+    /// @brief GPU 常駐バッファで複数カメラ・複数ビューポートの頂点属性補間を実行する。
+    [[nodiscard]] Result<void> interpolate_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        Resolution canvas_res,
+        const DeviceBuffer &geom,
+        const DeviceBuffer &vtx_attr,
+        int num_channels,
+        DeviceBuffer &out_image,
+        float background_value = 0.0f,
+        const RasterizeOptions &opts = {});
 
     /// @brief GPU 常駐バッファで 2D テクスチャサンプリングを実行する。
     [[nodiscard]] Result<void> texture_gpu(
@@ -277,7 +403,23 @@ namespace barygrad::d3d12
         const DeviceBuffer &geom,
         const DeviceBuffer &image,
         int num_channels,
-        DeviceBuffer &out_aa);
+        DeviceBuffer &out_aa,
+        AntialiasMode mode = AntialiasMode::AnalyticalBlend,
+        const RasterizeOptions &opts = {});
+
+    /// @brief GPU 常駐バッファで複数カメラ・複数ビューポートのシルエット・エッジ解析アンチエイリアスを実行する。
+    [[nodiscard]] Result<void> antialias_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        Resolution canvas_res,
+        const DeviceBuffer &geom,
+        const DeviceBuffer &image,
+        int num_channels,
+        DeviceBuffer &out_aa,
+        AntialiasMode mode = AntialiasMode::AnalyticalBlend,
+        const RasterizeOptions &opts = {});
 
     /// @brief GPU 常駐バッファで RGB + 深度 MSE 損失および勾配を計算する。
     [[nodiscard]] Result<void> loss_mse_gpu(
@@ -301,7 +443,20 @@ namespace barygrad::d3d12
         Resolution res,
         const DeviceBuffer &geom,
         const GpuRasterizeBackwardInput &grad_in,
-        DeviceBuffer &dL_d_positions);
+        DeviceBuffer &dL_d_positions,
+        const RasterizeOptions &opts = {});
+
+    /// @brief GPU 常駐バッファで複数カメラ・複数ビューポートのラスタライズ逆伝播を実行する。
+    [[nodiscard]] Result<void> rasterize_backward_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        Resolution canvas_res,
+        const DeviceBuffer &geom,
+        const GpuRasterizeBackwardInput &grad_in,
+        DeviceBuffer &dL_d_positions,
+        const RasterizeOptions &opts = {});
 
     /// @brief GPU 常駐バッファで補間逆伝播を実行する。
     [[nodiscard]] Result<void> interpolate_backward_gpu(
@@ -315,7 +470,24 @@ namespace barygrad::d3d12
         const DeviceBuffer &dL_d_image,
         DeviceBuffer *dL_d_vtx_attr,
         DeviceBuffer &dL_d_uv,
-        DeviceBuffer *dL_d_clip_w = nullptr);
+        DeviceBuffer *dL_d_clip_w = nullptr,
+        const RasterizeOptions &opts = {});
+
+    /// @brief GPU 常駐バッファで複数カメラ・複数ビューポートの補間逆伝播を実行する。
+    [[nodiscard]] Result<void> interpolate_backward_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        Resolution canvas_res,
+        const DeviceBuffer &geom,
+        const DeviceBuffer &vtx_attr,
+        int num_channels,
+        const DeviceBuffer &dL_d_image,
+        DeviceBuffer *dL_d_vtx_attr,
+        DeviceBuffer &dL_d_uv,
+        DeviceBuffer *dL_d_clip_w = nullptr,
+        const RasterizeOptions &opts = {});
 
     /// @brief GPU 常駐バッファでテクスチャサンプリング逆伝播を実行する。
     [[nodiscard]] Result<void> texture_backward_gpu(
@@ -342,7 +514,34 @@ namespace barygrad::d3d12
         int num_channels,
         const DeviceBuffer &dL_d_aa,
         DeviceBuffer &dL_d_image,
-        DeviceBuffer &dL_d_positions);
+        DeviceBuffer &dL_d_positions,
+        AntialiasMode mode = AntialiasMode::AnalyticalBlend,
+        const RasterizeOptions &opts = {});
+
+    /// @brief GPU 常駐バッファで複数カメラ・複数ビューポートのアンチエイリアス逆伝播を実行する。
+    [[nodiscard]] Result<void> antialias_backward_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        Resolution canvas_res,
+        const DeviceBuffer &geom,
+        const DeviceBuffer &image,
+        int num_channels,
+        const DeviceBuffer &dL_d_aa,
+        DeviceBuffer &dL_d_image,
+        DeviceBuffer &dL_d_positions,
+        AntialiasMode mode = AntialiasMode::AnalyticalBlend,
+        const RasterizeOptions &opts = {});
+
+    /// @brief GPU 常駐ジオメトリバッファから二値シルエット画像バッファを抽出する。
+    [[nodiscard]] Result<void> extract_silhouette_gpu(
+        Context &ctx,
+        Resolution res,
+        const DeviceBuffer &geom,
+        DeviceBuffer &out_silhouette,
+        float foreground_value = 1.0f,
+        float background_value = 0.0f);
 
     /// @brief GPU 常駐バッファ上のパラメータを Adam で 1 ステップ更新する。
     [[nodiscard]] Result<void> adam_step_gpu(

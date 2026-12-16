@@ -33,6 +33,15 @@ namespace barygrad::cpu
         GeometryBuffer &out_geom,
         const RasterizeOptions &opts = {});
 
+    /// @brief 複数カメラ行列とタイル状ビューポート矩形へ 1 枚のジオメトリバッファとして一括ラスタライズする。
+    [[nodiscard]] Result<void> rasterize(
+        const MeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        Resolution canvas_res,
+        GeometryBuffer &out_geom,
+        const RasterizeOptions &opts = {});
+
     /// @brief 頂点属性（任意チャンネル数 `C`）を透視補正（`1/w`）補間する。
     /// @details 背景ピクセル（`tri_id == 0`）には `background_value` が書き込まれる。
     /// @param[in] mesh 入力三角形メッシュビュー。
@@ -45,6 +54,16 @@ namespace barygrad::cpu
     [[nodiscard]] Result<void> interpolate(
         const MeshView &mesh,
         const Mat4 &mvp,
+        const GeometryBuffer &geom,
+        VertexAttrView vtx_attr,
+        ImageBuffer &out_image,
+        float background_value = 0.0f);
+
+    /// @brief 複数カメラのジオメトリバッファに対して頂点属性を透視補正補間する。
+    [[nodiscard]] Result<void> interpolate(
+        const MeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
         const GeometryBuffer &geom,
         VertexAttrView vtx_attr,
         ImageBuffer &out_image,
@@ -79,7 +98,18 @@ namespace barygrad::cpu
         const Mat4 &mvp,
         const GeometryBuffer &geom,
         const ImageBuffer &image,
-        ImageBuffer &out_aa);
+        ImageBuffer &out_aa,
+        AntialiasMode mode = AntialiasMode::AnalyticalBlend);
+
+    /// @brief 複数カメラのタイル領域ごとにシルエット処理（AnalyticalBlend または EdgeGradPassthrough）を適用する。
+    [[nodiscard]] Result<void> antialias(
+        const MeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        const GeometryBuffer &geom,
+        const ImageBuffer &image,
+        ImageBuffer &out_aa,
+        AntialiasMode mode = AntialiasMode::AnalyticalBlend);
 
     // ── 2. コアプリミティブ（逆伝播） ──────────────────────────────────────────
 
@@ -98,6 +128,15 @@ namespace barygrad::cpu
         const RasterizeBackwardInput &grad_in,
         std::span<float> dL_d_positions);
 
+    /// @brief 複数カメラの勾配を同一メッシュの頂点座標勾配へ加算逆伝播する。
+    [[nodiscard]] Result<void> rasterize_backward(
+        const MeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        const GeometryBuffer &geom,
+        const RasterizeBackwardInput &grad_in,
+        std::span<float> dL_d_positions);
+
     /// @brief 補間画像に対する勾配を頂点属性・重心座標 `(u, v)`・クリップ空間 `w` へ逆伝播する。
     /// @details すべての出力スパンは加算（accumulate）更新される。不要な出力には空スパンを渡せる。
     /// @param[in] mesh 入力三角形メッシュビュー。
@@ -112,6 +151,18 @@ namespace barygrad::cpu
     [[nodiscard]] Result<void> interpolate_backward(
         const MeshView &mesh,
         const Mat4 &mvp,
+        const GeometryBuffer &geom,
+        VertexAttrView vtx_attr,
+        std::span<const float> dL_d_image,
+        VertexAttrGradView dL_d_vtx_attr,
+        std::span<float> dL_d_uv,
+        std::span<float> dL_d_clip_w = {});
+
+    /// @brief 複数カメラの補間勾配を頂点属性・重心・クリップ空間 `w` へ逆伝播する。
+    [[nodiscard]] Result<void> interpolate_backward(
+        const MeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
         const GeometryBuffer &geom,
         VertexAttrView vtx_attr,
         std::span<const float> dL_d_image,
@@ -155,7 +206,20 @@ namespace barygrad::cpu
         const ImageBuffer &image,
         std::span<const float> dL_d_aa,
         std::span<float> dL_d_image,
-        std::span<float> dL_d_positions);
+        std::span<float> dL_d_positions,
+        AntialiasMode mode = AntialiasMode::AnalyticalBlend);
+
+    /// @brief 複数カメラのタイル領域ごとにシルエット勾配を逆伝播し `dL_d_positions` へ加算する。
+    [[nodiscard]] Result<void> antialias_backward(
+        const MeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        const GeometryBuffer &geom,
+        const ImageBuffer &image,
+        std::span<const float> dL_d_aa,
+        std::span<float> dL_d_image,
+        std::span<float> dL_d_positions,
+        AntialiasMode mode = AntialiasMode::AnalyticalBlend);
 
     // ── 3. pix2tri / pix2depth およびゼロ再ラスタライズ抽出 ────────────────────
 
@@ -173,13 +237,15 @@ namespace barygrad::cpu
         ScalarBuffer<uint32_t> &out_tri_id,
         const RasterizeOptions &opts = {});
 
-    /// @brief 各ピクセルの NDC 深度マップ（背景は `opts.clear_depth`）を直接計算する。
-    /// @param[in] mesh 入力三角形メッシュビュー。
-    /// @param[in] mvp 列優先 4x4 モデルビュー射影行列。
-    /// @param[in] res 出力解像度。
-    /// @param[out] out_depth 出力深度バッファ。
-    /// @param[in] opts ラスタライズ設定。
-    /// @return 成功時は空の値、引数不正時は `barygrad::Error`。
+    [[nodiscard]] Result<void> pix2tri(
+        const MeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        Resolution canvas_res,
+        ScalarBuffer<uint32_t> &out_tri_id,
+        const RasterizeOptions &opts = {});
+
+    /// @brief 各ピクセルの NDC 深度マップ（背景は `opts.effective_background_depth()`）を直接計算する。
     [[nodiscard]] Result<void> pix2depth(
         const MeshView &mesh,
         const Mat4 &mvp,
@@ -187,20 +253,29 @@ namespace barygrad::cpu
         ScalarBuffer<float> &out_depth,
         const RasterizeOptions &opts = {});
 
+    [[nodiscard]] Result<void> pix2depth(
+        const MeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        Resolution canvas_res,
+        ScalarBuffer<float> &out_depth,
+        const RasterizeOptions &opts = {});
+
     /// @brief 既存のジオメトリバッファから再ラスタライズなしで三角形 ID マップを抽出する。
-    /// @param[in] geom 入力ジオメトリバッファ。
-    /// @param[out] out_tri_id 出力三角形 ID バッファ。
-    /// @return 成功時は空の値、バッファ不整合時は `barygrad::Error`。
     [[nodiscard]] Result<void> extract_tri_id(
         const GeometryBuffer &geom,
         ScalarBuffer<uint32_t> &out_tri_id);
 
-    /// @brief 既存のジオメトリバッファから再ラスタライズなしで NDC 深度マップを抽出する。
-    /// @param[in] geom 入力ジオメトリバッファ。
-    /// @param[out] out_depth 出力深度バッファ。
-    /// @return 成功時は空の値、バッファ不整合時は `barygrad::Error`。
+    /// @brief 既存のジオメトリバッファから再ラスタライズなしで深度マップを抽出する。
     [[nodiscard]] Result<void> extract_depth(
         const GeometryBuffer &geom,
         ScalarBuffer<float> &out_depth);
+
+    /// @brief 既存のジオメトリバッファから再ラスタライズなしで 1 チャンネル二値シルエット画像を抽出する。
+    [[nodiscard]] Result<void> extract_silhouette(
+        const GeometryBuffer &geom,
+        ImageBuffer &out_silhouette,
+        float foreground_value = 1.0f,
+        float background_value = 0.0f);
 
 } // namespace barygrad::cpu

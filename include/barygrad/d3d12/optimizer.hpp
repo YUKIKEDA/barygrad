@@ -54,6 +54,9 @@ namespace barygrad::d3d12
         /// @param[in] opts Adam ハイパーパラメータ。
         void set_adam_options(const AdamOptions &opts) noexcept;
 
+        /// @brief シルエット境界勾配の計算モード（`AnalyticalBlend` / `EdgeGradPassthrough`）を設定する。
+        void set_antialias_mode(AntialiasMode mode) noexcept;
+
         /// @brief Adam の 1 次・2 次モーメントバッファおよびステップカウンタを 0 にリセットする。
         /// @return 成功時は空の値、失敗時は `barygrad::Error`。
         [[nodiscard]] Result<void> reset_state();
@@ -68,6 +71,14 @@ namespace barygrad::d3d12
             const MeshView &mesh,
             VertexAttrView vtx_attr,
             const Mat4 &mvp,
+            const RasterizeOptions &opts = {});
+
+        /// @brief 複数カメラ・複数ビューポートで最適化する初期シーンを GPU バッファへ転送する。
+        [[nodiscard]] Result<void> set_scene(
+            const MeshView &mesh,
+            VertexAttrView vtx_attr,
+            std::span<const Mat4> mvps,
+            std::span<const Viewport> viewports,
             const RasterizeOptions &opts = {});
 
         /// @brief 教師データとなるターゲット画像を GPU へ転送する。

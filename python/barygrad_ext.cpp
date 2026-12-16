@@ -63,18 +63,42 @@ namespace
         return barygrad::Resolution{w, h};
     }
 
-    barygrad::Mat4 to_mat4(const FloatArrayC &arr)
+    std::vector<barygrad::Mat4> parse_mvps(const FloatArrayC &arr, bool &out_is_single)
     {
-        if (arr.size() != 16)
-            throw nb::value_error("mvp must be a float32 array with 16 elements (shape (4, 4) or (16,))");
-        if (!((arr.ndim() == 2 && arr.shape(0) == 4 && arr.shape(1) == 4) ||
-              (arr.ndim() == 1 && arr.shape(0) == 16)))
+        if ((arr.ndim() == 2 && arr.shape(0) == 4 && arr.shape(1) == 4) ||
+            (arr.ndim() == 1 && arr.shape(0) == 16))
         {
-            throw nb::value_error("mvp must have shape (4, 4) or (16,)");
+            out_is_single = true;
+            barygrad::Mat4 m{};
+            std::memcpy(m.data(), arr.data(), 16 * sizeof(float));
+            return {m};
         }
-        barygrad::Mat4 m{};
-        std::memcpy(m.data(), arr.data(), 16 * sizeof(float));
-        return m;
+        if (arr.ndim() == 3 && arr.shape(0) >= 1 && arr.shape(1) == 4 && arr.shape(2) == 4)
+        {
+            out_is_single = false;
+            const std::size_t n = static_cast<std::size_t>(arr.shape(0));
+            std::vector<barygrad::Mat4> mvps(n);
+            for (std::size_t i = 0; i < n; ++i)
+                std::memcpy(mvps[i].data(), arr.data() + i * 16, 16 * sizeof(float));
+            return mvps;
+        }
+        throw nb::value_error("mvp must have shape (4, 4), (16,), or (N, 4, 4)");
+    }
+
+    std::vector<barygrad::Viewport> resolve_viewports(
+        const std::vector<barygrad::Mat4> &mvps,
+        bool is_single_mvp,
+        const std::optional<std::vector<barygrad::Viewport>> &vps_opt,
+        barygrad::Resolution res,
+        const barygrad::GeometryBuffer *geom = nullptr)
+    {
+        if (vps_opt.has_value())
+            return *vps_opt;
+        if (geom != nullptr && !geom->viewports.empty())
+            return geom->viewports;
+        if (is_single_mvp && mvps.size() == 1)
+            return {barygrad::Viewport{0, 0, res.width, res.height}};
+        throw nb::value_error("viewports must be specified for multi-camera MVP batches");
     }
 
     barygrad::MeshView to_mesh_view(const FloatArrayC &positions, const Uint32ArrayC &indices)
@@ -204,18 +228,24 @@ namespace
     struct PyD3D12Optimizer
     {
         barygrad::d3d12::Optimizer opt;
+        barygrad::Resolution res{};
         std::size_t num_vertices = 0;
 
         static PyD3D12Optimizer create(barygrad::d3d12::Context &ctx, const ResolutionArg &res_arg, int attr_channels)
         {
             const auto res = to_resolution(res_arg);
             auto opt_res = barygrad::d3d12::Optimizer::create(ctx, res, attr_channels);
-            return PyD3D12Optimizer{unwrap_result(std::move(opt_res)), 0};
+            return PyD3D12Optimizer{unwrap_result(std::move(opt_res)), res, 0};
         }
 
         void set_adam_options(const barygrad::AdamOptions &opts) noexcept
         {
             opt.set_adam_options(opts);
+        }
+
+        void set_antialias_mode(barygrad::AntialiasMode mode) noexcept
+        {
+            opt.set_antialias_mode(mode);
         }
 
         void reset_state()
@@ -228,14 +258,17 @@ namespace
             const Uint32ArrayC &indices,
             const FloatArrayC &vtx_attr,
             const FloatArrayC &mvp_arr,
-            const barygrad::RasterizeOptions &opts)
+            const barygrad::RasterizeOptions &opts,
+            const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
         {
             const auto mesh = to_mesh_view(positions, indices);
             const auto attr = to_vtx_attr_view(vtx_attr);
-            const auto mvp = to_mat4(mvp_arr);
+            bool is_single = false;
+            const auto mvps = parse_mvps(mvp_arr, is_single);
+            const auto vps = resolve_viewports(mvps, is_single, viewports_opt, res);
             {
                 nb::gil_scoped_release release;
-                unwrap_result(opt.set_scene(mesh, attr, mvp, opts));
+                unwrap_result(opt.set_scene(mesh, attr, mvps, vps, opts));
             }
             num_vertices = mesh.num_vertices();
         }
@@ -306,6 +339,35 @@ NB_MODULE(_barygrad, m)
         .value("WRAP", barygrad::TextureBoundaryMode::Wrap)
         .value("ZERO", barygrad::TextureBoundaryMode::Zero);
 
+    nb::enum_<barygrad::YDirection>(m, "YDirection")
+        .value("UP", barygrad::YDirection::Up)
+        .value("DOWN", barygrad::YDirection::Down);
+
+    nb::enum_<barygrad::DepthCompare>(m, "DepthCompare")
+        .value("LESS", barygrad::DepthCompare::Less)
+        .value("GREATER", barygrad::DepthCompare::Greater);
+
+    nb::enum_<barygrad::DepthMapping>(m, "DepthMapping")
+        .value("NDC", barygrad::DepthMapping::Ndc)
+        .value("ZERO_TO_ONE", barygrad::DepthMapping::ZeroToOne);
+
+    nb::enum_<barygrad::FillRule>(m, "FillRule")
+        .value("EDGE_EPSILON", barygrad::FillRule::EdgeEpsilon)
+        .value("TOP_LEFT", barygrad::FillRule::TopLeft);
+
+    nb::enum_<barygrad::ClipWMode>(m, "ClipWMode")
+        .value("POSITIVE", barygrad::ClipWMode::Positive)
+        .value("NEGATIVE", barygrad::ClipWMode::Negative)
+        .value("MATRIX_SIGN", barygrad::ClipWMode::MatrixSign);
+
+    nb::enum_<barygrad::GeometryMode>(m, "GeometryMode")
+        .value("SCREEN_BARYCENTRIC", barygrad::GeometryMode::ScreenBarycentric)
+        .value("RAY_PLANE", barygrad::GeometryMode::RayPlane);
+
+    nb::enum_<barygrad::AntialiasMode>(m, "AntialiasMode")
+        .value("ANALYTICAL_BLEND", barygrad::AntialiasMode::AnalyticalBlend)
+        .value("EDGE_GRAD_PASSTHROUGH", barygrad::AntialiasMode::EdgeGradPassthrough);
+
     // ── Core types & options ─────────────────────────────────────────────────
     nb::class_<barygrad::Resolution>(m, "Resolution")
         .def(nb::init<int, int>(), "width"_a = 0, "height"_a = 0)
@@ -316,6 +378,18 @@ NB_MODULE(_barygrad, m)
         .def("__repr__", [](const barygrad::Resolution &r)
              { return "Resolution(width=" + std::to_string(r.width) + ", height=" + std::to_string(r.height) + ")"; });
 
+    nb::class_<barygrad::Viewport>(m, "Viewport")
+        .def(nb::init<int, int, int, int>(), "x"_a = 0, "y"_a = 0, "width"_a = 0, "height"_a = 0)
+        .def_rw("x", &barygrad::Viewport::x)
+        .def_rw("y", &barygrad::Viewport::y)
+        .def_rw("width", &barygrad::Viewport::width)
+        .def_rw("height", &barygrad::Viewport::height)
+        .def("__eq__", [](const barygrad::Viewport &a, const barygrad::Viewport &b)
+             { return a == b; })
+        .def("__repr__", [](const barygrad::Viewport &v)
+             { return "Viewport(x=" + std::to_string(v.x) + ", y=" + std::to_string(v.y) +
+                      ", width=" + std::to_string(v.width) + ", height=" + std::to_string(v.height) + ")"; });
+
     nb::class_<barygrad::RasterizeOptions>(m, "RasterizeOptions")
         .def(nb::init<>())
         .def("__init__", [](barygrad::RasterizeOptions *self,
@@ -325,23 +399,60 @@ NB_MODULE(_barygrad, m)
                             float min_depth,
                             float max_depth,
                             bool clip_near_plane,
-                            float near_w_epsilon)
+                            float near_w_epsilon,
+                            barygrad::YDirection y_direction,
+                            barygrad::DepthCompare depth_compare,
+                            barygrad::DepthMapping depth_mapping,
+                            bool clip_depth_range,
+                            std::optional<float> z_buffer_init,
+                            std::optional<float> background_depth,
+                            float sample_offset_x,
+                            float sample_offset_y,
+                            barygrad::FillRule fill_rule,
+                            barygrad::ClipWMode clip_w_mode,
+                            barygrad::GeometryMode geometry_mode)
              { new (self) barygrad::RasterizeOptions{
-                   cull_mode, clear_depth, edge_epsilon, min_depth, max_depth, clip_near_plane, near_w_epsilon}; },
+                   cull_mode, clear_depth, edge_epsilon, min_depth, max_depth,
+                   clip_near_plane, near_w_epsilon, y_direction, depth_compare,
+                   depth_mapping, clip_depth_range, z_buffer_init, background_depth,
+                   sample_offset_x, sample_offset_y, fill_rule, clip_w_mode, geometry_mode}; },
              "cull_mode"_a = barygrad::CullMode::None,
              "clear_depth"_a = 1.0f,
              "edge_epsilon"_a = 1e-6f,
              "min_depth"_a = -1.0f,
              "max_depth"_a = 1.0f,
              "clip_near_plane"_a = false,
-             "near_w_epsilon"_a = 1e-4f)
+             "near_w_epsilon"_a = 1e-4f,
+             "y_direction"_a = barygrad::YDirection::Up,
+             "depth_compare"_a = barygrad::DepthCompare::Less,
+             "depth_mapping"_a = barygrad::DepthMapping::Ndc,
+             "clip_depth_range"_a = true,
+             "z_buffer_init"_a = nb::none(),
+             "background_depth"_a = nb::none(),
+             "sample_offset_x"_a = 0.5f,
+             "sample_offset_y"_a = 0.5f,
+             "fill_rule"_a = barygrad::FillRule::EdgeEpsilon,
+             "clip_w_mode"_a = barygrad::ClipWMode::Positive,
+             "geometry_mode"_a = barygrad::GeometryMode::ScreenBarycentric)
         .def_rw("cull_mode", &barygrad::RasterizeOptions::cull_mode)
         .def_rw("clear_depth", &barygrad::RasterizeOptions::clear_depth)
         .def_rw("edge_epsilon", &barygrad::RasterizeOptions::edge_epsilon)
         .def_rw("min_depth", &barygrad::RasterizeOptions::min_depth)
         .def_rw("max_depth", &barygrad::RasterizeOptions::max_depth)
         .def_rw("clip_near_plane", &barygrad::RasterizeOptions::clip_near_plane)
-        .def_rw("near_w_epsilon", &barygrad::RasterizeOptions::near_w_epsilon);
+        .def_rw("near_w_epsilon", &barygrad::RasterizeOptions::near_w_epsilon)
+        .def_rw("y_direction", &barygrad::RasterizeOptions::y_direction)
+        .def_rw("depth_compare", &barygrad::RasterizeOptions::depth_compare)
+        .def_rw("depth_mapping", &barygrad::RasterizeOptions::depth_mapping)
+        .def_rw("clip_depth_range", &barygrad::RasterizeOptions::clip_depth_range)
+        .def_rw("z_buffer_init", &barygrad::RasterizeOptions::z_buffer_init)
+        .def_rw("background_depth", &barygrad::RasterizeOptions::background_depth)
+        .def_rw("sample_offset_x", &barygrad::RasterizeOptions::sample_offset_x)
+        .def_rw("sample_offset_y", &barygrad::RasterizeOptions::sample_offset_y)
+        .def_rw("fill_rule", &barygrad::RasterizeOptions::fill_rule)
+        .def_rw("clip_w_mode", &barygrad::RasterizeOptions::clip_w_mode)
+        .def_rw("geometry_mode", &barygrad::RasterizeOptions::geometry_mode)
+        .def("effective_background_depth", &barygrad::RasterizeOptions::effective_background_depth);
 
     nb::class_<barygrad::TextureOptions>(m, "TextureOptions")
         .def(nb::init<>())
@@ -403,6 +514,17 @@ NB_MODULE(_barygrad, m)
                  unwrap_result(barygrad::cpu::extract_tri_id(g, out));
                  return scalar_to_numpy(std::move(out));
              })
+        .def("silhouette", [](const barygrad::GeometryBuffer &g, float foreground_value, float background_value)
+             {
+                 barygrad::ImageBuffer img;
+                 unwrap_result(barygrad::cpu::extract_silhouette(g, img, foreground_value, background_value));
+                 const auto h = static_cast<std::size_t>(img.resolution.height);
+                 const auto w = static_cast<std::size_t>(img.resolution.width);
+                 return make_numpy_array(std::move(img.data), {h, w});
+             },
+             "foreground_value"_a = 1.0f, "background_value"_a = 0.0f)
+        .def_rw("options", &barygrad::GeometryBuffer::options)
+        .def_rw("viewports", &barygrad::GeometryBuffer::viewports)
         .def("__repr__", [](const barygrad::GeometryBuffer &g)
              { return "GeometryBuffer(width=" + std::to_string(g.resolution.width) +
                       ", height=" + std::to_string(g.resolution.height) + ")"; });
@@ -435,33 +557,37 @@ NB_MODULE(_barygrad, m)
     // ── CPU backend submodule ────────────────────────────────────────────────
     auto cpu = m.def_submodule("cpu", "CPU differentiable rasterization backend");
 
-    cpu.def("rasterize", [](const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::RasterizeOptions &opts)
+    cpu.def("rasterize", [](const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::RasterizeOptions &opts, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
             {
                 const auto mesh = to_mesh_view(positions, indices);
-                const auto mvp = to_mat4(mvp_arr);
+                bool is_single = false;
+                const auto mvps = parse_mvps(mvp_arr, is_single);
                 const auto res = to_resolution(res_arg);
+                const auto vps = resolve_viewports(mvps, is_single, viewports_opt, res);
                 barygrad::GeometryBuffer out;
                 {
                     nb::gil_scoped_release release;
-                    unwrap_result(barygrad::cpu::rasterize(mesh, mvp, res, out, opts));
+                    unwrap_result(barygrad::cpu::rasterize(mesh, mvps, vps, res, out, opts));
                 }
                 return out;
             },
-            "positions"_a, "indices"_a, "mvp"_a, "resolution"_a, "opts"_a = barygrad::RasterizeOptions{});
+            "positions"_a, "indices"_a, "mvp"_a, "resolution"_a, "opts"_a = barygrad::RasterizeOptions{}, "viewports"_a = nb::none());
 
-    cpu.def("interpolate", [](const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const barygrad::GeometryBuffer &geom, const FloatArrayC &vtx_attr, float background_value)
+    cpu.def("interpolate", [](const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const barygrad::GeometryBuffer &geom, const FloatArrayC &vtx_attr, float background_value, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
             {
                 const auto mesh = to_mesh_view(positions, indices);
-                const auto mvp = to_mat4(mvp_arr);
+                bool is_single = false;
+                const auto mvps = parse_mvps(mvp_arr, is_single);
+                const auto vps = resolve_viewports(mvps, is_single, viewports_opt, geom.resolution, &geom);
                 const auto attr = to_vtx_attr_view(vtx_attr);
                 barygrad::ImageBuffer out;
                 {
                     nb::gil_scoped_release release;
-                    unwrap_result(barygrad::cpu::interpolate(mesh, mvp, geom, attr, out, background_value));
+                    unwrap_result(barygrad::cpu::interpolate(mesh, mvps, vps, geom, attr, out, background_value));
                 }
                 return image_to_numpy(std::move(out));
             },
-            "positions"_a, "indices"_a, "mvp"_a, "geom"_a, "vtx_attr"_a, "background_value"_a = 0.0f);
+            "positions"_a, "indices"_a, "mvp"_a, "geom"_a, "vtx_attr"_a, "background_value"_a = 0.0f, "viewports"_a = nb::none());
 
     cpu.def("texture", [](const FloatArrayC &tex_arr, const FloatArrayC &uv_img_arr, const barygrad::GeometryBuffer &geom, const barygrad::TextureOptions &opts)
             {
@@ -476,24 +602,29 @@ NB_MODULE(_barygrad, m)
             },
             "tex"_a, "uv_image"_a, "geom"_a, "opts"_a = barygrad::TextureOptions{});
 
-    cpu.def("antialias", [](const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const barygrad::GeometryBuffer &geom, const FloatArrayC &img_arr)
+    cpu.def("antialias", [](const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const barygrad::GeometryBuffer &geom, const FloatArrayC &img_arr, barygrad::AntialiasMode mode, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
             {
                 const auto mesh = to_mesh_view(positions, indices);
-                const auto mvp = to_mat4(mvp_arr);
+                bool is_single = false;
+                const auto mvps = parse_mvps(mvp_arr, is_single);
+                const auto vps = resolve_viewports(mvps, is_single, viewports_opt, geom.resolution, &geom);
                 const auto img = to_image_buffer(img_arr, "image");
                 barygrad::ImageBuffer out;
                 {
                     nb::gil_scoped_release release;
-                    unwrap_result(barygrad::cpu::antialias(mesh, mvp, geom, img, out));
+                    unwrap_result(barygrad::cpu::antialias(mesh, mvps, vps, geom, img, out, mode));
                 }
                 return image_to_numpy(std::move(out));
             },
-            "positions"_a, "indices"_a, "mvp"_a, "geom"_a, "image"_a);
+            "positions"_a, "indices"_a, "mvp"_a, "geom"_a, "image"_a,
+            "mode"_a = barygrad::AntialiasMode::AnalyticalBlend, "viewports"_a = nb::none());
 
-    cpu.def("rasterize_backward", [](const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const barygrad::GeometryBuffer &geom, const std::optional<FloatArrayC> &dL_d_uv, const std::optional<FloatArrayC> &dL_d_depth, const std::optional<FloatArrayC> &dL_d_clip_w)
+    cpu.def("rasterize_backward", [](const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const barygrad::GeometryBuffer &geom, const std::optional<FloatArrayC> &dL_d_uv, const std::optional<FloatArrayC> &dL_d_depth, const std::optional<FloatArrayC> &dL_d_clip_w, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
             {
                 const auto mesh = to_mesh_view(positions, indices);
-                const auto mvp = to_mat4(mvp_arr);
+                bool is_single = false;
+                const auto mvps = parse_mvps(mvp_arr, is_single);
+                const auto vps = resolve_viewports(mvps, is_single, viewports_opt, geom.resolution, &geom);
                 barygrad::RasterizeBackwardInput grad_in{};
                 if (dL_d_uv.has_value())
                     grad_in.dL_d_uv = std::span<const float>(dL_d_uv->data(), dL_d_uv->size());
@@ -504,17 +635,19 @@ NB_MODULE(_barygrad, m)
                 std::vector<float> dL_d_pos(mesh.num_vertices() * 3, 0.0f);
                 {
                     nb::gil_scoped_release release;
-                    unwrap_result(barygrad::cpu::rasterize_backward(mesh, mvp, geom, grad_in, dL_d_pos));
+                    unwrap_result(barygrad::cpu::rasterize_backward(mesh, mvps, vps, geom, grad_in, dL_d_pos));
                 }
                 return make_numpy_array(std::move(dL_d_pos), {mesh.num_vertices(), std::size_t{3}});
             },
             "positions"_a, "indices"_a, "mvp"_a, "geom"_a,
-            "dL_d_uv"_a = nb::none(), "dL_d_depth"_a = nb::none(), "dL_d_clip_w"_a = nb::none());
+            "dL_d_uv"_a = nb::none(), "dL_d_depth"_a = nb::none(), "dL_d_clip_w"_a = nb::none(), "viewports"_a = nb::none());
 
-    cpu.def("interpolate_backward", [](const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const barygrad::GeometryBuffer &geom, const FloatArrayC &vtx_attr, const FloatArrayC &dL_d_image)
+    cpu.def("interpolate_backward", [](const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const barygrad::GeometryBuffer &geom, const FloatArrayC &vtx_attr, const FloatArrayC &dL_d_image, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
             {
                 const auto mesh = to_mesh_view(positions, indices);
-                const auto mvp = to_mat4(mvp_arr);
+                bool is_single = false;
+                const auto mvps = parse_mvps(mvp_arr, is_single);
+                const auto vps = resolve_viewports(mvps, is_single, viewports_opt, geom.resolution, &geom);
                 const auto attr = to_vtx_attr_view(vtx_attr);
                 const std::span<const float> d_img(dL_d_image.data(), dL_d_image.size());
 
@@ -522,23 +655,27 @@ NB_MODULE(_barygrad, m)
                 const auto C = static_cast<std::size_t>(attr.num_channels);
                 const auto h = static_cast<std::size_t>(geom.resolution.height);
                 const auto w = static_cast<std::size_t>(geom.resolution.width);
+                const std::size_t N = mvps.size();
 
                 std::vector<float> g_attr(V * C, 0.0f);
                 std::vector<float> g_uv(h * w * 2, 0.0f);
-                std::vector<float> g_clip_w(V, 0.0f);
+                std::vector<float> g_clip_w(N * V, 0.0f);
                 {
                     nb::gil_scoped_release release;
                     unwrap_result(barygrad::cpu::interpolate_backward(
-                        mesh, mvp, geom, attr, d_img,
+                        mesh, mvps, vps, geom, attr, d_img,
                         barygrad::VertexAttrGradView{g_attr, attr.num_channels},
                         g_uv, g_clip_w));
                 }
+                auto clip_w_arr = is_single
+                                      ? make_numpy_array(std::move(g_clip_w), {V})
+                                      : make_numpy_array(std::move(g_clip_w), {N, V});
                 return std::make_tuple(
                     make_numpy_array(std::move(g_attr), {V, C}),
                     make_numpy_array(std::move(g_uv), {h, w, std::size_t{2}}),
-                    make_numpy_array(std::move(g_clip_w), {V}));
+                    std::move(clip_w_arr));
             },
-            "positions"_a, "indices"_a, "mvp"_a, "geom"_a, "vtx_attr"_a, "dL_d_image"_a);
+            "positions"_a, "indices"_a, "mvp"_a, "geom"_a, "vtx_attr"_a, "dL_d_image"_a, "viewports"_a = nb::none());
 
     cpu.def("texture_backward", [](const FloatArrayC &tex_arr, const FloatArrayC &uv_img_arr, const barygrad::GeometryBuffer &geom, const FloatArrayC &dL_d_image, const barygrad::TextureOptions &opts)
             {
@@ -567,10 +704,12 @@ NB_MODULE(_barygrad, m)
             },
             "tex"_a, "uv_image"_a, "geom"_a, "dL_d_image"_a, "opts"_a = barygrad::TextureOptions{});
 
-    cpu.def("antialias_backward", [](const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const barygrad::GeometryBuffer &geom, const FloatArrayC &img_arr, const FloatArrayC &dL_d_aa)
+    cpu.def("antialias_backward", [](const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const barygrad::GeometryBuffer &geom, const FloatArrayC &img_arr, const FloatArrayC &dL_d_aa, barygrad::AntialiasMode mode, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
             {
                 const auto mesh = to_mesh_view(positions, indices);
-                const auto mvp = to_mat4(mvp_arr);
+                bool is_single = false;
+                const auto mvps = parse_mvps(mvp_arr, is_single);
+                const auto vps = resolve_viewports(mvps, is_single, viewports_opt, geom.resolution, &geom);
                 const auto img = to_image_buffer(img_arr, "image");
                 const std::span<const float> d_aa(dL_d_aa.data(), dL_d_aa.size());
 
@@ -583,41 +722,46 @@ NB_MODULE(_barygrad, m)
                 std::vector<float> g_pos(V * 3, 0.0f);
                 {
                     nb::gil_scoped_release release;
-                    unwrap_result(barygrad::cpu::antialias_backward(mesh, mvp, geom, img, d_aa, g_img, g_pos));
+                    unwrap_result(barygrad::cpu::antialias_backward(mesh, mvps, vps, geom, img, d_aa, g_img, g_pos, mode));
                 }
                 return std::make_tuple(
                     make_numpy_array(std::move(g_img), {h, w, c}),
                     make_numpy_array(std::move(g_pos), {V, std::size_t{3}}));
             },
-            "positions"_a, "indices"_a, "mvp"_a, "geom"_a, "image"_a, "dL_d_aa"_a);
+            "positions"_a, "indices"_a, "mvp"_a, "geom"_a, "image"_a, "dL_d_aa"_a,
+            "mode"_a = barygrad::AntialiasMode::AnalyticalBlend, "viewports"_a = nb::none());
 
-    cpu.def("pix2tri", [](const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::RasterizeOptions &opts)
+    cpu.def("pix2tri", [](const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::RasterizeOptions &opts, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
             {
                 const auto mesh = to_mesh_view(positions, indices);
-                const auto mvp = to_mat4(mvp_arr);
+                bool is_single = false;
+                const auto mvps = parse_mvps(mvp_arr, is_single);
                 const auto res = to_resolution(res_arg);
+                const auto vps = resolve_viewports(mvps, is_single, viewports_opt, res);
                 barygrad::ScalarBuffer<uint32_t> out;
                 {
                     nb::gil_scoped_release release;
-                    unwrap_result(barygrad::cpu::pix2tri(mesh, mvp, res, out, opts));
+                    unwrap_result(barygrad::cpu::pix2tri(mesh, mvps, vps, res, out, opts));
                 }
                 return scalar_to_numpy(std::move(out));
             },
-            "positions"_a, "indices"_a, "mvp"_a, "resolution"_a, "opts"_a = barygrad::RasterizeOptions{});
+            "positions"_a, "indices"_a, "mvp"_a, "resolution"_a, "opts"_a = barygrad::RasterizeOptions{}, "viewports"_a = nb::none());
 
-    cpu.def("pix2depth", [](const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::RasterizeOptions &opts)
+    cpu.def("pix2depth", [](const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::RasterizeOptions &opts, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
             {
                 const auto mesh = to_mesh_view(positions, indices);
-                const auto mvp = to_mat4(mvp_arr);
+                bool is_single = false;
+                const auto mvps = parse_mvps(mvp_arr, is_single);
                 const auto res = to_resolution(res_arg);
+                const auto vps = resolve_viewports(mvps, is_single, viewports_opt, res);
                 barygrad::ScalarBuffer<float> out;
                 {
                     nb::gil_scoped_release release;
-                    unwrap_result(barygrad::cpu::pix2depth(mesh, mvp, res, out, opts));
+                    unwrap_result(barygrad::cpu::pix2depth(mesh, mvps, vps, res, out, opts));
                 }
                 return scalar_to_numpy(std::move(out));
             },
-            "positions"_a, "indices"_a, "mvp"_a, "resolution"_a, "opts"_a = barygrad::RasterizeOptions{});
+            "positions"_a, "indices"_a, "mvp"_a, "resolution"_a, "opts"_a = barygrad::RasterizeOptions{}, "viewports"_a = nb::none());
 
     cpu.def("extract_tri_id", [](const barygrad::GeometryBuffer &geom)
             {
@@ -634,6 +778,16 @@ NB_MODULE(_barygrad, m)
                 return scalar_to_numpy(std::move(out));
             },
             "geom"_a);
+
+    cpu.def("extract_silhouette", [](const barygrad::GeometryBuffer &geom, float foreground_value, float background_value)
+            {
+                barygrad::ImageBuffer out;
+                unwrap_result(barygrad::cpu::extract_silhouette(geom, out, foreground_value, background_value));
+                const auto h = static_cast<std::size_t>(out.resolution.height);
+                const auto w = static_cast<std::size_t>(out.resolution.width);
+                return make_numpy_array(std::move(out.data), {h, w});
+            },
+            "geom"_a, "foreground_value"_a = 1.0f, "background_value"_a = 0.0f);
 
     // ── Direct3D 12 backend submodule (Windows) ──────────────────────────────
 #ifdef BARYGRAD_HAS_D3D12
@@ -825,42 +979,50 @@ NB_MODULE(_barygrad, m)
              nb::keep_alive<1, 2>(),
              "ctx"_a, "resolution"_a, "attr_channels"_a = 3)
         .def("set_adam_options", &PyD3D12Optimizer::set_adam_options, "opts"_a)
+        .def("set_antialias_mode", &PyD3D12Optimizer::set_antialias_mode, "mode"_a)
         .def("reset_state", &PyD3D12Optimizer::reset_state)
         .def("set_scene", &PyD3D12Optimizer::set_scene,
-             "positions"_a, "indices"_a, "vtx_attr"_a, "mvp"_a, "opts"_a = barygrad::RasterizeOptions{})
+             "positions"_a, "indices"_a, "vtx_attr"_a, "mvp"_a,
+             "opts"_a = barygrad::RasterizeOptions{}, "viewports"_a = nb::none())
         .def("set_target_image", &PyD3D12Optimizer::set_target_image, "target_image"_a)
         .def("set_target_depth", &PyD3D12Optimizer::set_target_depth, "target_depth"_a, "depth_weight"_a = 1.0f)
         .def("run", &PyD3D12Optimizer::run, "num_iterations"_a, "learning_rate"_a = -1.0f)
         .def("profile", &PyD3D12Optimizer::profile, "num_iterations"_a = 10, "learning_rate"_a = -1.0f)
         .def("read_positions", &PyD3D12Optimizer::read_positions);
 
-    d3d12.def("rasterize", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::RasterizeOptions &opts)
+    d3d12.def("rasterize", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::RasterizeOptions &opts, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
               {
                   const auto mesh = to_mesh_view(positions, indices);
-                  const auto mvp = to_mat4(mvp_arr);
+                  bool is_single = false;
+                  const auto mvps = parse_mvps(mvp_arr, is_single);
                   const auto res = to_resolution(res_arg);
+                  const auto vps = resolve_viewports(mvps, is_single, viewports_opt, res);
                   barygrad::GeometryBuffer out;
                   {
                       nb::gil_scoped_release release;
-                      unwrap_result(barygrad::d3d12::rasterize(ctx, mesh, mvp, res, out, opts));
+                      unwrap_result(barygrad::d3d12::rasterize(ctx, mesh, mvps, vps, res, out, opts));
                   }
                   return out;
               },
-              "ctx"_a, "positions"_a, "indices"_a, "mvp"_a, "resolution"_a, "opts"_a = barygrad::RasterizeOptions{});
+              "ctx"_a, "positions"_a, "indices"_a, "mvp"_a, "resolution"_a,
+              "opts"_a = barygrad::RasterizeOptions{}, "viewports"_a = nb::none());
 
-    d3d12.def("interpolate", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const barygrad::GeometryBuffer &geom, const FloatArrayC &vtx_attr, float background_value)
+    d3d12.def("interpolate", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const barygrad::GeometryBuffer &geom, const FloatArrayC &vtx_attr, float background_value, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
               {
                   const auto mesh = to_mesh_view(positions, indices);
-                  const auto mvp = to_mat4(mvp_arr);
+                  bool is_single = false;
+                  const auto mvps = parse_mvps(mvp_arr, is_single);
+                  const auto vps = resolve_viewports(mvps, is_single, viewports_opt, geom.resolution, &geom);
                   const auto attr = to_vtx_attr_view(vtx_attr);
                   barygrad::ImageBuffer out;
                   {
                       nb::gil_scoped_release release;
-                      unwrap_result(barygrad::d3d12::interpolate(ctx, mesh, mvp, geom, attr, out, background_value));
+                      unwrap_result(barygrad::d3d12::interpolate(ctx, mesh, mvps, vps, geom, attr, out, background_value));
                   }
                   return image_to_numpy(std::move(out));
               },
-              "ctx"_a, "positions"_a, "indices"_a, "mvp"_a, "geom"_a, "vtx_attr"_a, "background_value"_a = 0.0f);
+              "ctx"_a, "positions"_a, "indices"_a, "mvp"_a, "geom"_a, "vtx_attr"_a,
+              "background_value"_a = 0.0f, "viewports"_a = nb::none());
 
     d3d12.def("texture", [](barygrad::d3d12::Context &ctx, const FloatArrayC &tex_arr, const FloatArrayC &uv_img_arr, const barygrad::GeometryBuffer &geom, const barygrad::TextureOptions &opts)
               {
@@ -875,24 +1037,29 @@ NB_MODULE(_barygrad, m)
               },
               "ctx"_a, "tex"_a, "uv_image"_a, "geom"_a, "opts"_a = barygrad::TextureOptions{});
 
-    d3d12.def("antialias", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const barygrad::GeometryBuffer &geom, const FloatArrayC &img_arr)
+    d3d12.def("antialias", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const barygrad::GeometryBuffer &geom, const FloatArrayC &img_arr, barygrad::AntialiasMode mode, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
               {
                   const auto mesh = to_mesh_view(positions, indices);
-                  const auto mvp = to_mat4(mvp_arr);
+                  bool is_single = false;
+                  const auto mvps = parse_mvps(mvp_arr, is_single);
+                  const auto vps = resolve_viewports(mvps, is_single, viewports_opt, geom.resolution, &geom);
                   const auto img = to_image_buffer(img_arr, "image");
                   barygrad::ImageBuffer out;
                   {
                       nb::gil_scoped_release release;
-                      unwrap_result(barygrad::d3d12::antialias(ctx, mesh, mvp, geom, img, out));
+                      unwrap_result(barygrad::d3d12::antialias(ctx, mesh, mvps, vps, geom, img, out, mode));
                   }
                   return image_to_numpy(std::move(out));
               },
-              "ctx"_a, "positions"_a, "indices"_a, "mvp"_a, "geom"_a, "image"_a);
+              "ctx"_a, "positions"_a, "indices"_a, "mvp"_a, "geom"_a, "image"_a,
+              "mode"_a = barygrad::AntialiasMode::AnalyticalBlend, "viewports"_a = nb::none());
 
-    d3d12.def("rasterize_backward", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const barygrad::GeometryBuffer &geom, const std::optional<FloatArrayC> &dL_d_uv, const std::optional<FloatArrayC> &dL_d_depth, const std::optional<FloatArrayC> &dL_d_clip_w)
+    d3d12.def("rasterize_backward", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const barygrad::GeometryBuffer &geom, const std::optional<FloatArrayC> &dL_d_uv, const std::optional<FloatArrayC> &dL_d_depth, const std::optional<FloatArrayC> &dL_d_clip_w, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
               {
                   const auto mesh = to_mesh_view(positions, indices);
-                  const auto mvp = to_mat4(mvp_arr);
+                  bool is_single = false;
+                  const auto mvps = parse_mvps(mvp_arr, is_single);
+                  const auto vps = resolve_viewports(mvps, is_single, viewports_opt, geom.resolution, &geom);
                   barygrad::RasterizeBackwardInput grad_in{};
                   if (dL_d_uv.has_value())
                       grad_in.dL_d_uv = std::span<const float>(dL_d_uv->data(), dL_d_uv->size());
@@ -903,17 +1070,19 @@ NB_MODULE(_barygrad, m)
                   std::vector<float> dL_d_pos(mesh.num_vertices() * 3, 0.0f);
                   {
                       nb::gil_scoped_release release;
-                      unwrap_result(barygrad::d3d12::rasterize_backward(ctx, mesh, mvp, geom, grad_in, dL_d_pos));
+                      unwrap_result(barygrad::d3d12::rasterize_backward(ctx, mesh, mvps, vps, geom, grad_in, dL_d_pos));
                   }
                   return make_numpy_array(std::move(dL_d_pos), {mesh.num_vertices(), std::size_t{3}});
               },
               "ctx"_a, "positions"_a, "indices"_a, "mvp"_a, "geom"_a,
-              "dL_d_uv"_a = nb::none(), "dL_d_depth"_a = nb::none(), "dL_d_clip_w"_a = nb::none());
+              "dL_d_uv"_a = nb::none(), "dL_d_depth"_a = nb::none(), "dL_d_clip_w"_a = nb::none(), "viewports"_a = nb::none());
 
-    d3d12.def("interpolate_backward", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const barygrad::GeometryBuffer &geom, const FloatArrayC &vtx_attr, const FloatArrayC &dL_d_image)
+    d3d12.def("interpolate_backward", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const barygrad::GeometryBuffer &geom, const FloatArrayC &vtx_attr, const FloatArrayC &dL_d_image, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
               {
                   const auto mesh = to_mesh_view(positions, indices);
-                  const auto mvp = to_mat4(mvp_arr);
+                  bool is_single = false;
+                  const auto mvps = parse_mvps(mvp_arr, is_single);
+                  const auto vps = resolve_viewports(mvps, is_single, viewports_opt, geom.resolution, &geom);
                   const auto attr = to_vtx_attr_view(vtx_attr);
                   const std::span<const float> d_img(dL_d_image.data(), dL_d_image.size());
 
@@ -921,23 +1090,27 @@ NB_MODULE(_barygrad, m)
                   const auto C = static_cast<std::size_t>(attr.num_channels);
                   const auto h = static_cast<std::size_t>(geom.resolution.height);
                   const auto w = static_cast<std::size_t>(geom.resolution.width);
+                  const std::size_t N = mvps.size();
 
                   std::vector<float> g_attr(V * C, 0.0f);
                   std::vector<float> g_uv(h * w * 2, 0.0f);
-                  std::vector<float> g_clip_w(V, 0.0f);
+                  std::vector<float> g_clip_w(N * V, 0.0f);
                   {
                       nb::gil_scoped_release release;
                       unwrap_result(barygrad::d3d12::interpolate_backward(
-                          ctx, mesh, mvp, geom, attr, d_img,
+                          ctx, mesh, mvps, vps, geom, attr, d_img,
                           barygrad::VertexAttrGradView{g_attr, attr.num_channels},
                           g_uv, g_clip_w));
                   }
+                  auto clip_w_arr = is_single
+                                        ? make_numpy_array(std::move(g_clip_w), {V})
+                                        : make_numpy_array(std::move(g_clip_w), {N, V});
                   return std::make_tuple(
                       make_numpy_array(std::move(g_attr), {V, C}),
                       make_numpy_array(std::move(g_uv), {h, w, std::size_t{2}}),
-                      make_numpy_array(std::move(g_clip_w), {V}));
+                      std::move(clip_w_arr));
               },
-              "ctx"_a, "positions"_a, "indices"_a, "mvp"_a, "geom"_a, "vtx_attr"_a, "dL_d_image"_a);
+              "ctx"_a, "positions"_a, "indices"_a, "mvp"_a, "geom"_a, "vtx_attr"_a, "dL_d_image"_a, "viewports"_a = nb::none());
 
     d3d12.def("texture_backward", [](barygrad::d3d12::Context &ctx, const FloatArrayC &tex_arr, const FloatArrayC &uv_img_arr, const barygrad::GeometryBuffer &geom, const FloatArrayC &dL_d_image, const barygrad::TextureOptions &opts)
               {
@@ -966,10 +1139,12 @@ NB_MODULE(_barygrad, m)
               },
               "ctx"_a, "tex"_a, "uv_image"_a, "geom"_a, "dL_d_image"_a, "opts"_a = barygrad::TextureOptions{});
 
-    d3d12.def("antialias_backward", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const barygrad::GeometryBuffer &geom, const FloatArrayC &img_arr, const FloatArrayC &dL_d_aa)
+    d3d12.def("antialias_backward", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const barygrad::GeometryBuffer &geom, const FloatArrayC &img_arr, const FloatArrayC &dL_d_aa, barygrad::AntialiasMode mode, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
               {
                   const auto mesh = to_mesh_view(positions, indices);
-                  const auto mvp = to_mat4(mvp_arr);
+                  bool is_single = false;
+                  const auto mvps = parse_mvps(mvp_arr, is_single);
+                  const auto vps = resolve_viewports(mvps, is_single, viewports_opt, geom.resolution, &geom);
                   const auto img = to_image_buffer(img_arr, "image");
                   const std::span<const float> d_aa(dL_d_aa.data(), dL_d_aa.size());
 
@@ -982,62 +1157,85 @@ NB_MODULE(_barygrad, m)
                   std::vector<float> g_pos(V * 3, 0.0f);
                   {
                       nb::gil_scoped_release release;
-                      unwrap_result(barygrad::d3d12::antialias_backward(ctx, mesh, mvp, geom, img, d_aa, g_img, g_pos));
+                      unwrap_result(barygrad::d3d12::antialias_backward(ctx, mesh, mvps, vps, geom, img, d_aa, g_img, g_pos, mode));
                   }
                   return std::make_tuple(
                       make_numpy_array(std::move(g_img), {h, w, c}),
                       make_numpy_array(std::move(g_pos), {V, std::size_t{3}}));
               },
-              "ctx"_a, "positions"_a, "indices"_a, "mvp"_a, "geom"_a, "image"_a, "dL_d_aa"_a);
+              "ctx"_a, "positions"_a, "indices"_a, "mvp"_a, "geom"_a, "image"_a, "dL_d_aa"_a,
+              "mode"_a = barygrad::AntialiasMode::AnalyticalBlend, "viewports"_a = nb::none());
 
-    d3d12.def("pix2tri", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::RasterizeOptions &opts)
+    d3d12.def("pix2tri", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::RasterizeOptions &opts, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
               {
                   const auto mesh = to_mesh_view(positions, indices);
-                  const auto mvp = to_mat4(mvp_arr);
+                  bool is_single = false;
+                  const auto mvps = parse_mvps(mvp_arr, is_single);
                   const auto res = to_resolution(res_arg);
+                  const auto vps = resolve_viewports(mvps, is_single, viewports_opt, res);
                   barygrad::ScalarBuffer<uint32_t> out;
                   {
                       nb::gil_scoped_release release;
-                      unwrap_result(barygrad::d3d12::pix2tri(ctx, mesh, mvp, res, out, opts));
+                      unwrap_result(barygrad::d3d12::pix2tri(ctx, mesh, mvps, vps, res, out, opts));
                   }
                   return scalar_to_numpy(std::move(out));
               },
-              "ctx"_a, "positions"_a, "indices"_a, "mvp"_a, "resolution"_a, "opts"_a = barygrad::RasterizeOptions{});
+              "ctx"_a, "positions"_a, "indices"_a, "mvp"_a, "resolution"_a,
+              "opts"_a = barygrad::RasterizeOptions{}, "viewports"_a = nb::none());
 
-    d3d12.def("pix2depth", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::RasterizeOptions &opts)
+    d3d12.def("pix2depth", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::RasterizeOptions &opts, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
               {
                   const auto mesh = to_mesh_view(positions, indices);
-                  const auto mvp = to_mat4(mvp_arr);
+                  bool is_single = false;
+                  const auto mvps = parse_mvps(mvp_arr, is_single);
                   const auto res = to_resolution(res_arg);
+                  const auto vps = resolve_viewports(mvps, is_single, viewports_opt, res);
                   barygrad::ScalarBuffer<float> out;
                   {
                       nb::gil_scoped_release release;
-                      unwrap_result(barygrad::d3d12::pix2depth(ctx, mesh, mvp, res, out, opts));
+                      unwrap_result(barygrad::d3d12::pix2depth(ctx, mesh, mvps, vps, res, out, opts));
                   }
                   return scalar_to_numpy(std::move(out));
               },
-              "ctx"_a, "positions"_a, "indices"_a, "mvp"_a, "resolution"_a, "opts"_a = barygrad::RasterizeOptions{});
+              "ctx"_a, "positions"_a, "indices"_a, "mvp"_a, "resolution"_a,
+              "opts"_a = barygrad::RasterizeOptions{}, "viewports"_a = nb::none());
+
+    d3d12.def("extract_silhouette", [](const barygrad::GeometryBuffer &geom, float foreground_value, float background_value)
+              {
+                  barygrad::ImageBuffer out;
+                  unwrap_result(barygrad::d3d12::extract_silhouette(geom, out, foreground_value, background_value));
+                  const auto h = static_cast<std::size_t>(out.resolution.height);
+                  const auto w = static_cast<std::size_t>(out.resolution.width);
+                  return make_numpy_array(std::move(out.data), {h, w});
+              },
+              "geom"_a, "foreground_value"_a = 1.0f, "background_value"_a = 0.0f);
 
     // GPU-resident batch-aware ops
-    d3d12.def("rasterize_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, barygrad::d3d12::DeviceBuffer &out_geom, barygrad::d3d12::DeviceBuffer *scratch_depth_id, const barygrad::RasterizeOptions &opts)
+    d3d12.def("rasterize_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, barygrad::d3d12::DeviceBuffer &out_geom, barygrad::d3d12::DeviceBuffer *scratch_depth_id, const barygrad::RasterizeOptions &opts, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
               {
                   const auto m = mesh.to_cpp();
-                  const auto mvp = to_mat4(mvp_arr);
+                  bool is_single = false;
+                  const auto mvps = parse_mvps(mvp_arr, is_single);
                   const auto res = to_resolution(res_arg);
+                  const auto vps = resolve_viewports(mvps, is_single, viewports_opt, res);
                   nb::gil_scoped_release release;
-                  unwrap_result(barygrad::d3d12::rasterize_gpu(ctx, m, mvp, res, out_geom, scratch_depth_id, opts));
+                  unwrap_result(barygrad::d3d12::rasterize_gpu(ctx, m, mvps, vps, res, out_geom, scratch_depth_id, opts));
               },
-              "ctx"_a, "mesh"_a, "mvp"_a, "resolution"_a, "out_geom"_a, "scratch_depth_id"_a = nb::none(), "opts"_a = barygrad::RasterizeOptions{});
+              "ctx"_a, "mesh"_a, "mvp"_a, "resolution"_a, "out_geom"_a,
+              "scratch_depth_id"_a = nb::none(), "opts"_a = barygrad::RasterizeOptions{}, "viewports"_a = nb::none());
 
-    d3d12.def("interpolate_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::d3d12::DeviceBuffer &geom, const barygrad::d3d12::DeviceBuffer &vtx_attr, int num_channels, barygrad::d3d12::DeviceBuffer &out_image, float background_value)
+    d3d12.def("interpolate_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::d3d12::DeviceBuffer &geom, const barygrad::d3d12::DeviceBuffer &vtx_attr, int num_channels, barygrad::d3d12::DeviceBuffer &out_image, float background_value, const barygrad::RasterizeOptions &opts, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
               {
                   const auto m = mesh.to_cpp();
-                  const auto mvp = to_mat4(mvp_arr);
+                  bool is_single = false;
+                  const auto mvps = parse_mvps(mvp_arr, is_single);
                   const auto res = to_resolution(res_arg);
+                  const auto vps = resolve_viewports(mvps, is_single, viewports_opt, res);
                   nb::gil_scoped_release release;
-                  unwrap_result(barygrad::d3d12::interpolate_gpu(ctx, m, mvp, res, geom, vtx_attr, num_channels, out_image, background_value));
+                  unwrap_result(barygrad::d3d12::interpolate_gpu(ctx, m, mvps, vps, res, geom, vtx_attr, num_channels, out_image, background_value, opts));
               },
-              "ctx"_a, "mesh"_a, "mvp"_a, "resolution"_a, "geom"_a, "vtx_attr"_a, "num_channels"_a, "out_image"_a, "background_value"_a = 0.0f);
+              "ctx"_a, "mesh"_a, "mvp"_a, "resolution"_a, "geom"_a, "vtx_attr"_a, "num_channels"_a, "out_image"_a,
+              "background_value"_a = 0.0f, "opts"_a = barygrad::RasterizeOptions{}, "viewports"_a = nb::none());
 
     d3d12.def("texture_gpu", [](barygrad::d3d12::Context &ctx, const barygrad::d3d12::DeviceBuffer &tex, const ResolutionArg &tex_res_arg, int num_channels, const barygrad::d3d12::DeviceBuffer &uv_image, const ResolutionArg &img_res_arg, const barygrad::d3d12::DeviceBuffer &geom, barygrad::d3d12::DeviceBuffer &out_image, const barygrad::TextureOptions &opts)
               {
@@ -1048,15 +1246,18 @@ NB_MODULE(_barygrad, m)
               },
               "ctx"_a, "tex"_a, "tex_resolution"_a, "num_channels"_a, "uv_image"_a, "img_resolution"_a, "geom"_a, "out_image"_a, "opts"_a = barygrad::TextureOptions{});
 
-    d3d12.def("antialias_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::d3d12::DeviceBuffer &geom, const barygrad::d3d12::DeviceBuffer &image, int num_channels, barygrad::d3d12::DeviceBuffer &out_aa)
+    d3d12.def("antialias_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::d3d12::DeviceBuffer &geom, const barygrad::d3d12::DeviceBuffer &image, int num_channels, barygrad::d3d12::DeviceBuffer &out_aa, barygrad::AntialiasMode mode, const barygrad::RasterizeOptions &opts, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
               {
                   const auto m = mesh.to_cpp();
-                  const auto mvp = to_mat4(mvp_arr);
+                  bool is_single = false;
+                  const auto mvps = parse_mvps(mvp_arr, is_single);
                   const auto res = to_resolution(res_arg);
+                  const auto vps = resolve_viewports(mvps, is_single, viewports_opt, res);
                   nb::gil_scoped_release release;
-                  unwrap_result(barygrad::d3d12::antialias_gpu(ctx, m, mvp, res, geom, image, num_channels, out_aa));
+                  unwrap_result(barygrad::d3d12::antialias_gpu(ctx, m, mvps, vps, res, geom, image, num_channels, out_aa, mode, opts));
               },
-              "ctx"_a, "mesh"_a, "mvp"_a, "resolution"_a, "geom"_a, "image"_a, "num_channels"_a, "out_aa"_a);
+              "ctx"_a, "mesh"_a, "mvp"_a, "resolution"_a, "geom"_a, "image"_a, "num_channels"_a, "out_aa"_a,
+              "mode"_a = barygrad::AntialiasMode::AnalyticalBlend, "opts"_a = barygrad::RasterizeOptions{}, "viewports"_a = nb::none());
 
     d3d12.def("loss_mse_gpu", [](barygrad::d3d12::Context &ctx, const ResolutionArg &res_arg, int num_channels, const barygrad::d3d12::DeviceBuffer &pred_image, const barygrad::d3d12::DeviceBuffer &target_image, barygrad::d3d12::DeviceBuffer &out_dL_d_image, const barygrad::d3d12::DeviceBuffer *geom, const barygrad::d3d12::DeviceBuffer *target_depth, float depth_weight, barygrad::d3d12::DeviceBuffer *out_dL_d_depth, barygrad::d3d12::DeviceBuffer *out_loss_scalar)
               {
@@ -1070,29 +1271,35 @@ NB_MODULE(_barygrad, m)
               "geom"_a = nb::none(), "target_depth"_a = nb::none(), "depth_weight"_a = 0.0f,
               "out_dL_d_depth"_a = nb::none(), "out_loss_scalar"_a = nb::none());
 
-    d3d12.def("rasterize_backward_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::d3d12::DeviceBuffer &geom, const PyGpuRasterizeBackwardInput &grad_in, barygrad::d3d12::DeviceBuffer &dL_d_positions)
+    d3d12.def("rasterize_backward_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::d3d12::DeviceBuffer &geom, const PyGpuRasterizeBackwardInput &grad_in, barygrad::d3d12::DeviceBuffer &dL_d_positions, const barygrad::RasterizeOptions &opts, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
               {
                   const auto m = mesh.to_cpp();
-                  const auto mvp = to_mat4(mvp_arr);
+                  bool is_single = false;
+                  const auto mvps = parse_mvps(mvp_arr, is_single);
                   const auto res = to_resolution(res_arg);
+                  const auto vps = resolve_viewports(mvps, is_single, viewports_opt, res);
                   const auto gin = grad_in.to_cpp();
                   nb::gil_scoped_release release;
-                  unwrap_result(barygrad::d3d12::rasterize_backward_gpu(ctx, m, mvp, res, geom, gin, dL_d_positions));
+                  unwrap_result(barygrad::d3d12::rasterize_backward_gpu(ctx, m, mvps, vps, res, geom, gin, dL_d_positions, opts));
               },
-              "ctx"_a, "mesh"_a, "mvp"_a, "resolution"_a, "geom"_a, "grad_in"_a, "dL_d_positions"_a);
+              "ctx"_a, "mesh"_a, "mvp"_a, "resolution"_a, "geom"_a, "grad_in"_a, "dL_d_positions"_a,
+              "opts"_a = barygrad::RasterizeOptions{}, "viewports"_a = nb::none());
 
-    d3d12.def("interpolate_backward_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::d3d12::DeviceBuffer &geom, const barygrad::d3d12::DeviceBuffer &vtx_attr, int num_channels, const barygrad::d3d12::DeviceBuffer &dL_d_image, barygrad::d3d12::DeviceBuffer *dL_d_vtx_attr, barygrad::d3d12::DeviceBuffer &dL_d_uv, barygrad::d3d12::DeviceBuffer *dL_d_clip_w)
+    d3d12.def("interpolate_backward_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::d3d12::DeviceBuffer &geom, const barygrad::d3d12::DeviceBuffer &vtx_attr, int num_channels, const barygrad::d3d12::DeviceBuffer &dL_d_image, barygrad::d3d12::DeviceBuffer *dL_d_vtx_attr, barygrad::d3d12::DeviceBuffer &dL_d_uv, barygrad::d3d12::DeviceBuffer *dL_d_clip_w, const barygrad::RasterizeOptions &opts, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
               {
                   const auto m = mesh.to_cpp();
-                  const auto mvp = to_mat4(mvp_arr);
+                  bool is_single = false;
+                  const auto mvps = parse_mvps(mvp_arr, is_single);
                   const auto res = to_resolution(res_arg);
+                  const auto vps = resolve_viewports(mvps, is_single, viewports_opt, res);
                   nb::gil_scoped_release release;
                   unwrap_result(barygrad::d3d12::interpolate_backward_gpu(
-                      ctx, m, mvp, res, geom, vtx_attr, num_channels, dL_d_image,
-                      dL_d_vtx_attr, dL_d_uv, dL_d_clip_w));
+                      ctx, m, mvps, vps, res, geom, vtx_attr, num_channels, dL_d_image,
+                      dL_d_vtx_attr, dL_d_uv, dL_d_clip_w, opts));
               },
               "ctx"_a, "mesh"_a, "mvp"_a, "resolution"_a, "geom"_a, "vtx_attr"_a, "num_channels"_a, "dL_d_image"_a,
-              "dL_d_vtx_attr"_a.none(), "dL_d_uv"_a, "dL_d_clip_w"_a = nb::none());
+              "dL_d_vtx_attr"_a.none(), "dL_d_uv"_a, "dL_d_clip_w"_a = nb::none(),
+              "opts"_a = barygrad::RasterizeOptions{}, "viewports"_a = nb::none());
 
     d3d12.def("texture_backward_gpu", [](barygrad::d3d12::Context &ctx, const barygrad::d3d12::DeviceBuffer &tex, const ResolutionArg &tex_res_arg, int num_channels, const barygrad::d3d12::DeviceBuffer &uv_image, const ResolutionArg &img_res_arg, const barygrad::d3d12::DeviceBuffer &geom, const barygrad::d3d12::DeviceBuffer &dL_d_image, barygrad::d3d12::DeviceBuffer *dL_d_tex, barygrad::d3d12::DeviceBuffer *dL_d_uv_image, const barygrad::TextureOptions &opts)
               {
@@ -1106,16 +1313,28 @@ NB_MODULE(_barygrad, m)
               "ctx"_a, "tex"_a, "tex_resolution"_a, "num_channels"_a, "uv_image"_a, "img_resolution"_a, "geom"_a, "dL_d_image"_a,
               "dL_d_tex"_a = nb::none(), "dL_d_uv_image"_a = nb::none(), "opts"_a = barygrad::TextureOptions{});
 
-    d3d12.def("antialias_backward_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::d3d12::DeviceBuffer &geom, const barygrad::d3d12::DeviceBuffer &image, int num_channels, const barygrad::d3d12::DeviceBuffer &dL_d_aa, barygrad::d3d12::DeviceBuffer &dL_d_image, barygrad::d3d12::DeviceBuffer &dL_d_positions)
+    d3d12.def("antialias_backward_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::d3d12::DeviceBuffer &geom, const barygrad::d3d12::DeviceBuffer &image, int num_channels, const barygrad::d3d12::DeviceBuffer &dL_d_aa, barygrad::d3d12::DeviceBuffer &dL_d_image, barygrad::d3d12::DeviceBuffer &dL_d_positions, barygrad::AntialiasMode mode, const barygrad::RasterizeOptions &opts, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
               {
                   const auto m = mesh.to_cpp();
-                  const auto mvp = to_mat4(mvp_arr);
+                  bool is_single = false;
+                  const auto mvps = parse_mvps(mvp_arr, is_single);
                   const auto res = to_resolution(res_arg);
+                  const auto vps = resolve_viewports(mvps, is_single, viewports_opt, res);
                   nb::gil_scoped_release release;
                   unwrap_result(barygrad::d3d12::antialias_backward_gpu(
-                      ctx, m, mvp, res, geom, image, num_channels, dL_d_aa, dL_d_image, dL_d_positions));
+                      ctx, m, mvps, vps, res, geom, image, num_channels, dL_d_aa, dL_d_image, dL_d_positions, mode, opts));
               },
-              "ctx"_a, "mesh"_a, "mvp"_a, "resolution"_a, "geom"_a, "image"_a, "num_channels"_a, "dL_d_aa"_a, "dL_d_image"_a, "dL_d_positions"_a);
+              "ctx"_a, "mesh"_a, "mvp"_a, "resolution"_a, "geom"_a, "image"_a, "num_channels"_a, "dL_d_aa"_a, "dL_d_image"_a, "dL_d_positions"_a,
+              "mode"_a = barygrad::AntialiasMode::AnalyticalBlend, "opts"_a = barygrad::RasterizeOptions{}, "viewports"_a = nb::none());
+
+    d3d12.def("extract_silhouette_gpu", [](barygrad::d3d12::Context &ctx, const ResolutionArg &res_arg, const barygrad::d3d12::DeviceBuffer &geom, barygrad::d3d12::DeviceBuffer &out_silhouette, float foreground_value, float background_value)
+              {
+                  const auto res = to_resolution(res_arg);
+                  nb::gil_scoped_release release;
+                  unwrap_result(barygrad::d3d12::extract_silhouette_gpu(ctx, res, geom, out_silhouette, foreground_value, background_value));
+              },
+              "ctx"_a, "resolution"_a, "geom"_a, "out_silhouette"_a,
+              "foreground_value"_a = 1.0f, "background_value"_a = 0.0f);
 
     d3d12.def("adam_step_gpu", [](barygrad::d3d12::Context &ctx, barygrad::d3d12::DeviceBuffer &params, barygrad::d3d12::DeviceBuffer &grads, barygrad::d3d12::DeviceBuffer &exp_avg, barygrad::d3d12::DeviceBuffer &exp_avg_sq, std::size_t num_floats, uint64_t step, const barygrad::AdamOptions &opts, float lr, bool zero_grad)
               {
