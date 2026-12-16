@@ -310,3 +310,238 @@ def test_wave2_conventions_multicam_and_silhouette():
     if bg.HAS_D3D12:
         run_sil_check(bg.d3d12.Context())
 
+
+def test_wave3_losses_regularizers_and_uniform_adam():
+    # 1. CPU L1 zero-error subgradient and denominators
+    pos, idx, colors, mvp = _sample_triangle()
+    geom = bg.cpu.rasterize(pos, idx, mvp, (4, 4))
+    pred = np.zeros((4, 4, 2), dtype=np.float32)
+    target = np.zeros((4, 4, 2), dtype=np.float32)
+    pred[0, 0, :] = [1.0, 2.0]
+    target[0, 0, :] = [0.5, 2.0]  # diff = [+0.5, 0.0]
+
+    l_all, g_all = bg.cpu.loss(
+        pred, target, kind=bg.LossKind.L1, denominator=bg.LossDenominator.ALL_PIXELS, weight=2.0
+    )
+    assert np.isclose(l_all, 2.0 * 0.5 / 16.0)
+    assert np.isclose(g_all[0, 0, 0], 2.0 / 16.0)
+    assert g_all[0, 0, 1] == 0.0 and not np.signbit(g_all[0, 0, 1])
+
+    l_elem, _ = bg.cpu.loss(pred, target, kind=bg.LossKind.L1, denominator=bg.LossDenominator.ALL_ELEMENTS)
+    assert np.isclose(l_elem, 0.5 / 32.0)
+
+    l_fg, _ = bg.cpu.loss(
+        pred,
+        target,
+        kind=bg.LossKind.L1,
+        denominator=bg.LossDenominator.FOREGROUND_PIXELS,
+        geom=geom,
+        foreground_only=True,
+    )
+    assert np.isfinite(l_fg)
+
+    l_sum, _ = bg.cpu.loss(pred, target, kind=bg.LossKind.L1, denominator=bg.LossDenominator.SUM, weight=3.0)
+    assert np.isclose(l_sum, 1.5)
+
+    comp_opts = bg.CompositeLossOptions(
+        image=bg.LossTermConfig(True, bg.LossKind.L1, bg.LossDenominator.ALL_ELEMENTS, 1.0, False),
+        depth=bg.LossTermConfig(True, bg.LossKind.L2, bg.LossDenominator.FOREGROUND_PIXELS, 0.5, True),
+        silhouette=bg.LossTermConfig(True, bg.LossKind.L1, bg.LossDenominator.ALL_PIXELS, 0.25, False),
+    )
+    tgt_dep = np.zeros((4, 4), dtype=np.float32)
+    tgt_sil = geom.silhouette()
+    c_val, c_gimg, c_gdep, c_gsil = bg.cpu.composite_loss(
+        (4, 4),
+        image_channels=2,
+        pred_image=pred,
+        target_image=target,
+        geom=geom,
+        target_depth=tgt_dep,
+        target_silhouette=tgt_sil,
+        opts=comp_opts,
+    )
+    assert np.isfinite(c_val)
+    assert c_gimg.shape == pred.shape
+    assert c_gdep.shape == (4, 4)
+    assert c_gsil.shape == (4, 4)
+
+    # 2. CPU graph Laplacian and normal regularizers
+    quad_pos = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0],  # collinear for tri 2 -> degenerate initial normal
+            [2.0, 0.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    quad_idx = np.array([[0, 1, 2], [0, 2, 3], [0, 4, 5]], dtype=np.uint32)
+    area = bg.cpu.mesh_surface_area(quad_pos, quad_idx)
+    assert np.isclose(area, 1.0, atol=1e-5)
+
+    csr = bg.cpu.build_graph_laplacian(quad_pos.shape[0], quad_idx)
+    assert len(csr.vtx2idx_offset) == quad_pos.shape[0] + 1 and len(csr.idx2vtx) > 0
+    l_ones = bg.cpu.multiply_graph_laplacian(csr, np.ones_like(quad_pos))
+    np.testing.assert_allclose(l_ones, 0.0, atol=1e-6)
+
+    lap_reg = bg.cpu.LaplacianRegularizer.create(quad_pos, quad_idx)
+    assert lap_reg.initial_laplacian.shape == quad_pos.shape
+    l0, g0 = lap_reg.forward_backward(quad_pos, bg.LaplacianRegularizerOptions(1.5, True))
+    assert l0 == 0.0
+    np.testing.assert_allclose(g0, 0.0, atol=1e-7)
+
+    def_pos = quad_pos.copy()
+    def_pos[2, 2] = 0.4
+    def_pos[3, 1] = 1.25
+    l1, g1 = lap_reg.forward_backward(def_pos, bg.LaplacianRegularizerOptions(1.5, False))
+    assert l1 > 0.0 and np.any(g1 != 0.0)
+
+    nrm = bg.cpu.tri_normals(def_pos, quad_idx)
+    assert nrm.shape == (3, 3)
+    gnrm = bg.cpu.tri_normals_backward(def_pos, quad_idx, np.ones_like(nrm))
+    assert gnrm.shape == def_pos.shape
+
+    nrm_reg = bg.cpu.NormalRegularizer.create(quad_pos, quad_idx, init_eps=1e-12)
+    mask = nrm_reg.valid_mask
+    assert nrm_reg.initial_unit_normals.shape == (3, 3)
+    assert mask[0] == 1.0 and mask[1] == 1.0 and mask[2] == 0.0
+    nl0, ng0 = nrm_reg.forward_backward(quad_pos, bg.NormalRegularizerOptions(1.0, 1e-6))
+    assert nl0 == 0.0
+    np.testing.assert_allclose(ng0, 0.0, atol=1e-7)
+    nl1, ng1 = nrm_reg.forward_backward(def_pos, bg.NormalRegularizerOptions(1.0, 1e-6))
+    assert nl1 > 0.0 and np.all(np.isfinite(ng1))
+
+    # 3. UniformAdam (CPU)
+    u_opts = bg.UniformAdamOptions(lr=0.05, vector_dim=3, non_finite_policy=bg.NonFiniteGradPolicy.SKIP_ITERATION)
+    uadam = bg.UniformAdam(6, u_opts)
+    params = np.array([1.0, 2.0, 3.0, -1.0, 0.5, 2.5], dtype=np.float32)
+    grad = np.array([0.3, 0.6, 0.9, -0.1, 0.0, 0.2], dtype=np.float32)
+    uadam.step(params, grad)
+    assert uadam.step_count == 1 and uadam.skipped_steps == 0
+    assert uadam.g1.shape == (6,) and uadam.g2.shape == (2,)
+    bad_grad = grad.copy()
+    bad_grad[4] = np.nan
+    saved = params.copy()
+    uadam.step(params, bad_grad)
+    assert uadam.step_count == 1 and uadam.skipped_steps == 1
+    np.testing.assert_array_equal(params, saved)
+    uadam.set_lr(0.01)
+    uadam.set_non_finite_policy(bg.NonFiniteGradPolicy.SKIP_ELEMENT)
+    inf_grad = grad.copy()
+    inf_grad[5] = np.inf
+    uadam.step(params, inf_grad)
+    assert uadam.step_count == 2
+    assert params[0] != saved[0] and params[3] == saved[3]
+
+    # 4. D3D12 parity & Optimizer
+    if bg.HAS_D3D12:
+        ctx = bg.d3d12.Context()
+        d_l, d_g = bg.d3d12.loss(
+            ctx, pred, target, kind=bg.LossKind.L1, denominator=bg.LossDenominator.ALL_PIXELS, weight=2.0
+        )
+        assert np.isclose(d_l, l_all, atol=1e-5)
+        np.testing.assert_allclose(d_g, g_all, atol=1e-5)
+
+        dc_val, dc_gimg, dc_gdep, dc_gsil = bg.d3d12.composite_loss(
+            ctx, (4, 4), image_channels=2, pred_image=pred, target_image=target, geom=geom,
+            target_depth=tgt_dep, target_silhouette=tgt_sil, opts=comp_opts,
+        )
+        assert np.isclose(dc_val, c_val, atol=1e-5)
+        np.testing.assert_allclose(dc_gimg, c_gimg, atol=1e-5)
+        np.testing.assert_allclose(dc_gdep, c_gdep, atol=1e-5)
+        np.testing.assert_allclose(dc_gsil, c_gsil, atol=1e-5)
+
+        g_lap = bg.d3d12.GpuLaplacianRegularizer.create(ctx, quad_pos, quad_idx)
+        gl1, gg1 = g_lap.forward_backward(ctx, def_pos, bg.LaplacianRegularizerOptions(1.5, False))
+        assert np.isclose(gl1, l1, atol=1e-5)
+        np.testing.assert_allclose(gg1, g1, atol=1e-5)
+
+        d_nrm = bg.d3d12.tri_normals(ctx, def_pos, quad_idx)
+        np.testing.assert_allclose(d_nrm, nrm, atol=1e-5)
+        d_gnrm = bg.d3d12.tri_normals_backward(ctx, def_pos, quad_idx, np.ones_like(nrm))
+        np.testing.assert_allclose(d_gnrm, gnrm, atol=1e-5)
+
+        g_nreg = bg.d3d12.GpuNormalRegularizer.create(ctx, quad_pos, quad_idx, init_eps=1e-12)
+        gnl1, gng1 = g_nreg.forward_backward(ctx, def_pos, bg.NormalRegularizerOptions(1.0, 1e-6))
+        assert np.isclose(gnl1, nl1, atol=1e-5)
+        np.testing.assert_allclose(gng1, ng1, atol=1e-5)
+
+        # GPU-resident UniformAdam batch step
+        d_p = bg.d3d12.DeviceBuffer.from_numpy(ctx, np.array([1.0, 2.0, 3.0, -1.0, 0.5, 2.5], dtype=np.float32))
+        d_gr = bg.d3d12.DeviceBuffer.from_numpy(ctx, grad)
+        d_g1 = bg.d3d12.DeviceBuffer.create(ctx, 6 * 4)
+        d_g2 = bg.d3d12.DeviceBuffer.create(ctx, 2 * 4)
+        d_st = bg.d3d12.create_uniform_adam_state_gpu(ctx)
+        with ctx.batch():
+            bg.d3d12.uniform_adam_step_gpu(ctx, d_p, d_gr, d_g1, d_g2, d_st, 6, u_opts)
+        st = bg.d3d12.read_uniform_adam_state(ctx, d_st)
+        assert st.step_count == 1 and st.skipped_steps == 0
+
+        # Optimizer with UniformAdam + silhouette + Laplacian + Normal
+        tgt_pos, idx_tri, ones, mvp_tri = _sample_triangle()
+        init_pos = tgt_pos + np.array([[0.12, -0.08, 0.0], [0.0, 0.1, 0.0], [-0.06, 0.0, 0.0]], dtype=np.float32)
+        tgt_g = bg.cpu.rasterize(tgt_pos, idx_tri, mvp_tri, (24, 24))
+        opt = bg.d3d12.Optimizer(ctx, (24, 24), 1)
+        opt.set_optimizer_kind(bg.OptimizerKind.UNIFORM_ADAM)
+        opt.set_uniform_adam_options(bg.UniformAdamOptions(lr=0.03))
+        opt.set_antialias_mode(bg.AntialiasMode.EDGE_GRAD_PASSTHROUGH)
+        sil_only = bg.CompositeLossOptions()
+        sil_only.image.enabled = False
+        opt.set_loss_options(sil_only)
+        opt.set_scene(init_pos, idx_tri, np.ones((3, 1), dtype=np.float32), mvp_tri)
+        opt.set_target_silhouette(tgt_g.silhouette(), 1.0, bg.LossKind.L1)
+        opt.set_laplacian_options(bg.LaplacianRegularizerOptions(0.05, False))
+        opt.set_normal_options(bg.NormalRegularizerOptions(0.05, 1e-6))
+        loss0 = opt.run(1)
+        opt.set_learning_rate(0.02)
+        loss1 = opt.run(15)
+        assert loss1 < loss0
+        assert opt.read_step_count() == 16 and opt.read_skipped_steps() == 0
+
+
+def test_wave3_torch_regularizers():
+    torch = pytest.importorskip("torch")
+    import barygrad.torch as bgt
+
+    pos_np = np.array(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.3], [0.0, 1.0, 0.0]],
+        dtype=np.float32,
+    )
+    def_np = pos_np + np.array([[0.1, 0.0, 0.2], [0.0, -0.1, 0.0], [0.0, 0.2, 0.4], [-0.1, 0.0, 0.1]], dtype=np.float32)
+    idx_np = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.uint32)
+
+    p_lap = torch.tensor(def_np, requires_grad=True)
+    lv = bgt.graph_laplacian(p_lap, idx_np)
+    (lv ** 2).sum().backward()
+    assert p_lap.grad is not None and torch.any(p_lap.grad != 0)
+
+    cpu_lap = bg.cpu.LaplacianRegularizer.create(pos_np, idx_np)
+    cpu_nrm = bg.cpu.NormalRegularizer.create(pos_np, idx_np)
+
+    def run_reg(lap_reg, nrm_reg, d3d_ctx=None):
+        p1 = torch.tensor(def_np, requires_grad=True)
+        loss_l = bgt.laplacian_loss(p1, lap_reg, bg.LaplacianRegularizerOptions(1.0, True), ctx=d3d_ctx)
+        loss_l.backward()
+        assert float(loss_l) > 0.0 and p1.grad is not None and torch.any(p1.grad != 0)
+
+        p2 = torch.tensor(def_np, requires_grad=True)
+        nrms = bgt.tri_normals(p2, idx_np, ctx=d3d_ctx)
+        (nrms ** 2).sum().backward()
+        assert p2.grad is not None and torch.any(p2.grad != 0)
+
+        p3 = torch.tensor(def_np, requires_grad=True)
+        loss_n = bgt.normal_loss(p3, nrm_reg, bg.NormalRegularizerOptions(1.0, 1e-6), ctx=d3d_ctx)
+        loss_n.backward()
+        assert float(loss_n) > 0.0 and p3.grad is not None and torch.any(p3.grad != 0)
+
+    run_reg(cpu_lap, cpu_nrm, None)
+    if bg.HAS_D3D12:
+        ctx = bg.d3d12.Context()
+        run_reg(
+            bg.d3d12.GpuLaplacianRegularizer.create(ctx, pos_np, idx_np),
+            bg.d3d12.GpuNormalRegularizer.create(ctx, pos_np, idx_np),
+            ctx,
+        )
+

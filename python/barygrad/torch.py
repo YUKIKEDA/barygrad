@@ -20,6 +20,9 @@ from . import (
     HAS_D3D12,
     AntialiasMode,
     GeometryBuffer,
+    GraphLaplacianCsr,
+    LaplacianRegularizerOptions,
+    NormalRegularizerOptions,
     RasterizeOptions,
     Resolution,
     TextureOptions,
@@ -472,4 +475,198 @@ def silhouette(
     return _SilhouetteFn.apply(positions, idx_np, mvp_np, geom, mode, vp_list, ctx)
 
 
-__all__ = ["antialias", "interpolate", "rasterize", "silhouette", "texture"]
+class _GraphLaplacianFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx_autograd: Any, positions: torch.Tensor, csr: GraphLaplacianCsr) -> torch.Tensor:
+        pos_np = _to_f32_np(positions)
+        out_np = _cpu.multiply_graph_laplacian(csr, pos_np)
+        ctx_autograd.csr = csr
+        ctx_autograd.pos_ref = positions
+        return _from_np(out_np, positions)
+
+    @staticmethod
+    def backward(ctx_autograd: Any, grad_out: torch.Tensor):
+        if grad_out is None:
+            return None, None
+        g_in = _to_f32_np(grad_out)
+        # Symmetric L^T = L
+        g_pos = _cpu.multiply_graph_laplacian(ctx_autograd.csr, g_in)
+        return _from_np(g_pos, ctx_autograd.pos_ref), None
+
+
+class _LaplacianLossFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx_autograd: Any,
+        positions: torch.Tensor,
+        regularizer: Any,
+        opts: LaplacianRegularizerOptions,
+    ) -> torch.Tensor:
+        pos_np = _to_f32_np(positions)
+        val, g_pos_np = regularizer.forward_backward(pos_np, opts)
+        ctx_autograd.g_pos_np = g_pos_np
+        ctx_autograd.pos_ref = positions
+        return torch.tensor(val, dtype=positions.dtype, device=positions.device)
+
+    @staticmethod
+    def backward(ctx_autograd: Any, grad_loss: torch.Tensor):
+        if grad_loss is None or not ctx_autograd.needs_input_grad[0]:
+            return None, None, None
+        scale = float(grad_loss.detach().to(device="cpu").item())
+        return _from_np(ctx_autograd.g_pos_np * scale, ctx_autograd.pos_ref), None, None
+
+
+class _TriNormalsFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx_autograd: Any,
+        positions: torch.Tensor,
+        indices_np: np.ndarray,
+        d3d12_ctx: Any,
+    ) -> torch.Tensor:
+        pos_np = _to_f32_np(positions)
+        if d3d12_ctx is not None:
+            nrm_np = _d3d12.tri_normals(d3d12_ctx, pos_np, indices_np)
+        else:
+            nrm_np = _cpu.tri_normals(pos_np, indices_np)
+        ctx_autograd.pos_np = pos_np
+        ctx_autograd.indices_np = indices_np
+        ctx_autograd.d3d12_ctx = d3d12_ctx
+        ctx_autograd.pos_ref = positions
+        return _from_np(nrm_np, positions)
+
+    @staticmethod
+    def backward(ctx_autograd: Any, grad_normals: torch.Tensor):
+        if grad_normals is None or not ctx_autograd.needs_input_grad[0]:
+            return None, None, None
+        g_nrm_np = _to_f32_np(grad_normals)
+        if ctx_autograd.d3d12_ctx is not None:
+            g_pos_np = _d3d12.tri_normals_backward(ctx_autograd.d3d12_ctx, ctx_autograd.pos_np, ctx_autograd.indices_np, g_nrm_np)
+        else:
+            g_pos_np = _cpu.tri_normals_backward(ctx_autograd.pos_np, ctx_autograd.indices_np, g_nrm_np)
+        return _from_np(g_pos_np, ctx_autograd.pos_ref), None, None
+
+
+class _NormalLossFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx_autograd: Any,
+        positions: torch.Tensor,
+        regularizer: Any,
+        opts: NormalRegularizerOptions,
+    ) -> torch.Tensor:
+        pos_np = _to_f32_np(positions)
+        val, g_pos_np = regularizer.forward_backward(pos_np, opts)
+        ctx_autograd.g_pos_np = g_pos_np
+        ctx_autograd.pos_ref = positions
+        return torch.tensor(val, dtype=positions.dtype, device=positions.device)
+
+    @staticmethod
+    def backward(ctx_autograd: Any, grad_loss: torch.Tensor):
+        if grad_loss is None or not ctx_autograd.needs_input_grad[0]:
+            return None, None, None
+        scale = float(grad_loss.detach().to(device="cpu").item())
+        return _from_np(ctx_autograd.g_pos_np * scale, ctx_autograd.pos_ref), None, None
+
+
+def graph_laplacian(
+    positions: torch.Tensor,
+    csr_or_indices: GraphLaplacianCsr | torch.Tensor | np.ndarray,
+) -> torch.Tensor:
+    """Apply symmetric unnormalized graph Laplacian ``L = D - A`` to ``(V, 3)`` vertex positions."""
+    if isinstance(csr_or_indices, GraphLaplacianCsr):
+        csr = csr_or_indices
+    else:
+        idx_np = (
+            _to_u32_np(csr_or_indices)
+            if isinstance(csr_or_indices, torch.Tensor)
+            else np.ascontiguousarray(csr_or_indices, dtype=np.uint32)
+        )
+        csr = _cpu.build_graph_laplacian(int(positions.shape[0]), idx_np)
+    return _GraphLaplacianFn.apply(positions, csr)
+
+
+def laplacian_loss(
+    positions: torch.Tensor,
+    regularizer: Any,
+    opts: LaplacianRegularizerOptions | None = None,
+    *,
+    ctx: Any = None,
+) -> torch.Tensor:
+    """Compute scalar graph Laplacian shape preservation loss using a prebuilt regularizer."""
+    l_opts = opts if opts is not None else LaplacianRegularizerOptions()
+    if ctx is not None:
+        pos_np = _to_f32_np(positions)
+
+        class _GpuLapBridge(torch.autograd.Function):
+            @staticmethod
+            def forward(ca: Any, p: torch.Tensor) -> torch.Tensor:
+                val, g_np = regularizer.forward_backward(ctx, pos_np, l_opts)
+                ca.g_np = g_np
+                ca.p_ref = p
+                return torch.tensor(val, dtype=p.dtype, device=p.device)
+
+            @staticmethod
+            def backward(ca: Any, grad_loss: torch.Tensor):
+                if grad_loss is None or not ca.needs_input_grad[0]:
+                    return None
+                scale = float(grad_loss.detach().to(device="cpu").item())
+                return _from_np(ca.g_np * scale, ca.p_ref)
+
+        return _GpuLapBridge.apply(positions)
+    return _LaplacianLossFn.apply(positions, regularizer, l_opts)
+
+
+def tri_normals(
+    positions: torch.Tensor,
+    indices: torch.Tensor | np.ndarray,
+    *,
+    ctx: Any = None,
+) -> torch.Tensor:
+    """Compute unnormalized triangle cross-product normals ``(T, 3)``."""
+    idx_np = _to_u32_np(indices) if isinstance(indices, torch.Tensor) else np.ascontiguousarray(indices, dtype=np.uint32)
+    return _TriNormalsFn.apply(positions, idx_np, ctx)
+
+
+def normal_loss(
+    positions: torch.Tensor,
+    regularizer: Any,
+    opts: NormalRegularizerOptions | None = None,
+    *,
+    ctx: Any = None,
+) -> torch.Tensor:
+    """Compute scalar unit face normal regularization loss using a prebuilt regularizer."""
+    n_opts = opts if opts is not None else NormalRegularizerOptions()
+    if ctx is not None:
+        pos_np = _to_f32_np(positions)
+
+        class _GpuNormBridge(torch.autograd.Function):
+            @staticmethod
+            def forward(ca: Any, p: torch.Tensor) -> torch.Tensor:
+                val, g_np = regularizer.forward_backward(ctx, pos_np, n_opts)
+                ca.g_np = g_np
+                ca.p_ref = p
+                return torch.tensor(val, dtype=p.dtype, device=p.device)
+
+            @staticmethod
+            def backward(ca: Any, grad_loss: torch.Tensor):
+                if grad_loss is None or not ca.needs_input_grad[0]:
+                    return None
+                scale = float(grad_loss.detach().to(device="cpu").item())
+                return _from_np(ca.g_np * scale, ca.p_ref)
+
+        return _GpuNormBridge.apply(positions)
+    return _NormalLossFn.apply(positions, regularizer, n_opts)
+
+
+__all__ = [
+    "antialias",
+    "graph_laplacian",
+    "interpolate",
+    "laplacian_loss",
+    "normal_loss",
+    "rasterize",
+    "silhouette",
+    "texture",
+    "tri_normals",
+]

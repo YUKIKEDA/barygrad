@@ -248,6 +248,55 @@ namespace
             opt.set_antialias_mode(mode);
         }
 
+        void set_loss_options(const barygrad::CompositeLossOptions &opts) noexcept
+        {
+            opt.set_loss_options(opts);
+        }
+
+        void set_target_silhouette(const FloatArrayC &target_silhouette, float silhouette_weight, barygrad::LossKind kind)
+        {
+            const std::span<const float> span(target_silhouette.data(), target_silhouette.size());
+            nb::gil_scoped_release release;
+            unwrap_result(opt.set_target_silhouette(span, silhouette_weight, kind));
+        }
+
+        void set_laplacian_options(const barygrad::LaplacianRegularizerOptions &opts)
+        {
+            unwrap_result(opt.set_laplacian_options(opts));
+        }
+
+        void set_normal_options(const barygrad::NormalRegularizerOptions &opts)
+        {
+            unwrap_result(opt.set_normal_options(opts));
+        }
+
+        void set_optimizer_kind(barygrad::OptimizerKind kind) noexcept
+        {
+            opt.set_optimizer_kind(kind);
+        }
+
+        void set_uniform_adam_options(const barygrad::UniformAdamOptions &opts) noexcept
+        {
+            opt.set_uniform_adam_options(opts);
+        }
+
+        void set_learning_rate(float lr) noexcept
+        {
+            opt.set_learning_rate(lr);
+        }
+
+        uint64_t read_step_count() const
+        {
+            nb::gil_scoped_release release;
+            return unwrap_result(opt.read_step_count());
+        }
+
+        uint64_t read_skipped_steps() const
+        {
+            nb::gil_scoped_release release;
+            return unwrap_result(opt.read_skipped_steps());
+        }
+
         void reset_state()
         {
             unwrap_result(opt.reset_state());
@@ -368,6 +417,24 @@ NB_MODULE(_barygrad, m)
         .value("ANALYTICAL_BLEND", barygrad::AntialiasMode::AnalyticalBlend)
         .value("EDGE_GRAD_PASSTHROUGH", barygrad::AntialiasMode::EdgeGradPassthrough);
 
+    nb::enum_<barygrad::LossKind>(m, "LossKind")
+        .value("L2", barygrad::LossKind::L2)
+        .value("L1", barygrad::LossKind::L1);
+
+    nb::enum_<barygrad::LossDenominator>(m, "LossDenominator")
+        .value("ALL_PIXELS", barygrad::LossDenominator::AllPixels)
+        .value("ALL_ELEMENTS", barygrad::LossDenominator::AllElements)
+        .value("FOREGROUND_PIXELS", barygrad::LossDenominator::ForegroundPixels)
+        .value("SUM", barygrad::LossDenominator::Sum);
+
+    nb::enum_<barygrad::NonFiniteGradPolicy>(m, "NonFiniteGradPolicy")
+        .value("SKIP_ITERATION", barygrad::NonFiniteGradPolicy::SkipIteration)
+        .value("SKIP_ELEMENT", barygrad::NonFiniteGradPolicy::SkipElement);
+
+    nb::enum_<barygrad::OptimizerKind>(m, "OptimizerKind")
+        .value("ADAM", barygrad::OptimizerKind::Adam)
+        .value("UNIFORM_ADAM", barygrad::OptimizerKind::UniformAdam);
+
     // ── Core types & options ─────────────────────────────────────────────────
     nb::class_<barygrad::Resolution>(m, "Resolution")
         .def(nb::init<int, int>(), "width"_a = 0, "height"_a = 0)
@@ -481,6 +548,81 @@ NB_MODULE(_barygrad, m)
         .def_rw("beta2", &barygrad::AdamOptions::beta2)
         .def_rw("eps", &barygrad::AdamOptions::eps);
 
+    nb::class_<barygrad::LossTermConfig>(m, "LossTermConfig")
+        .def(nb::init<>())
+        .def("__init__", [](barygrad::LossTermConfig *self, bool enabled, barygrad::LossKind kind, barygrad::LossDenominator denominator, float weight, bool foreground_only)
+             { new (self) barygrad::LossTermConfig{enabled, kind, denominator, weight, foreground_only}; },
+             "enabled"_a = false,
+             "kind"_a = barygrad::LossKind::L2,
+             "denominator"_a = barygrad::LossDenominator::AllPixels,
+             "weight"_a = 1.0f,
+             "foreground_only"_a = false)
+        .def_rw("enabled", &barygrad::LossTermConfig::enabled)
+        .def_rw("kind", &barygrad::LossTermConfig::kind)
+        .def_rw("denominator", &barygrad::LossTermConfig::denominator)
+        .def_rw("weight", &barygrad::LossTermConfig::weight)
+        .def_rw("foreground_only", &barygrad::LossTermConfig::foreground_only);
+
+    nb::class_<barygrad::CompositeLossOptions>(m, "CompositeLossOptions")
+        .def(nb::init<>())
+        .def("__init__", [](barygrad::CompositeLossOptions *self, const barygrad::LossTermConfig &image, const barygrad::LossTermConfig &depth, const barygrad::LossTermConfig &silhouette)
+             { new (self) barygrad::CompositeLossOptions{image, depth, silhouette}; },
+             "image"_a = barygrad::LossTermConfig{true, barygrad::LossKind::L2, barygrad::LossDenominator::AllPixels, 1.0f, false},
+             "depth"_a = barygrad::LossTermConfig{false, barygrad::LossKind::L2, barygrad::LossDenominator::AllPixels, 0.0f, true},
+             "silhouette"_a = barygrad::LossTermConfig{false, barygrad::LossKind::L1, barygrad::LossDenominator::AllPixels, 0.0f, false})
+        .def_rw("image", &barygrad::CompositeLossOptions::image)
+        .def_rw("depth", &barygrad::CompositeLossOptions::depth)
+        .def_rw("silhouette", &barygrad::CompositeLossOptions::silhouette);
+
+    nb::class_<barygrad::GraphLaplacianCsr>(m, "GraphLaplacianCsr")
+        .def(nb::init<>())
+        .def_ro("num_vertices", &barygrad::GraphLaplacianCsr::num_vertices)
+        .def_prop_ro("vtx2idx_offset", [](const barygrad::GraphLaplacianCsr &c)
+                     {
+                         std::vector<uint32_t> copy(c.vtx2idx_offset.begin(), c.vtx2idx_offset.end());
+                         const std::size_t n = copy.size();
+                         return make_numpy_array(std::move(copy), {n});
+                     }, nb::rv_policy::move)
+        .def_prop_ro("idx2vtx", [](const barygrad::GraphLaplacianCsr &c)
+                     {
+                         std::vector<uint32_t> copy(c.idx2vtx.begin(), c.idx2vtx.end());
+                         const std::size_t n = copy.size();
+                         return make_numpy_array(std::move(copy), {n});
+                     }, nb::rv_policy::move);
+
+    nb::class_<barygrad::LaplacianRegularizerOptions>(m, "LaplacianRegularizerOptions")
+        .def(nb::init<>())
+        .def("__init__", [](barygrad::LaplacianRegularizerOptions *self, float weight, bool normalize_by_initial_area)
+             { new (self) barygrad::LaplacianRegularizerOptions{weight, normalize_by_initial_area}; },
+             "weight"_a = 1.0f, "normalize_by_initial_area"_a = false)
+        .def_rw("weight", &barygrad::LaplacianRegularizerOptions::weight)
+        .def_rw("normalize_by_initial_area", &barygrad::LaplacianRegularizerOptions::normalize_by_initial_area);
+
+    nb::class_<barygrad::NormalRegularizerOptions>(m, "NormalRegularizerOptions")
+        .def(nb::init<>())
+        .def("__init__", [](barygrad::NormalRegularizerOptions *self, float weight, float eps)
+             { new (self) barygrad::NormalRegularizerOptions{weight, eps}; },
+             "weight"_a = 1.0f, "eps"_a = 1e-12f)
+        .def_rw("weight", &barygrad::NormalRegularizerOptions::weight)
+        .def_rw("eps", &barygrad::NormalRegularizerOptions::eps);
+
+    nb::class_<barygrad::UniformAdamOptions>(m, "UniformAdamOptions")
+        .def(nb::init<>())
+        .def("__init__", [](barygrad::UniformAdamOptions *self, float lr, float beta1, float beta2, float eps, uint32_t vector_dim, barygrad::NonFiniteGradPolicy non_finite_policy)
+             { new (self) barygrad::UniformAdamOptions{lr, beta1, beta2, eps, vector_dim, non_finite_policy}; },
+             "lr"_a = 1e-2f,
+             "beta1"_a = 0.9f,
+             "beta2"_a = 0.999f,
+             "eps"_a = 1e-8f,
+             "vector_dim"_a = 3u,
+             "non_finite_policy"_a = barygrad::NonFiniteGradPolicy::SkipIteration)
+        .def_rw("lr", &barygrad::UniformAdamOptions::lr)
+        .def_rw("beta1", &barygrad::UniformAdamOptions::beta1)
+        .def_rw("beta2", &barygrad::UniformAdamOptions::beta2)
+        .def_rw("eps", &barygrad::UniformAdamOptions::eps)
+        .def_rw("vector_dim", &barygrad::UniformAdamOptions::vector_dim)
+        .def_rw("non_finite_policy", &barygrad::UniformAdamOptions::non_finite_policy);
+
     // ── GeometryBuffer ───────────────────────────────────────────────────────
     nb::class_<barygrad::GeometryBuffer>(m, "GeometryBuffer")
         .def(nb::init<>())
@@ -539,6 +681,39 @@ NB_MODULE(_barygrad, m)
         .def_prop_ro("options", &barygrad::Adam::options)
         .def_prop_ro("step_count", &barygrad::Adam::step_count)
         .def("step", [](barygrad::Adam &self, FloatArrayMutC params, FloatArrayC grads)
+             {
+                 std::span<float> p(params.data(), params.size());
+                 std::span<const float> g(grads.data(), grads.size());
+                 nb::gil_scoped_release release;
+                 unwrap_result(self.step(p, g));
+             },
+             "params"_a, "grads"_a);
+
+    nb::class_<barygrad::UniformAdam>(m, "UniformAdam")
+        .def(nb::init<std::size_t, barygrad::UniformAdamOptions>(),
+             "num_params"_a,
+             "opts"_a = barygrad::UniformAdamOptions{})
+        .def("reset", &barygrad::UniformAdam::reset)
+        .def("set_lr", &barygrad::UniformAdam::set_lr, "lr"_a)
+        .def("set_non_finite_policy", &barygrad::UniformAdam::set_non_finite_policy, "policy"_a)
+        .def_prop_ro("options", &barygrad::UniformAdam::options)
+        .def_prop_ro("step_count", &barygrad::UniformAdam::step_count)
+        .def_prop_ro("skipped_steps", &barygrad::UniformAdam::skipped_steps)
+        .def_prop_ro("g1", [](const barygrad::UniformAdam &self)
+                     {
+                         const auto s = self.g1();
+                         std::vector<float> copy(s.begin(), s.end());
+                         const std::size_t n = copy.size();
+                         return make_numpy_array(std::move(copy), {n});
+                     }, nb::rv_policy::move)
+        .def_prop_ro("g2", [](const barygrad::UniformAdam &self)
+                     {
+                         const auto s = self.g2();
+                         std::vector<float> copy(s.begin(), s.end());
+                         const std::size_t n = copy.size();
+                         return make_numpy_array(std::move(copy), {n});
+                     }, nb::rv_policy::move)
+        .def("step", [](barygrad::UniformAdam &self, FloatArrayMutC params, FloatArrayC grads)
              {
                  std::span<float> p(params.data(), params.size());
                  std::span<const float> g(grads.data(), grads.size());
@@ -789,6 +964,207 @@ NB_MODULE(_barygrad, m)
             },
             "geom"_a, "foreground_value"_a = 1.0f, "background_value"_a = 0.0f);
 
+    cpu.def("loss", [](const FloatArrayC &pred, const FloatArrayC &target, barygrad::LossKind kind, barygrad::LossDenominator denominator, float weight, const barygrad::GeometryBuffer *geom, bool foreground_only)
+            {
+                const bool is_hwc = (pred.ndim() == 3);
+                if (pred.ndim() != 2 && pred.ndim() != 3)
+                    throw nb::value_error("pred must have shape (H, W) or (H, W, C)");
+                if (pred.ndim() != target.ndim() ||
+                    pred.shape(0) != target.shape(0) ||
+                    pred.shape(1) != target.shape(1) ||
+                    (is_hwc && pred.shape(2) != target.shape(2)))
+                    throw nb::value_error("pred and target shapes must match");
+                const barygrad::Resolution res{static_cast<int>(pred.shape(1)), static_cast<int>(pred.shape(0))};
+                const int C = is_hwc ? static_cast<int>(pred.shape(2)) : 1;
+                std::vector<float> grad(pred.size(), 0.0f);
+                float val = 0.0f;
+                {
+                    nb::gil_scoped_release release;
+                    val = unwrap_result(barygrad::cpu::loss(
+                        res, C,
+                        std::span<const float>(pred.data(), pred.size()),
+                        std::span<const float>(target.data(), target.size()),
+                        grad, kind, denominator, weight, geom, foreground_only));
+                }
+                const auto h = static_cast<std::size_t>(res.height);
+                const auto w = static_cast<std::size_t>(res.width);
+                auto grad_arr = is_hwc
+                                    ? make_numpy_array(std::move(grad), {h, w, static_cast<std::size_t>(C)})
+                                    : make_numpy_array(std::move(grad), {h, w});
+                return std::make_tuple(val, std::move(grad_arr));
+            },
+            "pred"_a, "target"_a,
+            "kind"_a = barygrad::LossKind::L2,
+            "denominator"_a = barygrad::LossDenominator::AllPixels,
+            "weight"_a = 1.0f,
+            "geom"_a = nb::none(),
+            "foreground_only"_a = false);
+
+    cpu.def("composite_loss", [](const ResolutionArg &res_arg, int image_channels, const std::optional<FloatArrayC> &pred_image, const std::optional<FloatArrayC> &target_image, const barygrad::GeometryBuffer *geom, const std::optional<FloatArrayC> &target_depth, const std::optional<FloatArrayC> &pred_silhouette, const std::optional<FloatArrayC> &target_silhouette, const barygrad::CompositeLossOptions &opts)
+            {
+                const auto res = to_resolution(res_arg);
+                const std::size_t n_pix = res.num_pixels();
+                barygrad::cpu::CompositeLossInput in{};
+                in.resolution = res;
+                in.image_channels = image_channels;
+                if (pred_image.has_value())
+                    in.pred_image = std::span<const float>(pred_image->data(), pred_image->size());
+                if (target_image.has_value())
+                    in.target_image = std::span<const float>(target_image->data(), target_image->size());
+                in.geom = geom;
+                if (target_depth.has_value())
+                    in.target_depth = std::span<const float>(target_depth->data(), target_depth->size());
+                if (pred_silhouette.has_value())
+                    in.pred_silhouette = std::span<const float>(pred_silhouette->data(), pred_silhouette->size());
+                if (target_silhouette.has_value())
+                    in.target_silhouette = std::span<const float>(target_silhouette->data(), target_silhouette->size());
+
+                std::vector<float> g_img((opts.image.enabled && image_channels > 0) ? (n_pix * static_cast<std::size_t>(image_channels)) : 0, 0.0f);
+                std::vector<float> g_dep(opts.depth.enabled ? n_pix : 0, 0.0f);
+                std::vector<float> g_sil(opts.silhouette.enabled ? n_pix : 0, 0.0f);
+                barygrad::cpu::CompositeLossGradOutput gout{g_img, g_dep, g_sil};
+                float val = 0.0f;
+                {
+                    nb::gil_scoped_release release;
+                    val = unwrap_result(barygrad::cpu::composite_loss(in, opts, gout));
+                }
+                const auto h = static_cast<std::size_t>(res.height);
+                const auto w = static_cast<std::size_t>(res.width);
+                nb::object img_grad_obj = g_img.empty() ? nb::none() : nb::cast(make_numpy_array(std::move(g_img), {h, w, static_cast<std::size_t>(image_channels)}));
+                nb::object dep_grad_obj = g_dep.empty() ? nb::none() : nb::cast(make_numpy_array(std::move(g_dep), {h, w}));
+                nb::object sil_grad_obj = g_sil.empty() ? nb::none() : nb::cast(make_numpy_array(std::move(g_sil), {h, w}));
+                return std::make_tuple(val, img_grad_obj, dep_grad_obj, sil_grad_obj);
+            },
+            "resolution"_a, "image_channels"_a = 3,
+            "pred_image"_a = nb::none(), "target_image"_a = nb::none(),
+            "geom"_a = nb::none(), "target_depth"_a = nb::none(),
+            "pred_silhouette"_a = nb::none(), "target_silhouette"_a = nb::none(),
+            "opts"_a = barygrad::CompositeLossOptions{});
+
+    cpu.def("mesh_surface_area", [](const FloatArrayC &positions, const Uint32ArrayC &indices)
+            {
+                const auto mesh = to_mesh_view(positions, indices);
+                nb::gil_scoped_release release;
+                return unwrap_result(barygrad::cpu::mesh_surface_area(mesh));
+            },
+            "positions"_a, "indices"_a);
+
+    cpu.def("build_graph_laplacian", [](std::size_t num_vertices, const Uint32ArrayC &indices)
+            {
+                const std::span<const uint32_t> idx(indices.data(), indices.size());
+                nb::gil_scoped_release release;
+                return unwrap_result(barygrad::cpu::build_graph_laplacian(num_vertices, idx));
+            },
+            "num_vertices"_a, "indices"_a);
+
+    cpu.def("multiply_graph_laplacian", [](const barygrad::GraphLaplacianCsr &csr, const FloatArrayC &in_vec3)
+            {
+                if (in_vec3.ndim() != 2 || in_vec3.shape(1) != 3)
+                    throw nb::value_error("in_vec3 must have shape (V, 3)");
+                std::vector<float> out(in_vec3.shape(0) * 3, 0.0f);
+                {
+                    nb::gil_scoped_release release;
+                    unwrap_result(barygrad::cpu::multiply_graph_laplacian(
+                        csr, std::span<const float>(in_vec3.data(), in_vec3.size()), out));
+                }
+                return make_numpy_array(std::move(out), {in_vec3.shape(0), std::size_t{3}});
+            },
+            "csr"_a, "in_vec3"_a);
+
+    nb::class_<barygrad::cpu::LaplacianRegularizer>(cpu, "LaplacianRegularizer")
+        .def_static("create", [](const FloatArrayC &positions, const Uint32ArrayC &indices)
+                    {
+                        const auto mesh = to_mesh_view(positions, indices);
+                        nb::gil_scoped_release release;
+                        return unwrap_result(barygrad::cpu::LaplacianRegularizer::create(mesh));
+                    },
+                    "positions"_a, "indices"_a)
+        .def_prop_ro("num_vertices", &barygrad::cpu::LaplacianRegularizer::num_vertices)
+        .def_prop_ro("initial_surface_area", &barygrad::cpu::LaplacianRegularizer::initial_surface_area)
+        .def_prop_ro("csr", &barygrad::cpu::LaplacianRegularizer::csr)
+        .def_prop_ro("initial_laplacian", [](const barygrad::cpu::LaplacianRegularizer &self)
+                     {
+                         const auto s = self.initial_laplacian();
+                         std::vector<float> copy(s.begin(), s.end());
+                         return make_numpy_array(std::move(copy), {self.num_vertices(), std::size_t{3}});
+                     }, nb::rv_policy::move)
+        .def("forward_backward", [](const barygrad::cpu::LaplacianRegularizer &self, const FloatArrayC &positions, const barygrad::LaplacianRegularizerOptions &opts)
+             {
+                 const std::size_t nv = self.num_vertices();
+                 std::vector<float> grad(nv * 3, 0.0f);
+                 float val = 0.0f;
+                 {
+                     nb::gil_scoped_release release;
+                     val = unwrap_result(self.forward_backward(
+                         std::span<const float>(positions.data(), positions.size()), grad, opts));
+                 }
+                 return std::make_tuple(val, make_numpy_array(std::move(grad), {nv, std::size_t{3}}));
+             },
+             "positions"_a, "opts"_a = barygrad::LaplacianRegularizerOptions{});
+
+    cpu.def("tri_normals", [](const FloatArrayC &positions, const Uint32ArrayC &indices)
+            {
+                const auto mesh = to_mesh_view(positions, indices);
+                const std::size_t nt = mesh.num_triangles();
+                std::vector<float> out(nt * 3, 0.0f);
+                {
+                    nb::gil_scoped_release release;
+                    unwrap_result(barygrad::cpu::tri_normals(mesh, out));
+                }
+                return make_numpy_array(std::move(out), {nt, std::size_t{3}});
+            },
+            "positions"_a, "indices"_a);
+
+    cpu.def("tri_normals_backward", [](const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &dL_d_normals)
+            {
+                const auto mesh = to_mesh_view(positions, indices);
+                const std::size_t nv = mesh.num_vertices();
+                std::vector<float> grad(nv * 3, 0.0f);
+                {
+                    nb::gil_scoped_release release;
+                    unwrap_result(barygrad::cpu::tri_normals_backward(
+                        mesh, std::span<const float>(dL_d_normals.data(), dL_d_normals.size()), grad));
+                }
+                return make_numpy_array(std::move(grad), {nv, std::size_t{3}});
+            },
+            "positions"_a, "indices"_a, "dL_d_normals"_a);
+
+    nb::class_<barygrad::cpu::NormalRegularizer>(cpu, "NormalRegularizer")
+        .def_static("create", [](const FloatArrayC &positions, const Uint32ArrayC &indices, float init_eps)
+                    {
+                        const auto mesh = to_mesh_view(positions, indices);
+                        nb::gil_scoped_release release;
+                        return unwrap_result(barygrad::cpu::NormalRegularizer::create(mesh, init_eps));
+                    },
+                    "positions"_a, "indices"_a, "init_eps"_a = 1e-12f)
+        .def_prop_ro("num_vertices", &barygrad::cpu::NormalRegularizer::num_vertices)
+        .def_prop_ro("num_triangles", &barygrad::cpu::NormalRegularizer::num_triangles)
+        .def_prop_ro("initial_unit_normals", [](const barygrad::cpu::NormalRegularizer &self)
+                     {
+                         const auto s = self.initial_unit_normals();
+                         std::vector<float> copy(s.begin(), s.end());
+                         return make_numpy_array(std::move(copy), {self.num_triangles(), std::size_t{3}});
+                     }, nb::rv_policy::move)
+        .def_prop_ro("valid_mask", [](const barygrad::cpu::NormalRegularizer &self)
+                     {
+                         const auto s = self.valid_mask();
+                         std::vector<float> copy(s.begin(), s.end());
+                         return make_numpy_array(std::move(copy), {self.num_triangles()});
+                     }, nb::rv_policy::move)
+        .def("forward_backward", [](const barygrad::cpu::NormalRegularizer &self, const FloatArrayC &positions, const barygrad::NormalRegularizerOptions &opts)
+             {
+                 const std::size_t nv = self.num_vertices();
+                 std::vector<float> grad(nv * 3, 0.0f);
+                 float val = 0.0f;
+                 {
+                     nb::gil_scoped_release release;
+                     val = unwrap_result(self.forward_backward(
+                         std::span<const float>(positions.data(), positions.size()), grad, opts));
+                 }
+                 return std::make_tuple(val, make_numpy_array(std::move(grad), {nv, std::size_t{3}}));
+             },
+             "positions"_a, "opts"_a = barygrad::NormalRegularizerOptions{});
+
     // ── Direct3D 12 backend submodule (Windows) ──────────────────────────────
 #ifdef BARYGRAD_HAS_D3D12
     auto d3d12 = m.def_submodule("d3d12", "Direct3D 12 GPU differentiable rasterization backend");
@@ -980,6 +1356,16 @@ NB_MODULE(_barygrad, m)
              "ctx"_a, "resolution"_a, "attr_channels"_a = 3)
         .def("set_adam_options", &PyD3D12Optimizer::set_adam_options, "opts"_a)
         .def("set_antialias_mode", &PyD3D12Optimizer::set_antialias_mode, "mode"_a)
+        .def("set_loss_options", &PyD3D12Optimizer::set_loss_options, "opts"_a)
+        .def("set_target_silhouette", &PyD3D12Optimizer::set_target_silhouette,
+             "target_silhouette"_a, "silhouette_weight"_a = 1.0f, "kind"_a = barygrad::LossKind::L1)
+        .def("set_laplacian_options", &PyD3D12Optimizer::set_laplacian_options, "opts"_a)
+        .def("set_normal_options", &PyD3D12Optimizer::set_normal_options, "opts"_a)
+        .def("set_optimizer_kind", &PyD3D12Optimizer::set_optimizer_kind, "kind"_a)
+        .def("set_uniform_adam_options", &PyD3D12Optimizer::set_uniform_adam_options, "opts"_a)
+        .def("set_learning_rate", &PyD3D12Optimizer::set_learning_rate, "lr"_a)
+        .def("read_step_count", &PyD3D12Optimizer::read_step_count)
+        .def("read_skipped_steps", &PyD3D12Optimizer::read_skipped_steps)
         .def("reset_state", &PyD3D12Optimizer::reset_state)
         .def("set_scene", &PyD3D12Optimizer::set_scene,
              "positions"_a, "indices"_a, "vtx_attr"_a, "mvp"_a,
@@ -1344,5 +1730,263 @@ NB_MODULE(_barygrad, m)
               },
               "ctx"_a, "params"_a, "grads"_a, "exp_avg"_a, "exp_avg_sq"_a, "num_floats"_a, "step"_a,
               "opts"_a = barygrad::AdamOptions{}, "lr"_a = -1.0f, "zero_grad"_a = true);
+
+    nb::class_<barygrad::d3d12::UniformAdamStateInfo>(d3d12, "UniformAdamStateInfo")
+        .def_ro("step_count", &barygrad::d3d12::UniformAdamStateInfo::step_count)
+        .def_ro("skipped_steps", &barygrad::d3d12::UniformAdamStateInfo::skipped_steps);
+
+    d3d12.def("create_uniform_adam_state_gpu", [](barygrad::d3d12::Context &ctx)
+              {
+                  nb::gil_scoped_release release;
+                  return unwrap_result(barygrad::d3d12::create_uniform_adam_state_gpu(ctx));
+              },
+              "ctx"_a);
+
+    d3d12.def("read_uniform_adam_state", [](barygrad::d3d12::Context &ctx, const barygrad::d3d12::DeviceBuffer &state_buf)
+              {
+                  nb::gil_scoped_release release;
+                  return unwrap_result(barygrad::d3d12::read_uniform_adam_state(ctx, state_buf));
+              },
+              "ctx"_a, "state_buf"_a);
+
+    d3d12.def("uniform_adam_step_gpu", [](barygrad::d3d12::Context &ctx, barygrad::d3d12::DeviceBuffer &params, barygrad::d3d12::DeviceBuffer &grads, barygrad::d3d12::DeviceBuffer &g1, barygrad::d3d12::DeviceBuffer &g2, barygrad::d3d12::DeviceBuffer &state_buf, std::size_t num_floats, const barygrad::UniformAdamOptions &opts, float lr, bool zero_grad)
+              {
+                  nb::gil_scoped_release release;
+                  unwrap_result(barygrad::d3d12::uniform_adam_step_gpu(
+                      ctx, params, grads, g1, g2, state_buf, num_floats, opts, lr, zero_grad));
+              },
+              "ctx"_a, "params"_a, "grads"_a, "g1"_a, "g2"_a, "state_buf"_a, "num_floats"_a,
+              "opts"_a = barygrad::UniformAdamOptions{}, "lr"_a = -1.0f, "zero_grad"_a = true);
+
+    d3d12.def("loss", [](barygrad::d3d12::Context &ctx, const FloatArrayC &pred, const FloatArrayC &target, barygrad::LossKind kind, barygrad::LossDenominator denominator, float weight, const barygrad::GeometryBuffer *geom, bool foreground_only)
+              {
+                  const bool is_hwc = (pred.ndim() == 3);
+                  if (pred.ndim() != 2 && pred.ndim() != 3)
+                      throw nb::value_error("pred must have shape (H, W) or (H, W, C)");
+                  if (pred.ndim() != target.ndim() ||
+                      pred.shape(0) != target.shape(0) ||
+                      pred.shape(1) != target.shape(1) ||
+                      (is_hwc && pred.shape(2) != target.shape(2)))
+                      throw nb::value_error("pred and target shapes must match");
+                  const barygrad::Resolution res{static_cast<int>(pred.shape(1)), static_cast<int>(pred.shape(0))};
+                  const int C = is_hwc ? static_cast<int>(pred.shape(2)) : 1;
+                  std::vector<float> grad(pred.size(), 0.0f);
+                  float val = 0.0f;
+                  {
+                      nb::gil_scoped_release release;
+                      val = unwrap_result(barygrad::d3d12::loss(
+                          ctx, res, C,
+                          std::span<const float>(pred.data(), pred.size()),
+                          std::span<const float>(target.data(), target.size()),
+                          grad, kind, denominator, weight, geom, foreground_only));
+                  }
+                  const auto h = static_cast<std::size_t>(res.height);
+                  const auto w = static_cast<std::size_t>(res.width);
+                  auto grad_arr = is_hwc
+                                      ? make_numpy_array(std::move(grad), {h, w, static_cast<std::size_t>(C)})
+                                      : make_numpy_array(std::move(grad), {h, w});
+                  return std::make_tuple(val, std::move(grad_arr));
+              },
+              "ctx"_a, "pred"_a, "target"_a,
+              "kind"_a = barygrad::LossKind::L2,
+              "denominator"_a = barygrad::LossDenominator::AllPixels,
+              "weight"_a = 1.0f,
+              "geom"_a = nb::none(),
+              "foreground_only"_a = false);
+
+    d3d12.def("loss_gpu", [](barygrad::d3d12::Context &ctx, const ResolutionArg &res_arg, int num_channels, const barygrad::d3d12::DeviceBuffer &pred, const barygrad::d3d12::DeviceBuffer &target, barygrad::d3d12::DeviceBuffer *out_grad, barygrad::d3d12::DeviceBuffer *out_loss_scalar, barygrad::LossKind kind, barygrad::LossDenominator denominator, float weight, const barygrad::d3d12::DeviceBuffer *geom, bool foreground_only)
+              {
+                  const auto res = to_resolution(res_arg);
+                  nb::gil_scoped_release release;
+                  unwrap_result(barygrad::d3d12::loss_gpu(
+                      ctx, res, num_channels, pred, target, out_grad, out_loss_scalar,
+                      kind, denominator, weight, geom, foreground_only));
+              },
+              "ctx"_a, "resolution"_a, "num_channels"_a, "pred"_a, "target"_a,
+              "out_grad"_a = nb::none(), "out_loss_scalar"_a = nb::none(),
+              "kind"_a = barygrad::LossKind::L2,
+              "denominator"_a = barygrad::LossDenominator::AllPixels,
+              "weight"_a = 1.0f,
+              "geom"_a = nb::none(),
+              "foreground_only"_a = false);
+
+    d3d12.def("composite_loss", [](barygrad::d3d12::Context &ctx, const ResolutionArg &res_arg, int image_channels, const std::optional<FloatArrayC> &pred_image, const std::optional<FloatArrayC> &target_image, const barygrad::GeometryBuffer *geom, const std::optional<FloatArrayC> &target_depth, const std::optional<FloatArrayC> &pred_silhouette, const std::optional<FloatArrayC> &target_silhouette, const barygrad::CompositeLossOptions &opts)
+              {
+                  const auto res = to_resolution(res_arg);
+                  const std::size_t n_pix = res.num_pixels();
+                  barygrad::cpu::CompositeLossInput in{};
+                  in.resolution = res;
+                  in.image_channels = image_channels;
+                  if (pred_image.has_value())
+                      in.pred_image = std::span<const float>(pred_image->data(), pred_image->size());
+                  if (target_image.has_value())
+                      in.target_image = std::span<const float>(target_image->data(), target_image->size());
+                  in.geom = geom;
+                  if (target_depth.has_value())
+                      in.target_depth = std::span<const float>(target_depth->data(), target_depth->size());
+                  if (pred_silhouette.has_value())
+                      in.pred_silhouette = std::span<const float>(pred_silhouette->data(), pred_silhouette->size());
+                  if (target_silhouette.has_value())
+                      in.target_silhouette = std::span<const float>(target_silhouette->data(), target_silhouette->size());
+
+                  std::vector<float> g_img((opts.image.enabled && image_channels > 0) ? (n_pix * static_cast<std::size_t>(image_channels)) : 0, 0.0f);
+                  std::vector<float> g_dep(opts.depth.enabled ? n_pix : 0, 0.0f);
+                  std::vector<float> g_sil(opts.silhouette.enabled ? n_pix : 0, 0.0f);
+                  barygrad::cpu::CompositeLossGradOutput gout{g_img, g_dep, g_sil};
+                  float val = 0.0f;
+                  {
+                      nb::gil_scoped_release release;
+                      val = unwrap_result(barygrad::d3d12::composite_loss(ctx, in, opts, gout));
+                  }
+                  const auto h = static_cast<std::size_t>(res.height);
+                  const auto w = static_cast<std::size_t>(res.width);
+                  nb::object img_grad_obj = g_img.empty() ? nb::none() : nb::cast(make_numpy_array(std::move(g_img), {h, w, static_cast<std::size_t>(image_channels)}));
+                  nb::object dep_grad_obj = g_dep.empty() ? nb::none() : nb::cast(make_numpy_array(std::move(g_dep), {h, w}));
+                  nb::object sil_grad_obj = g_sil.empty() ? nb::none() : nb::cast(make_numpy_array(std::move(g_sil), {h, w}));
+                  return std::make_tuple(val, img_grad_obj, dep_grad_obj, sil_grad_obj);
+              },
+              "ctx"_a, "resolution"_a, "image_channels"_a = 3,
+              "pred_image"_a = nb::none(), "target_image"_a = nb::none(),
+              "geom"_a = nb::none(), "target_depth"_a = nb::none(),
+              "pred_silhouette"_a = nb::none(), "target_silhouette"_a = nb::none(),
+              "opts"_a = barygrad::CompositeLossOptions{});
+
+    d3d12.def("composite_loss_gpu", [](barygrad::d3d12::Context &ctx, const ResolutionArg &res_arg, int image_channels, const barygrad::d3d12::DeviceBuffer *pred_image, const barygrad::d3d12::DeviceBuffer *target_image, const barygrad::d3d12::DeviceBuffer *geom, const barygrad::d3d12::DeviceBuffer *target_depth, const barygrad::d3d12::DeviceBuffer *pred_silhouette, const barygrad::d3d12::DeviceBuffer *target_silhouette, const barygrad::CompositeLossOptions &opts, barygrad::d3d12::DeviceBuffer *out_dL_d_image, barygrad::d3d12::DeviceBuffer *out_dL_d_depth, barygrad::d3d12::DeviceBuffer *out_dL_d_silhouette, barygrad::d3d12::DeviceBuffer *out_loss_scalar)
+              {
+                  const auto res = to_resolution(res_arg);
+                  barygrad::d3d12::GpuCompositeLossInput in{
+                      res, image_channels, pred_image, target_image, geom,
+                      target_depth, pred_silhouette, target_silhouette};
+                  barygrad::d3d12::GpuCompositeLossGradOutput gout{
+                      out_dL_d_image, out_dL_d_depth, out_dL_d_silhouette};
+                  nb::gil_scoped_release release;
+                  unwrap_result(barygrad::d3d12::composite_loss_gpu(ctx, in, opts, gout, out_loss_scalar));
+              },
+              "ctx"_a, "resolution"_a, "image_channels"_a = 3,
+              "pred_image"_a = nb::none(), "target_image"_a = nb::none(),
+              "geom"_a = nb::none(), "target_depth"_a = nb::none(),
+              "pred_silhouette"_a = nb::none(), "target_silhouette"_a = nb::none(),
+              "opts"_a = barygrad::CompositeLossOptions{},
+              "out_dL_d_image"_a = nb::none(), "out_dL_d_depth"_a = nb::none(),
+              "out_dL_d_silhouette"_a = nb::none(), "out_loss_scalar"_a = nb::none());
+
+    d3d12.def("multiply_graph_laplacian_gpu", [](barygrad::d3d12::Context &ctx, std::size_t num_vertices, const barygrad::d3d12::DeviceBuffer &vtx2idx_offset, const barygrad::d3d12::DeviceBuffer &idx2vtx, const barygrad::d3d12::DeviceBuffer &in_vec3, barygrad::d3d12::DeviceBuffer &out_vec3)
+              {
+                  nb::gil_scoped_release release;
+                  unwrap_result(barygrad::d3d12::multiply_graph_laplacian_gpu(
+                      ctx, num_vertices, vtx2idx_offset, idx2vtx, in_vec3, out_vec3));
+              },
+              "ctx"_a, "num_vertices"_a, "vtx2idx_offset"_a, "idx2vtx"_a, "in_vec3"_a, "out_vec3"_a);
+
+    nb::class_<barygrad::d3d12::GpuLaplacianRegularizer>(d3d12, "GpuLaplacianRegularizer")
+        .def_static("create", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices)
+                    {
+                        const auto mesh = to_mesh_view(positions, indices);
+                        nb::gil_scoped_release release;
+                        return unwrap_result(barygrad::d3d12::GpuLaplacianRegularizer::create(ctx, mesh));
+                    },
+                    "ctx"_a, "positions"_a, "indices"_a)
+        .def_prop_ro("num_vertices", &barygrad::d3d12::GpuLaplacianRegularizer::num_vertices)
+        .def_prop_ro("initial_surface_area", &barygrad::d3d12::GpuLaplacianRegularizer::initial_surface_area)
+        .def("valid", &barygrad::d3d12::GpuLaplacianRegularizer::valid)
+        .def("forward_backward_gpu", [](const barygrad::d3d12::GpuLaplacianRegularizer &self, barygrad::d3d12::Context &ctx, const barygrad::d3d12::DeviceBuffer &d_positions, barygrad::d3d12::DeviceBuffer *d_dL_d_positions, const barygrad::LaplacianRegularizerOptions &opts, barygrad::d3d12::DeviceBuffer *out_loss_scalar, bool accumulate_scalar_loss)
+             {
+                 nb::gil_scoped_release release;
+                 unwrap_result(self.forward_backward_gpu(
+                     ctx, d_positions, d_dL_d_positions, opts, out_loss_scalar, accumulate_scalar_loss));
+             },
+             "ctx"_a, "d_positions"_a, "d_dL_d_positions"_a = nb::none(),
+             "opts"_a = barygrad::LaplacianRegularizerOptions{},
+             "out_loss_scalar"_a = nb::none(), "accumulate_scalar_loss"_a = false)
+        .def("forward_backward", [](const barygrad::d3d12::GpuLaplacianRegularizer &self, barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const barygrad::LaplacianRegularizerOptions &opts)
+             {
+                 const std::size_t nv = self.num_vertices();
+                 std::vector<float> grad(nv * 3, 0.0f);
+                 float val = 0.0f;
+                 {
+                     nb::gil_scoped_release release;
+                     val = unwrap_result(self.forward_backward(
+                         ctx, std::span<const float>(positions.data(), positions.size()), grad, opts));
+                 }
+                 return std::make_tuple(val, make_numpy_array(std::move(grad), {nv, std::size_t{3}}));
+             },
+             "ctx"_a, "positions"_a, "opts"_a = barygrad::LaplacianRegularizerOptions{});
+
+    d3d12.def("tri_normals", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices)
+              {
+                  const auto mesh = to_mesh_view(positions, indices);
+                  const std::size_t nt = mesh.num_triangles();
+                  std::vector<float> out(nt * 3, 0.0f);
+                  {
+                      nb::gil_scoped_release release;
+                      unwrap_result(barygrad::d3d12::tri_normals(ctx, mesh, out));
+                  }
+                  return make_numpy_array(std::move(out), {nt, std::size_t{3}});
+              },
+              "ctx"_a, "positions"_a, "indices"_a);
+
+    d3d12.def("tri_normals_backward", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &dL_d_normals)
+              {
+                  const auto mesh = to_mesh_view(positions, indices);
+                  const std::size_t nv = mesh.num_vertices();
+                  std::vector<float> grad(nv * 3, 0.0f);
+                  {
+                      nb::gil_scoped_release release;
+                      unwrap_result(barygrad::d3d12::tri_normals_backward(
+                          ctx, mesh, std::span<const float>(dL_d_normals.data(), dL_d_normals.size()), grad));
+                  }
+                  return make_numpy_array(std::move(grad), {nv, std::size_t{3}});
+              },
+              "ctx"_a, "positions"_a, "indices"_a, "dL_d_normals"_a);
+
+    d3d12.def("tri_normals_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, barygrad::d3d12::DeviceBuffer &out_normals)
+              {
+                  const auto m = mesh.to_cpp();
+                  nb::gil_scoped_release release;
+                  unwrap_result(barygrad::d3d12::tri_normals_gpu(ctx, m, out_normals));
+              },
+              "ctx"_a, "mesh"_a, "out_normals"_a);
+
+    d3d12.def("tri_normals_backward_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, const barygrad::d3d12::DeviceBuffer &dL_d_normals, barygrad::d3d12::DeviceBuffer &dL_d_positions)
+              {
+                  const auto m = mesh.to_cpp();
+                  nb::gil_scoped_release release;
+                  unwrap_result(barygrad::d3d12::tri_normals_backward_gpu(ctx, m, dL_d_normals, dL_d_positions));
+              },
+              "ctx"_a, "mesh"_a, "dL_d_normals"_a, "dL_d_positions"_a);
+
+    nb::class_<barygrad::d3d12::GpuNormalRegularizer>(d3d12, "GpuNormalRegularizer")
+        .def_static("create", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices, float init_eps)
+                    {
+                        const auto mesh = to_mesh_view(positions, indices);
+                        nb::gil_scoped_release release;
+                        return unwrap_result(barygrad::d3d12::GpuNormalRegularizer::create(ctx, mesh, init_eps));
+                    },
+                    "ctx"_a, "positions"_a, "indices"_a, "init_eps"_a = 1e-12f)
+        .def_prop_ro("num_vertices", &barygrad::d3d12::GpuNormalRegularizer::num_vertices)
+        .def_prop_ro("num_triangles", &barygrad::d3d12::GpuNormalRegularizer::num_triangles)
+        .def("valid", &barygrad::d3d12::GpuNormalRegularizer::valid)
+        .def("forward_backward_gpu", [](const barygrad::d3d12::GpuNormalRegularizer &self, barygrad::d3d12::Context &ctx, const barygrad::d3d12::DeviceBuffer &d_positions, barygrad::d3d12::DeviceBuffer *d_dL_d_positions, const barygrad::NormalRegularizerOptions &opts, barygrad::d3d12::DeviceBuffer *out_loss_scalar, bool accumulate_scalar_loss)
+             {
+                 nb::gil_scoped_release release;
+                 unwrap_result(self.forward_backward_gpu(
+                     ctx, d_positions, d_dL_d_positions, opts, out_loss_scalar, accumulate_scalar_loss));
+             },
+             "ctx"_a, "d_positions"_a, "d_dL_d_positions"_a = nb::none(),
+             "opts"_a = barygrad::NormalRegularizerOptions{},
+             "out_loss_scalar"_a = nb::none(), "accumulate_scalar_loss"_a = false)
+        .def("forward_backward", [](const barygrad::d3d12::GpuNormalRegularizer &self, barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const barygrad::NormalRegularizerOptions &opts)
+             {
+                 const std::size_t nv = self.num_vertices();
+                 std::vector<float> grad(nv * 3, 0.0f);
+                 float val = 0.0f;
+                 {
+                     nb::gil_scoped_release release;
+                     val = unwrap_result(self.forward_backward(
+                         ctx, std::span<const float>(positions.data(), positions.size()), grad, opts));
+                 }
+                 return std::make_tuple(val, make_numpy_array(std::move(grad), {nv, std::size_t{3}}));
+             },
+             "ctx"_a, "positions"_a, "opts"_a = barygrad::NormalRegularizerOptions{});
 #endif
 }

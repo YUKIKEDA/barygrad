@@ -37,6 +37,15 @@ function(barygrad_compile_shaders TARGET_NAME OUT_HEADER_DIR)
     vertex_update
     buffer_fill_u32
     clip_w_bwd
+    count_foreground
+    loss_general
+    laplacian_mul
+    tri_normals_fwd
+    tri_normals_bwd
+    normal_reg_fwd_bwd
+    uniform_adam_reduce
+    uniform_adam_step_state
+    uniform_adam_apply
   )
 
   set(_generated_headers "")

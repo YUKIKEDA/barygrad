@@ -166,6 +166,83 @@ namespace barygrad
         Zero,
     };
 
+    /// @brief 損失関数の誤差評価種別。
+    enum class LossKind : uint8_t
+    {
+        /// @brief 二乗誤差 `(pred - target)^2`。
+        L2 = 0,
+        /// @brief 絶対誤差 `|pred - target|`（誤差 0 での劣勾配は厳密に `0.0f`）。
+        L1 = 1,
+    };
+
+    /// @brief 損失のリダクション（平均・総和）に用いる分母の規約。
+    enum class LossDenominator : uint8_t
+    {
+        /// @brief 画像全体の総ピクセル数 `width * height` で割る（多チャンネル時はチャンネル和に対する画素平均）。
+        AllPixels = 0,
+        /// @brief 画像全体の総要素数 `width * height * num_channels` で割る。
+        AllElements = 1,
+        /// @brief 有効前景ピクセル数 `count(tri_id != 0)` で割る。
+        ForegroundPixels = 2,
+        /// @brief 正規化を行わず総和のまま返す（分母 `1.0`）。
+        Sum = 3,
+    };
+
+    /// @brief 個別損失項（画像・深度・シルエット等）の評価設定。
+    struct LossTermConfig
+    {
+        /// @brief この損失項を有効化するかどうか。
+        bool enabled = false;
+        /// @brief 誤差種別（`L2` または `L1`）。
+        LossKind kind = LossKind::L2;
+        /// @brief リダクションの分母規約。
+        LossDenominator denominator = LossDenominator::AllPixels;
+        /// @brief 損失および上流勾配に掛ける非負の重み係数。
+        float weight = 1.0f;
+        /// @brief `true` の場合、背景画素（`tri_id == 0`）の損失・勾配寄与を `0` とする。
+        bool foreground_only = false;
+    };
+
+    /// @brief 画像・深度・シルエットの複数損失項を重み付き合算するための設定。
+    struct CompositeLossOptions
+    {
+        /// @brief カラー／属性画像に対する損失項。
+        LossTermConfig image{true, LossKind::L2, LossDenominator::AllPixels, 1.0f, false};
+        /// @brief 深度マップに対する損失項。
+        LossTermConfig depth{false, LossKind::L2, LossDenominator::AllPixels, 0.0f, true};
+        /// @brief シルエット画像に対する損失項。
+        LossTermConfig silhouette{false, LossKind::L1, LossDenominator::AllPixels, 0.0f, false};
+    };
+
+    /// @brief メッシュの無向頂点隣接関係を表す CSR（Compressed Sparse Row）表現。
+    struct GraphLaplacianCsr
+    {
+        /// @brief メッシュの頂点数 `V`。
+        std::size_t num_vertices = 0;
+        /// @brief 長さ `V + 1` の行オフセット配列（頂点 `i` の隣接範囲は `[vtx2idx_offset[i], vtx2idx_offset[i + 1])`）。
+        std::vector<uint32_t> vtx2idx_offset;
+        /// @brief 隣接頂点インデックス列（自己ループ・重複辺なし、昇順格納）。
+        std::vector<uint32_t> idx2vtx;
+    };
+
+    /// @brief 対称グラフラプラシアン正則化の設定。
+    struct LaplacianRegularizerOptions
+    {
+        /// @brief 正則化損失の重み係数（非負）。
+        float weight = 1.0f;
+        /// @brief `true` の場合、初期メッシュ総表面積で割ってスケール不変な正則化項にする。
+        bool normalize_by_initial_area = false;
+    };
+
+    /// @brief 三角形単位面法線正則化の設定。
+    struct NormalRegularizerOptions
+    {
+        /// @brief 正則化損失の重み係数（非負）。
+        float weight = 1.0f;
+        /// @brief 非正規化法線ノルムの下限クランプ閾値（ゼロ除算防止用、`> 0`）。
+        float eps = 1e-12f;
+    };
+
     /// @brief ラスタライズ処理の動作を制御するオプション構造体。
     struct RasterizeOptions
     {
