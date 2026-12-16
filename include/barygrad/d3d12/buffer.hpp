@@ -120,12 +120,12 @@ namespace barygrad::d3d12
 
         /// @cond INTERNAL
         struct Impl;
+        explicit DeviceBuffer(std::unique_ptr<Impl> impl) noexcept;
         [[nodiscard]] Impl *impl() noexcept { return impl_.get(); }
         [[nodiscard]] const Impl *impl() const noexcept { return impl_.get(); }
         /// @endcond
 
     private:
-        explicit DeviceBuffer(std::unique_ptr<Impl> impl) noexcept;
         std::unique_ptr<Impl> impl_;
     };
 

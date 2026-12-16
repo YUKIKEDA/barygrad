@@ -10,6 +10,7 @@ set(_test_sources
   test_wave3_losses_regularizers_uadam.cpp
   test_wave4_elastic_filter.cpp
   test_wave5_elastic_filter_accel.cpp
+  test_wave6_progress_and_gpu_pipeline.cpp
 )
 
 if(BARYGRAD_ENABLE_D3D12)

@@ -673,3 +673,99 @@ def test_wave5_elastic_filter_accelerated():
         g_bh = gf.apply(ctx, pos, rhs, opts=bh_opts)
         assert float(np.linalg.norm(g_bh - ref) / np.linalg.norm(ref)) < 1e-2
 
+
+def test_wave6_progress_and_gpu_pipeline():
+    if not bg.HAS_D3D12:
+        pytest.skip("D3D12 backend unavailable")
+
+    ctx = bg.d3d12.Context()
+    res = bg.Resolution(32, 32)
+
+    # Simple triangle optimization scene
+    tgt_pos = np.array(
+        [[-0.4, -0.4, -2.0], [0.4, -0.4, -2.0], [0.0, 0.4, -2.0]],
+        dtype=np.float32,
+    )
+    init_pos = np.array(
+        [[-0.25, -0.45, -2.0], [0.55, -0.30, -2.0], [0.10, 0.55, -2.0]],
+        dtype=np.float32,
+    )
+    idx = np.array([[0, 1, 2]], dtype=np.uint32)
+    attr = np.array([[1.0, 0.2, 0.1], [0.2, 0.9, 0.3], [0.1, 0.4, 0.95]], dtype=np.float32)
+
+    f = 1.0 / np.tan(0.8 * 0.5)
+    zn, zf = 0.1, 10.0
+    nf = 1.0 / (zn - zf)
+    mvp = np.ascontiguousarray(
+        np.array(
+            [
+                [f, 0.0, 0.0, 0.0],
+                [0.0, f, 0.0, 0.0],
+                [0.0, 0.0, (zf + zn) * nf, (2.0 * zf * zn) * nf],
+                [0.0, 0.0, -1.0, 0.0],
+            ],
+            dtype=np.float32,
+        ).T
+    )
+
+    g_tgt = bg.cpu.rasterize(tgt_pos, idx, mvp, res)
+    img_tgt = bg.cpu.antialias(tgt_pos, idx, mvp, g_tgt, bg.cpu.interpolate(tgt_pos, idx, mvp, g_tgt, attr))
+
+    opt = bg.d3d12.Optimizer(ctx, res, 3)
+    opt.set_scene(init_pos, idx, attr, mvp)
+    opt.set_target_image(img_tgt)
+    opt.set_laplacian_options(bg.LaplacianRegularizerOptions(weight=0.05))
+
+    seen = []
+
+    def on_prog(snap):
+        seen.append(snap.iteration)
+        assert snap.positions.shape == (3, 3)
+        assert snap.depth.shape == (32, 32)
+        assert snap.image.shape == (32, 32, 3)
+        assert snap.silhouette.shape == (32, 32)
+        return snap.iteration < 4
+
+    ropts = bg.d3d12.RunOptions(
+        learning_rate=0.02,
+        record_loss_history=True,
+        record_loss_breakdown=True,
+        measure_stage_timings=True,
+        snapshot_interval=2,
+        capture_positions=True,
+        capture_depth=True,
+        capture_image=True,
+        capture_silhouette=True,
+    )
+    rr = opt.run_with_options(10, ropts, on_prog)
+    assert rr.iterations_completed == 6
+    assert seen == [1, 3, 5]
+    assert rr.loss_history.shape == (6,)
+    assert len(rr.loss_breakdown_history) == 6
+    assert len(rr.stage_timings) > 0
+    assert all(b.total >= 0.0 and abs((b.image + b.laplacian) - b.total) < 1e-5 for b in rr.loss_breakdown_history)
+
+    d_map = opt.read_depth()
+    i_map = opt.read_image()
+    s_map = opt.read_silhouette()
+    assert d_map.shape == (32, 32) and i_map.shape == (32, 32, 3) and s_map.shape == (32, 32)
+
+    d_dep = bg.d3d12.DeviceBuffer.create(ctx, 32 * 32 * 4)
+    d_tri = bg.d3d12.DeviceBuffer.create(ctx, 32 * 32 * 4)
+    bg.d3d12.extract_depth_gpu(ctx, res, opt.geometry_buffer(), d_dep)
+    bg.d3d12.extract_tri_id_gpu(ctx, res, opt.geometry_buffer(), d_tri)
+    assert np.allclose(d_dep.download_f32(ctx).reshape(32, 32), d_map, atol=1e-5)
+    assert int(d_tri.download_u32(ctx).max()) >= 1
+
+    # Custom GPU stage callback (reset momentum first, then freeze positions via gradient clear)
+    opt.reset_state()
+    before = opt.read_positions()
+    opt.set_gpu_stage_callback(
+        bg.d3d12.GpuStageSlot.POST_BACKWARD,
+        lambda c, b, _it: b.position_gradients.clear_zero(c),
+    )
+    opt.run(2, 0.05)
+    after = opt.read_positions()
+    assert np.allclose(after, before, atol=1e-7)
+    opt.clear_all_gpu_stage_callbacks()
+

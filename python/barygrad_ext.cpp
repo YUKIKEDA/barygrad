@@ -225,17 +225,87 @@ namespace
         }
     };
 
+    inline std::shared_ptr<nb::object> wrap_gil_safe_py_object(nb::object obj)
+    {
+        return std::shared_ptr<nb::object>(
+            new nb::object(std::move(obj)),
+            [](nb::object *p) noexcept
+            {
+                if (p != nullptr)
+                {
+                    if (Py_IsInitialized())
+                    {
+                        nb::gil_scoped_acquire gil;
+                        delete p;
+                    }
+                    else
+                    {
+                        (void)p->release();
+                        delete p;
+                    }
+                }
+            });
+    }
+
     struct PyD3D12Optimizer
     {
         barygrad::d3d12::Optimizer opt;
         barygrad::Resolution res{};
+        int attr_channels = 3;
         std::size_t num_vertices = 0;
 
         static PyD3D12Optimizer create(barygrad::d3d12::Context &ctx, const ResolutionArg &res_arg, int attr_channels)
         {
             const auto res = to_resolution(res_arg);
             auto opt_res = barygrad::d3d12::Optimizer::create(ctx, res, attr_channels);
-            return PyD3D12Optimizer{unwrap_result(std::move(opt_res)), res, 0};
+            return PyD3D12Optimizer{unwrap_result(std::move(opt_res)), res, attr_channels, 0};
+        }
+
+        void set_pipeline_config(const barygrad::d3d12::OptimizerPipelineConfig &cfg)
+        {
+            unwrap_result(opt.set_pipeline_config(cfg));
+        }
+
+        barygrad::d3d12::OptimizerPipelineConfig pipeline_config() const noexcept
+        {
+            return opt.pipeline_config();
+        }
+
+        void set_gpu_stage_callback(barygrad::d3d12::GpuStageSlot slot, nb::object fn)
+        {
+            if (fn.is_none())
+            {
+                opt.clear_gpu_stage_callback(slot);
+                return;
+            }
+            auto safe_fn = wrap_gil_safe_py_object(std::move(fn));
+            opt.set_gpu_stage_callback(slot, [safe_fn = std::move(safe_fn)](barygrad::d3d12::Context &ctx, barygrad::d3d12::OptimizerGpuBuffers &buffers, int iteration) -> barygrad::Result<void>
+            {
+                nb::gil_scoped_acquire gil;
+                try
+                {
+                    (*safe_fn)(nb::cast(&ctx, nb::rv_policy::reference), nb::cast(&buffers, nb::rv_policy::reference), iteration);
+                    return {};
+                }
+                catch (const nb::python_error &e)
+                {
+                    return std::unexpected(barygrad::Error{barygrad::ErrorCode::InvalidArgument, e.what()});
+                }
+                catch (const std::exception &e)
+                {
+                    return std::unexpected(barygrad::Error{barygrad::ErrorCode::InvalidArgument, e.what()});
+                }
+            });
+        }
+
+        void clear_gpu_stage_callback(barygrad::d3d12::GpuStageSlot slot) noexcept
+        {
+            opt.clear_gpu_stage_callback(slot);
+        }
+
+        void clear_all_gpu_stage_callbacks() noexcept
+        {
+            opt.clear_all_gpu_stage_callbacks();
         }
 
         void set_adam_options(const barygrad::AdamOptions &opts) noexcept
@@ -339,6 +409,45 @@ namespace
             num_vertices = mesh.num_vertices();
         }
 
+        void set_cameras(
+            const FloatArrayC &mvp_arr,
+            const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
+        {
+            bool is_single = false;
+            const auto mvps = parse_mvps(mvp_arr, is_single);
+            const auto vps = resolve_viewports(mvps, is_single, viewports_opt, res);
+            nb::gil_scoped_release release;
+            unwrap_result(opt.set_cameras(mvps, vps));
+        }
+
+        void write_positions(const FloatArrayC &positions)
+        {
+            if (positions.ndim() != 2 || positions.shape(1) != 3)
+                throw nb::value_error("positions must have shape (N_v, 3)");
+            const std::span<const float> sp(positions.data(), positions.size());
+            nb::gil_scoped_release release;
+            unwrap_result(opt.write_positions(sp));
+        }
+
+        void copy_positions_from_gpu(const barygrad::d3d12::DeviceBuffer &src_positions)
+        {
+            nb::gil_scoped_release release;
+            unwrap_result(opt.copy_positions_from_gpu(src_positions));
+        }
+
+        barygrad::d3d12::OptimizerGpuBuffers gpu_buffers() noexcept
+        {
+            return opt.gpu_buffers();
+        }
+
+        barygrad::d3d12::DeviceBuffer &positions_buffer() noexcept { return opt.positions_buffer(); }
+        const barygrad::d3d12::DeviceBuffer &indices_buffer() const noexcept { return opt.indices_buffer(); }
+        barygrad::d3d12::DeviceBuffer &attributes_buffer() noexcept { return opt.attributes_buffer(); }
+        barygrad::d3d12::DeviceBuffer &gradients_buffer() noexcept { return opt.gradients_buffer(); }
+        const barygrad::d3d12::DeviceBuffer &geometry_buffer() const noexcept { return opt.geometry_buffer(); }
+        const barygrad::d3d12::DeviceBuffer &image_buffer() const noexcept { return opt.image_buffer(); }
+        const barygrad::d3d12::DeviceBuffer &silhouette_buffer() const noexcept { return opt.silhouette_buffer(); }
+
         void set_target_image(const FloatArrayC &target_image)
         {
             const std::span<const float> span(target_image.data(), target_image.size());
@@ -359,6 +468,28 @@ namespace
             return unwrap_result(opt.run(num_iterations, learning_rate));
         }
 
+        barygrad::d3d12::RunResult run_with_options(
+            int num_iterations,
+            const barygrad::d3d12::RunOptions &options,
+            nb::object on_progress)
+        {
+            barygrad::d3d12::ProgressCallback cb;
+            if (!on_progress.is_none())
+            {
+                auto safe_cb = wrap_gil_safe_py_object(std::move(on_progress));
+                cb = [safe_cb = std::move(safe_cb)](const barygrad::d3d12::IterationSnapshot &snap) -> bool
+                {
+                    nb::gil_scoped_acquire gil;
+                    nb::object ret = (*safe_cb)(snap);
+                    if (ret.is_none())
+                        return true;
+                    return nb::cast<bool>(ret);
+                };
+            }
+            nb::gil_scoped_release release;
+            return unwrap_result(opt.run(num_iterations, options, std::move(cb)));
+        }
+
         std::vector<barygrad::d3d12::PassTiming> profile(int num_iterations, float learning_rate)
         {
             nb::gil_scoped_release release;
@@ -375,6 +506,36 @@ namespace
                 unwrap_result(opt.read_positions(out));
             }
             return make_numpy_array(std::move(out), {num_vertices, std::size_t{3}});
+        }
+
+        nb::ndarray<nb::numpy, float> read_depth() const
+        {
+            std::vector<float> out(res.num_pixels(), 0.0f);
+            {
+                nb::gil_scoped_release release;
+                unwrap_result(opt.read_depth(out));
+            }
+            return make_numpy_array(std::move(out), {static_cast<std::size_t>(res.height), static_cast<std::size_t>(res.width)});
+        }
+
+        nb::ndarray<nb::numpy, float> read_image() const
+        {
+            std::vector<float> out(res.num_pixels() * static_cast<std::size_t>(attr_channels), 0.0f);
+            {
+                nb::gil_scoped_release release;
+                unwrap_result(opt.read_image(out));
+            }
+            return make_numpy_array(std::move(out), {static_cast<std::size_t>(res.height), static_cast<std::size_t>(res.width), static_cast<std::size_t>(attr_channels)});
+        }
+
+        nb::ndarray<nb::numpy, float> read_silhouette() const
+        {
+            std::vector<float> out(res.num_pixels(), 0.0f);
+            {
+                nb::gil_scoped_release release;
+                unwrap_result(opt.read_silhouette(out));
+            }
+            return make_numpy_array(std::move(out), {static_cast<std::size_t>(res.height), static_cast<std::size_t>(res.width)});
         }
     };
 #endif
@@ -1501,14 +1662,155 @@ NB_MODULE(_barygrad, m)
     nb::class_<barygrad::d3d12::PassTiming>(d3d12, "PassTiming")
         .def_ro("name", &barygrad::d3d12::PassTiming::name)
         .def_ro("gpu_ms", &barygrad::d3d12::PassTiming::gpu_ms)
+        .def_ro("total_gpu_ms", &barygrad::d3d12::PassTiming::total_gpu_ms)
+        .def_ro("min_gpu_ms", &barygrad::d3d12::PassTiming::min_gpu_ms)
+        .def_ro("max_gpu_ms", &barygrad::d3d12::PassTiming::max_gpu_ms)
         .def("__repr__", [](const barygrad::d3d12::PassTiming &t)
              { return "PassTiming(name='" + t.name + "', gpu_ms=" + std::to_string(t.gpu_ms) + ")"; });
+
+    nb::class_<barygrad::d3d12::LossBreakdown>(d3d12, "LossBreakdown")
+        .def(nb::init<>())
+        .def_ro("total", &barygrad::d3d12::LossBreakdown::total)
+        .def_ro("image", &barygrad::d3d12::LossBreakdown::image)
+        .def_ro("depth", &barygrad::d3d12::LossBreakdown::depth)
+        .def_ro("silhouette", &barygrad::d3d12::LossBreakdown::silhouette)
+        .def_ro("laplacian", &barygrad::d3d12::LossBreakdown::laplacian)
+        .def_ro("normal", &barygrad::d3d12::LossBreakdown::normal);
+
+    nb::class_<barygrad::d3d12::IterationSnapshot>(d3d12, "IterationSnapshot")
+        .def_ro("iteration", &barygrad::d3d12::IterationSnapshot::iteration)
+        .def_ro("loss", &barygrad::d3d12::IterationSnapshot::loss)
+        .def_ro("resolution", &barygrad::d3d12::IterationSnapshot::resolution)
+        .def_ro("attr_channels", &barygrad::d3d12::IterationSnapshot::attr_channels)
+        .def_ro("num_vertices", &barygrad::d3d12::IterationSnapshot::num_vertices)
+        .def_prop_ro("positions", [](const barygrad::d3d12::IterationSnapshot &s) -> nb::object
+                     {
+                         if (s.positions.empty())
+                             return nb::none();
+                         std::vector<float> copy(s.positions.begin(), s.positions.end());
+                         return nb::cast(make_numpy_array(std::move(copy), {s.num_vertices, std::size_t{3}}));
+                     }, nb::rv_policy::move)
+        .def_prop_ro("depth", [](const barygrad::d3d12::IterationSnapshot &s) -> nb::object
+                     {
+                         if (s.depth.empty())
+                             return nb::none();
+                         std::vector<float> copy(s.depth.begin(), s.depth.end());
+                         return nb::cast(make_numpy_array(std::move(copy), {static_cast<std::size_t>(s.resolution.height), static_cast<std::size_t>(s.resolution.width)}));
+                     }, nb::rv_policy::move)
+        .def_prop_ro("image", [](const barygrad::d3d12::IterationSnapshot &s) -> nb::object
+                     {
+                         if (s.image.empty())
+                             return nb::none();
+                         std::vector<float> copy(s.image.begin(), s.image.end());
+                         return nb::cast(make_numpy_array(std::move(copy), {static_cast<std::size_t>(s.resolution.height), static_cast<std::size_t>(s.resolution.width), static_cast<std::size_t>(s.attr_channels)}));
+                     }, nb::rv_policy::move)
+        .def_prop_ro("silhouette", [](const barygrad::d3d12::IterationSnapshot &s) -> nb::object
+                     {
+                         if (s.silhouette.empty())
+                             return nb::none();
+                         std::vector<float> copy(s.silhouette.begin(), s.silhouette.end());
+                         return nb::cast(make_numpy_array(std::move(copy), {static_cast<std::size_t>(s.resolution.height), static_cast<std::size_t>(s.resolution.width)}));
+                     }, nb::rv_policy::move);
+
+    nb::class_<barygrad::d3d12::RunOptions>(d3d12, "RunOptions")
+        .def(nb::init<>())
+        .def("__init__", [](barygrad::d3d12::RunOptions *self,
+                            float learning_rate,
+                            bool record_loss_history,
+                            bool record_loss_breakdown,
+                            bool measure_stage_timings,
+                            int snapshot_interval,
+                            bool snapshot_include_last,
+                            std::vector<int> snapshot_iterations,
+                            bool capture_positions,
+                            bool capture_depth,
+                            bool capture_image,
+                            bool capture_silhouette)
+             { new (self) barygrad::d3d12::RunOptions{
+                   learning_rate, record_loss_history, record_loss_breakdown, measure_stage_timings,
+                   snapshot_interval, snapshot_include_last, std::move(snapshot_iterations),
+                   capture_positions, capture_depth, capture_image, capture_silhouette}; },
+             "learning_rate"_a = -1.0f,
+             "record_loss_history"_a = false,
+             "record_loss_breakdown"_a = false,
+             "measure_stage_timings"_a = false,
+             "snapshot_interval"_a = 0,
+             "snapshot_include_last"_a = false,
+             "snapshot_iterations"_a = std::vector<int>{},
+             "capture_positions"_a = false,
+             "capture_depth"_a = false,
+             "capture_image"_a = false,
+             "capture_silhouette"_a = false)
+        .def_rw("learning_rate", &barygrad::d3d12::RunOptions::learning_rate)
+        .def_rw("record_loss_history", &barygrad::d3d12::RunOptions::record_loss_history)
+        .def_rw("record_loss_breakdown", &barygrad::d3d12::RunOptions::record_loss_breakdown)
+        .def_rw("measure_stage_timings", &barygrad::d3d12::RunOptions::measure_stage_timings)
+        .def_rw("snapshot_interval", &barygrad::d3d12::RunOptions::snapshot_interval)
+        .def_rw("snapshot_include_last", &barygrad::d3d12::RunOptions::snapshot_include_last)
+        .def_rw("snapshot_iterations", &barygrad::d3d12::RunOptions::snapshot_iterations)
+        .def_rw("capture_positions", &barygrad::d3d12::RunOptions::capture_positions)
+        .def_rw("capture_depth", &barygrad::d3d12::RunOptions::capture_depth)
+        .def_rw("capture_image", &barygrad::d3d12::RunOptions::capture_image)
+        .def_rw("capture_silhouette", &barygrad::d3d12::RunOptions::capture_silhouette);
+
+    nb::class_<barygrad::d3d12::RunResult>(d3d12, "RunResult")
+        .def_ro("final_loss", &barygrad::d3d12::RunResult::final_loss)
+        .def_ro("iterations_completed", &barygrad::d3d12::RunResult::iterations_completed)
+        .def_ro("total_gpu_ms", &barygrad::d3d12::RunResult::total_gpu_ms)
+        .def_prop_ro("loss_history", [](const barygrad::d3d12::RunResult &r)
+                     {
+                         std::vector<float> copy(r.loss_history.begin(), r.loss_history.end());
+                         const std::size_t n = copy.size();
+                         return make_numpy_array(std::move(copy), {n});
+                     }, nb::rv_policy::move)
+        .def_ro("loss_breakdown_history", &barygrad::d3d12::RunResult::loss_breakdown_history)
+        .def_ro("snapshots", &barygrad::d3d12::RunResult::snapshots)
+        .def_ro("stage_timings", &barygrad::d3d12::RunResult::stage_timings);
+
+    nb::class_<barygrad::d3d12::OptimizerPipelineConfig>(d3d12, "OptimizerPipelineConfig")
+        .def(nb::init<>())
+        .def_rw("enable_render_loss", &barygrad::d3d12::OptimizerPipelineConfig::enable_render_loss)
+        .def_rw("enable_regularizers", &barygrad::d3d12::OptimizerPipelineConfig::enable_regularizers)
+        .def_rw("enable_gradient_filter", &barygrad::d3d12::OptimizerPipelineConfig::enable_gradient_filter)
+        .def_rw("enable_parameter_update", &barygrad::d3d12::OptimizerPipelineConfig::enable_parameter_update)
+        .def_rw("antialias_mode", &barygrad::d3d12::OptimizerPipelineConfig::antialias_mode)
+        .def_rw("loss", &barygrad::d3d12::OptimizerPipelineConfig::loss)
+        .def_rw("laplacian", &barygrad::d3d12::OptimizerPipelineConfig::laplacian)
+        .def_rw("normal", &barygrad::d3d12::OptimizerPipelineConfig::normal)
+        .def_rw("elastic_filter", &barygrad::d3d12::OptimizerPipelineConfig::elastic_filter)
+        .def_rw("optimizer_kind", &barygrad::d3d12::OptimizerPipelineConfig::optimizer_kind)
+        .def_rw("adam", &barygrad::d3d12::OptimizerPipelineConfig::adam)
+        .def_rw("uniform_adam", &barygrad::d3d12::OptimizerPipelineConfig::uniform_adam);
+
+    nb::enum_<barygrad::d3d12::GpuStageSlot>(d3d12, "GpuStageSlot")
+        .value("POST_BACKWARD", barygrad::d3d12::GpuStageSlot::PostBackward)
+        .value("GRADIENT_FILTER", barygrad::d3d12::GpuStageSlot::GradientFilter)
+        .value("PARAMETER_UPDATE", barygrad::d3d12::GpuStageSlot::ParameterUpdate);
+
+    nb::class_<barygrad::d3d12::OptimizerGpuBuffers>(d3d12, "OptimizerGpuBuffers")
+        .def_prop_ro("positions", [](barygrad::d3d12::OptimizerGpuBuffers &b) { return b.positions; }, nb::rv_policy::reference)
+        .def_prop_ro("indices", [](const barygrad::d3d12::OptimizerGpuBuffers &b) { return b.indices; }, nb::rv_policy::reference)
+        .def_prop_ro("vertex_attributes", [](barygrad::d3d12::OptimizerGpuBuffers &b) { return b.vertex_attributes; }, nb::rv_policy::reference)
+        .def_prop_ro("position_gradients", [](barygrad::d3d12::OptimizerGpuBuffers &b) { return b.position_gradients; }, nb::rv_policy::reference)
+        .def_prop_ro("geometry", [](const barygrad::d3d12::OptimizerGpuBuffers &b) { return b.geometry; }, nb::rv_policy::reference)
+        .def_prop_ro("image", [](const barygrad::d3d12::OptimizerGpuBuffers &b) { return b.image; }, nb::rv_policy::reference)
+        .def_prop_ro("silhouette", [](const barygrad::d3d12::OptimizerGpuBuffers &b) { return b.silhouette; }, nb::rv_policy::reference)
+        .def_prop_ro("loss_accumulator", [](barygrad::d3d12::OptimizerGpuBuffers &b) { return b.loss_accumulator; }, nb::rv_policy::reference)
+        .def_ro("resolution", &barygrad::d3d12::OptimizerGpuBuffers::resolution)
+        .def_ro("attr_channels", &barygrad::d3d12::OptimizerGpuBuffers::attr_channels)
+        .def_ro("num_vertices", &barygrad::d3d12::OptimizerGpuBuffers::num_vertices)
+        .def_ro("num_triangles", &barygrad::d3d12::OptimizerGpuBuffers::num_triangles);
 
     nb::class_<PyD3D12Optimizer>(d3d12, "Optimizer")
         .def("__init__", [](PyD3D12Optimizer *self, barygrad::d3d12::Context &ctx, const ResolutionArg &res_arg, int attr_channels)
              { new (self) PyD3D12Optimizer(PyD3D12Optimizer::create(ctx, res_arg, attr_channels)); },
              nb::keep_alive<1, 2>(),
              "ctx"_a, "resolution"_a, "attr_channels"_a = 3)
+        .def("set_pipeline_config", &PyD3D12Optimizer::set_pipeline_config, "config"_a)
+        .def("pipeline_config", &PyD3D12Optimizer::pipeline_config)
+        .def("set_gpu_stage_callback", &PyD3D12Optimizer::set_gpu_stage_callback, "slot"_a, "callback"_a = nb::none())
+        .def("clear_gpu_stage_callback", &PyD3D12Optimizer::clear_gpu_stage_callback, "slot"_a)
+        .def("clear_all_gpu_stage_callbacks", &PyD3D12Optimizer::clear_all_gpu_stage_callbacks)
         .def("set_adam_options", &PyD3D12Optimizer::set_adam_options, "opts"_a)
         .def("set_antialias_mode", &PyD3D12Optimizer::set_antialias_mode, "mode"_a)
         .def("set_loss_options", &PyD3D12Optimizer::set_loss_options, "opts"_a)
@@ -1527,11 +1829,27 @@ NB_MODULE(_barygrad, m)
         .def("set_scene", &PyD3D12Optimizer::set_scene,
              "positions"_a, "indices"_a, "vtx_attr"_a, "mvp"_a,
              "opts"_a = barygrad::RasterizeOptions{}, "viewports"_a = nb::none())
+        .def("set_cameras", &PyD3D12Optimizer::set_cameras, "mvp"_a, "viewports"_a = nb::none())
+        .def("write_positions", &PyD3D12Optimizer::write_positions, "positions"_a)
+        .def("copy_positions_from_gpu", &PyD3D12Optimizer::copy_positions_from_gpu, "src_positions"_a)
         .def("set_target_image", &PyD3D12Optimizer::set_target_image, "target_image"_a)
         .def("set_target_depth", &PyD3D12Optimizer::set_target_depth, "target_depth"_a, "depth_weight"_a = 1.0f)
+        .def("gpu_buffers", &PyD3D12Optimizer::gpu_buffers, nb::rv_policy::reference_internal)
+        .def("positions_buffer", &PyD3D12Optimizer::positions_buffer, nb::rv_policy::reference_internal)
+        .def("indices_buffer", &PyD3D12Optimizer::indices_buffer, nb::rv_policy::reference_internal)
+        .def("attributes_buffer", &PyD3D12Optimizer::attributes_buffer, nb::rv_policy::reference_internal)
+        .def("gradients_buffer", &PyD3D12Optimizer::gradients_buffer, nb::rv_policy::reference_internal)
+        .def("geometry_buffer", &PyD3D12Optimizer::geometry_buffer, nb::rv_policy::reference_internal)
+        .def("image_buffer", &PyD3D12Optimizer::image_buffer, nb::rv_policy::reference_internal)
+        .def("silhouette_buffer", &PyD3D12Optimizer::silhouette_buffer, nb::rv_policy::reference_internal)
         .def("run", &PyD3D12Optimizer::run, "num_iterations"_a, "learning_rate"_a = -1.0f)
+        .def("run_with_options", &PyD3D12Optimizer::run_with_options,
+             "num_iterations"_a, "options"_a = barygrad::d3d12::RunOptions{}, "on_progress"_a = nb::none())
         .def("profile", &PyD3D12Optimizer::profile, "num_iterations"_a = 10, "learning_rate"_a = -1.0f)
-        .def("read_positions", &PyD3D12Optimizer::read_positions);
+        .def("read_positions", &PyD3D12Optimizer::read_positions)
+        .def("read_depth", &PyD3D12Optimizer::read_depth)
+        .def("read_image", &PyD3D12Optimizer::read_image)
+        .def("read_silhouette", &PyD3D12Optimizer::read_silhouette);
 
     d3d12.def("rasterize", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::RasterizeOptions &opts, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
               {
@@ -1878,6 +2196,22 @@ NB_MODULE(_barygrad, m)
               },
               "ctx"_a, "resolution"_a, "geom"_a, "out_silhouette"_a,
               "foreground_value"_a = 1.0f, "background_value"_a = 0.0f);
+
+    d3d12.def("extract_depth_gpu", [](barygrad::d3d12::Context &ctx, const ResolutionArg &res_arg, const barygrad::d3d12::DeviceBuffer &geom, barygrad::d3d12::DeviceBuffer &out_depth)
+              {
+                  const auto res = to_resolution(res_arg);
+                  nb::gil_scoped_release release;
+                  unwrap_result(barygrad::d3d12::extract_depth_gpu(ctx, res, geom, out_depth));
+              },
+              "ctx"_a, "resolution"_a, "geom"_a, "out_depth"_a);
+
+    d3d12.def("extract_tri_id_gpu", [](barygrad::d3d12::Context &ctx, const ResolutionArg &res_arg, const barygrad::d3d12::DeviceBuffer &geom, barygrad::d3d12::DeviceBuffer &out_tri_id)
+              {
+                  const auto res = to_resolution(res_arg);
+                  nb::gil_scoped_release release;
+                  unwrap_result(barygrad::d3d12::extract_tri_id_gpu(ctx, res, geom, out_tri_id));
+              },
+              "ctx"_a, "resolution"_a, "geom"_a, "out_tri_id"_a);
 
     d3d12.def("adam_step_gpu", [](barygrad::d3d12::Context &ctx, barygrad::d3d12::DeviceBuffer &params, barygrad::d3d12::DeviceBuffer &grads, barygrad::d3d12::DeviceBuffer &exp_avg, barygrad::d3d12::DeviceBuffer &exp_avg_sq, std::size_t num_floats, uint64_t step, const barygrad::AdamOptions &opts, float lr, bool zero_grad)
               {

@@ -21,6 +21,7 @@
 #include "elastic_lbvh_moments_dxil.h"
 #include "elastic_morton_keys_dxil.h"
 #include "edgegrad_bwd_dxil.h"
+#include "extract_geom_channel_dxil.h"
 #include "extract_silhouette_dxil.h"
 #include "interp_raster_bwd_dxil.h"
 #include "interpolate_bwd_dxil.h"
@@ -512,6 +513,7 @@ Result<Context> Context::create(const ContextOptions &opts)
       {ShaderId::AntialiasLossFwd, g_antialias_loss_fwd_dxil, sizeof(g_antialias_loss_fwd_dxil), "antialias_loss_fwd"},
       {ShaderId::AntialiasBwd, g_antialias_bwd_dxil, sizeof(g_antialias_bwd_dxil), "antialias_bwd"},
       {ShaderId::EdgeGradBwd, g_edgegrad_bwd_dxil, sizeof(g_edgegrad_bwd_dxil), "edgegrad_bwd"},
+      {ShaderId::ExtractGeomChannel, g_extract_geom_channel_dxil, sizeof(g_extract_geom_channel_dxil), "extract_geom_channel"},
       {ShaderId::ExtractSilhouette, g_extract_silhouette_dxil, sizeof(g_extract_silhouette_dxil), "extract_silhouette"},
       {ShaderId::TextureFwd, g_texture_fwd_dxil, sizeof(g_texture_fwd_dxil), "texture_fwd"},
       {ShaderId::TextureBwd, g_texture_bwd_dxil, sizeof(g_texture_bwd_dxil), "texture_bwd"},
