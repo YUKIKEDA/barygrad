@@ -29,7 +29,7 @@ static const uint kRasterFlagDepthZeroToOne = 1u << 2;
 static const uint kRasterFlagClipDepthRange = 1u << 3;
 static const uint kRasterFlagTopLeft = 1u << 4;
 static const uint kRasterFlagClipWNegative = 1u << 5;
-static const uint kRasterFlagClipWDelMsh = 1u << 6;
+static const uint kRasterFlagClipWMatrixSign = 1u << 6;
 static const uint kRasterFlagRayPlane = 1u << 7;
 static const uint kRasterFlagClipNearPlane = 1u << 8;
 
@@ -91,21 +91,21 @@ float2 pixel_to_ndc(uint pi, uint pj, uint4 vp, float2 sample_off, bool y_down)
 
 bool is_valid_clip_w(float cw, uint raster_flags, float m11)
 {
-  bool is_del = (raster_flags & kRasterFlagClipWDelMsh) != 0u;
+  bool is_mat_sign = (raster_flags & kRasterFlagClipWMatrixSign) != 0u;
   bool is_neg = (raster_flags & kRasterFlagClipWNegative) != 0u;
-  bool abs_mode = is_del & (m11 == 0.0f);
-  float mul_s = bsel(is_del, -m11, bsel(is_neg, -1.0f, 1.0f));
+  bool abs_mode = is_mat_sign & (m11 == 0.0f);
+  float mul_s = bsel(is_mat_sign, -m11, bsel(is_neg, -1.0f, 1.0f));
   float test_v = bsel(abs_mode, abs(cw) - 1e-12f, cw * mul_s);
   return test_v > 0.0f;
 }
 
 float near_plane_dist(float4 c, uint raster_flags, float m11, float near_w_eps)
 {
-  bool is_del = (raster_flags & kRasterFlagClipWDelMsh) != 0u;
+  bool is_mat_sign = (raster_flags & kRasterFlagClipWMatrixSign) != 0u;
   bool is_neg = (raster_flags & kRasterFlagClipWNegative) != 0u;
-  float del_d = bsel(m11 == 0.0f, 1.0f, c.z - m11 * c.w);
+  float mat_d = bsel(m11 == 0.0f, 1.0f, c.z - m11 * c.w);
   float std_d = bsel(is_neg, -c.w, c.w) - near_w_eps;
-  return bsel(is_del, del_d, std_d);
+  return bsel(is_mat_sign, mat_d, std_d);
 }
 
 bool top_left_edge_ok(

@@ -104,7 +104,7 @@ struct SilhouetteEdgeInfo
   return best;
 }
 
-// ── EdgeGrad helpers (del-msh edgegrad.rs faithful port) ───────────────────
+// ── Silhouette boundary overhang & 2-triangle intersection gradients ──────
 
 struct EdgeGradTri
 {

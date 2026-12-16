@@ -85,7 +85,7 @@ inline constexpr uint32_t kRasterFlagDepthZeroToOne = 1u << 2;
 inline constexpr uint32_t kRasterFlagClipDepthRange = 1u << 3;
 inline constexpr uint32_t kRasterFlagTopLeft = 1u << 4;
 inline constexpr uint32_t kRasterFlagClipWNegative = 1u << 5;
-inline constexpr uint32_t kRasterFlagClipWDelMsh = 1u << 6;
+inline constexpr uint32_t kRasterFlagClipWMatrixSign = 1u << 6;
 inline constexpr uint32_t kRasterFlagRayPlane = 1u << 7;
 inline constexpr uint32_t kRasterFlagClipNearPlane = 1u << 8;
 
@@ -104,8 +104,8 @@ inline constexpr uint32_t kRasterFlagClipNearPlane = 1u << 8;
     flags |= kRasterFlagTopLeft;
   if (opts.clip_w_mode == ClipWMode::Negative)
     flags |= kRasterFlagClipWNegative;
-  else if (opts.clip_w_mode == ClipWMode::DelMsh)
-    flags |= kRasterFlagClipWDelMsh;
+  else if (opts.clip_w_mode == ClipWMode::MatrixSign)
+    flags |= kRasterFlagClipWMatrixSign;
   if (opts.geometry_mode == GeometryMode::RayPlane)
     flags |= kRasterFlagRayPlane;
   if (opts.clip_near_plane)

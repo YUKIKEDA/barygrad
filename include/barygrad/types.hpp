@@ -75,7 +75,7 @@ namespace barygrad
     {
         /// @brief 行 `0` を画像下端（`ndc_y = -1`）とする（既定）。
         Up = 0,
-        /// @brief 行 `0` を画像上端（`ndc_y = +1`）とする（一般的な PNG / OpenCV / del-msh 規約）。
+        /// @brief 行 `0` を画像上端（`ndc_y = +1`）とする（一般的な画像ファイル / OpenCV / Direct3D テクスチャ座標系）。
         Down = 1,
     };
 
@@ -84,7 +84,7 @@ namespace barygrad
     {
         /// @brief 小さい深度を手前とする（既定）。
         Less = 0,
-        /// @brief 大きい深度を手前とする（Reverse-Z / del-msh `pix2tri` 規約）。
+        /// @brief 大きい深度を手前とする（Reverse-Z 方式）。
         Greater = 1,
     };
 
@@ -113,8 +113,8 @@ namespace barygrad
         Positive = 0,
         /// @brief `clip.w < 0` をカメラ前方とする。
         Negative = 1,
-        /// @brief `del-msh` 互換（`m[11]` の符号に応じて `clip.w * m[11] < 0` で前方判定、近平面は `c_z - m[11] * c_w >= 0`）。
-        DelMsh = 2,
+        /// @brief 射影行列の `(3, 2)` 成分 `m[11]` の符号から前方条件 `clip.w * m[11] < 0` を自動判定する（平行投影 `m[11] == 0` 時は `|clip.w| > 0`、近平面は `c_z - m[11] * c_w >= 0`）。
+        MatrixSign = 2,
     };
 
     /// @brief ラスタライズおよび補間・逆伝播の幾何評価モード。
@@ -122,7 +122,7 @@ namespace barygrad
     {
         /// @brief スクリーン空間重心座標＋`1/w` 透視補正補間（既定）。
         ScreenBarycentric = 0,
-        /// @brief `inv(mvp)` から生成したピクセル光線と三角形 3D 平面との交点に基づく評価・逆伝播（`del-msh` 方式）。
+        /// @brief `inv(mvp)` から生成したピクセル光線と三角形 3D 平面との交点に基づく評価・逆伝播。
         RayPlane = 1,
     };
 
@@ -131,7 +131,7 @@ namespace barygrad
     {
         /// @brief 順伝播で境界ブレンドを行い、逆伝播で代表シルエット辺へ微分を流す従来方式（既定）。
         AnalyticalBlend = 0,
-        /// @brief 順伝播をパススルー（`0/1` 等そのまま維持）し、逆伝播で `del-msh` の `EdgeGrad` 境界勾配を流す方式。
+        /// @brief 順伝播は入力値を変更せずそのまま出力し、逆伝播でシルエット境界エッジからのみ頂点座標へ勾配を流す方式。
         EdgeGradPassthrough = 1,
     };
 

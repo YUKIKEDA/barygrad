@@ -358,7 +358,7 @@ NB_MODULE(_barygrad, m)
     nb::enum_<barygrad::ClipWMode>(m, "ClipWMode")
         .value("POSITIVE", barygrad::ClipWMode::Positive)
         .value("NEGATIVE", barygrad::ClipWMode::Negative)
-        .value("DEL_MSH", barygrad::ClipWMode::DelMsh);
+        .value("MATRIX_SIGN", barygrad::ClipWMode::MatrixSign);
 
     nb::enum_<barygrad::GeometryMode>(m, "GeometryMode")
         .value("SCREEN_BARYCENTRIC", barygrad::GeometryMode::ScreenBarycentric)

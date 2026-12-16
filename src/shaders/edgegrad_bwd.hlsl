@@ -1,5 +1,5 @@
 // edgegrad_bwd.hlsl — D3D12 compute kernel for AntialiasMode::EdgeGradPassthrough backward
-// Faithful port of del-msh edgegrad.rs overhang & 2-triangle intersection gradients.
+// Silhouette boundary overhang & 2-triangle intersection analytical gradients.
 #include "common.hlsli"
 
 cbuffer Constants : register(b0)

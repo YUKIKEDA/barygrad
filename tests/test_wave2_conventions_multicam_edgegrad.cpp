@@ -52,8 +52,8 @@ using namespace barygrad;
   return out;
 }
 
-// Blender-style reverse-Z perspective where clip.w < 0 for objects in front (m[11] = -1)
-[[nodiscard]] Mat4 make_del_msh_perspective(float fov_y_rad, float aspect, float zn, float zf) noexcept
+// Reverse-Z perspective where clip.w < 0 for objects in front (m[11] = +1)
+[[nodiscard]] Mat4 make_reverse_z_neg_w_perspective(float fov_y_rad, float aspect, float zn, float zf) noexcept
 {
   // Camera at origin looking toward -Z; vertex z < 0 -> clip.w = -z? No, in clip.w * m11 < 0 with m11 = -1 => clip.w > 0,
   // OR m11 = +1 => clip.w = +z < 0 in front! Let's construct m11 = +1 so clip.w < 0 for z_cam < 0 (front),
@@ -276,7 +276,7 @@ TEST(Wave2ConventionsTest, TopLeftFillRuleAndSampleOffset)
 #endif
 }
 
-TEST(Wave2ConventionsTest, DelMshClipWModeAndNearPlaneClipping)
+TEST(Wave2ConventionsTest, MatrixSignClipWModeAndNearPlaneClipping)
 {
   // Triangle in front of camera at z in [-2.5, -1.5], plus one spanning across near plane z = -1.0 -> z = -0.5
   const std::vector<float> pos = {
@@ -294,13 +294,13 @@ TEST(Wave2ConventionsTest, DelMshClipWModeAndNearPlaneClipping)
       0.9f, 0.9f, 0.1f,
       0.1f, 0.9f, 0.9f,
       0.9f, 0.1f, 0.9f};
-  const Mat4 mvp = make_del_msh_perspective(1.0f, 1.0f, 1.0f, 10.0f);
+  const Mat4 mvp = make_reverse_z_neg_w_perspective(1.0f, 1.0f, 1.0f, 10.0f);
   constexpr Resolution res{24, 24};
 
   RasterizeOptions opts;
   opts.y_direction = YDirection::Down;
   opts.depth_compare = DepthCompare::Greater;
-  opts.clip_w_mode = ClipWMode::DelMsh;
+  opts.clip_w_mode = ClipWMode::MatrixSign;
   opts.clip_near_plane = true;
   opts.fill_rule = FillRule::TopLeft;
   opts.edge_epsilon = 0.0f;

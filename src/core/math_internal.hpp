@@ -191,7 +191,7 @@ inline constexpr float kEpsSilhouette = 1e-7f;
     return cw > 0.0f;
   case ClipWMode::Negative:
     return cw < 0.0f;
-  case ClipWMode::DelMsh:
+  case ClipWMode::MatrixSign:
     return (m11 == 0.0f) ? (std::fabs(cw) > 1e-12f) : (cw * m11 < 0.0f);
   }
   return false;
@@ -209,7 +209,7 @@ inline constexpr float kEpsSilhouette = 1e-7f;
     return c[3] - near_w_eps;
   case ClipWMode::Negative:
     return -c[3] - near_w_eps;
-  case ClipWMode::DelMsh:
+  case ClipWMode::MatrixSign:
     return (m11 == 0.0f) ? 1.0f : (c[2] - m11 * c[3]);
   }
   return -1.0f;

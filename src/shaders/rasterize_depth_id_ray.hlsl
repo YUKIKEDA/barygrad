@@ -65,16 +65,16 @@ void main(uint3 dtid : SV_DispatchThreadID)
   bool no_clip_depth = (raster_flags & kRasterFlagClipDepthRange) == 0u;
   bool top_left = (raster_flags & kRasterFlagTopLeft) != 0u;
   bool clip_near = (raster_flags & kRasterFlagClipNearPlane) != 0u;
-  bool is_del_msh_w = (raster_flags & kRasterFlagClipWDelMsh) != 0u;
+  bool is_mat_sign_w = (raster_flags & kRasterFlagClipWMatrixSign) != 0u;
   bool is_neg_w = (raster_flags & kRasterFlagClipWNegative) != 0u;
 
   uint depth_xor_mask = depth_greater ? 0xFFFFFFFFu : 0u;
   float y_sign = bsel(y_down, -1.0f, 1.0f);
   float neg_edge_eps = -edge_epsilon;
-  float w_mul = bsel(is_del_msh_w, -m11, bsel(is_neg_w, -1.0f, 1.0f));
-  float w_thr = bsel(is_del_msh_w, 0.0f, max(0.0f, near_w_epsilon));
-  bool w_abs_mode = is_del_msh_w & (m11 == 0.0f);
-  float w_valid_sign = bsel(is_del_msh_w, -m11, bsel(is_neg_w, -1.0f, 1.0f));
+  float w_mul = bsel(is_mat_sign_w, -m11, bsel(is_neg_w, -1.0f, 1.0f));
+  float w_thr = bsel(is_mat_sign_w, 0.0f, max(0.0f, near_w_epsilon));
+  bool w_abs_mode = is_mat_sign_w & (m11 == 0.0f);
+  float w_valid_sign = bsel(is_mat_sign_w, -m11, bsel(is_neg_w, -1.0f, 1.0f));
 
   int vp_xmin = (int)viewport.x;
   int vp_ymin = (int)viewport.y;
@@ -113,7 +113,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     bool sub_ok = clip_triangle_sub_branchless(
         c0, c1, c2, d0_near, d1_near, d2_near, sub_pass,
         clip_ca, clip_cb, clip_cc, ba, bb, bc);
-    bool clipped_ok = ((!is_del_msh_w) | all_w_ok) & sub_ok;
+    bool clipped_ok = ((!is_mat_sign_w) | all_w_ok) & sub_ok;
 
     bool tri_ok = clip_near ? clipped_ok : unclipped_ok;
     if (!tri_ok)

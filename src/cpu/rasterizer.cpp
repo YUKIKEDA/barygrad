@@ -468,7 +468,7 @@ Result<void> rasterize(
             const bool v1_ok = is_valid_clip_w(c1[3], opts.clip_w_mode, m11);
             const bool v2_ok = is_valid_clip_w(c2[3], opts.clip_w_mode, m11);
 
-            if (opts.clip_w_mode == ClipWMode::DelMsh && (!v0_ok || !v1_ok || !v2_ok))
+            if (opts.clip_w_mode == ClipWMode::MatrixSign && (!v0_ok || !v1_ok || !v2_ok))
                 continue;
 
             bool needs_clip = !v0_ok || !v1_ok || !v2_ok;

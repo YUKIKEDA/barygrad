@@ -191,7 +191,7 @@ inline constexpr std::size_t kMaxUint32SafeCount =
     {
         return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid FillRule"});
     }
-    if (static_cast<uint8_t>(opts.clip_w_mode) > static_cast<uint8_t>(ClipWMode::DelMsh))
+    if (static_cast<uint8_t>(opts.clip_w_mode) > static_cast<uint8_t>(ClipWMode::MatrixSign))
     {
         return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid ClipWMode"});
     }

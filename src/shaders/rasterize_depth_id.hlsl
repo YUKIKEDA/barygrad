@@ -42,14 +42,14 @@ void main(uint3 dtid : SV_DispatchThreadID)
   bool y_down = (raster_flags & kRasterFlagYDown) != 0u;
   bool depth_greater = (raster_flags & kRasterFlagDepthGreater) != 0u;
   bool no_clip_depth = (raster_flags & kRasterFlagClipDepthRange) == 0u;
-  bool is_del_msh_w = (raster_flags & kRasterFlagClipWDelMsh) != 0u;
+  bool is_mat_sign_w = (raster_flags & kRasterFlagClipWMatrixSign) != 0u;
   bool is_neg_w = (raster_flags & kRasterFlagClipWNegative) != 0u;
 
   uint depth_xor_mask = depth_greater ? 0xFFFFFFFFu : 0u;
   float neg_edge_eps = -edge_epsilon;
-  float w_mul = is_del_msh_w ? (-m11) : (is_neg_w ? -1.0f : 1.0f);
-  float w_thr = is_del_msh_w ? 0.0f : max(0.0f, near_w_epsilon);
-  bool w_abs_mode = is_del_msh_w & (m11 == 0.0f);
+  float w_mul = is_mat_sign_w ? (-m11) : (is_neg_w ? -1.0f : 1.0f);
+  float w_thr = is_mat_sign_w ? 0.0f : max(0.0f, near_w_epsilon);
+  bool w_abs_mode = is_mat_sign_w & (m11 == 0.0f);
 
   int vp_xmin = (int)viewport.x;
   int vp_ymin = (int)viewport.y;

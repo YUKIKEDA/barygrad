@@ -42,25 +42,25 @@ $$
 
 ピクセル中心サンプル座標 $(p_x + \text{sample\_offset\_x}, p_y + \text{sample\_offset\_y})$ は上式における連続座標 $(p_x, p_y)$ に対応します（`sample_offset_x/y = 0.5f` のときピクセル中心 `(px + 0.5, py + 0.5)`、`0.0f` のときピクセル原点格子点）。
 
-| 項目 | 既定値 | `RasterizeOptions` で設定可能な拡張（Wave 2） |
+| 項目 | 既定値 | `RasterizeOptions` で設定可能なオプション |
 |---|---|---|
-| Y 軸の向き | `YDirection::Up`（`py = 0` が下端） | `YDirection::Down`（画像ファイル座標系・`del-msh` 互換） |
+| Y 軸の向き | `YDirection::Up`（`py = 0` が下端） | `YDirection::Down`（行 `0` が画像上端となる画像ファイル座標系） |
 | サンプル位置 | `(0.5, 0.5)`（ピクセル中心） | `sample_offset_x/y = 0.0f`（格子点基準）など任意の値 |
 | 深度比較方向 | `DepthCompare::Less` | `DepthCompare::Greater`（Reverse-Z・大きい `ndc_z` が手前） |
 | 出力深度マップ | `DepthMapping::Ndc`（$\text{ndc}_z$） | `DepthMapping::ZeroToOne`（$(\text{ndc}_z + 1)/2$） |
 | 深度クリップ | `clip_depth_range = true`（`[min_depth, max_depth]`） | `clip_depth_range = false`（深度範囲切り捨て OFF） |
 | Z 初期値と背景出力 | `clear_depth`（`effective_background_depth()`） | `z_buffer_init`（Z 比較用初期値）と `background_depth`（背景出力値）を独立指定 |
 | 辺内外判定 | `FillRule::EdgeEpsilon` | `FillRule::TopLeft`（Top-Left Fill Rule：共有辺での二重描画・隙間ゼロ） |
-| クリップ `w` 判定 | `ClipWMode::Positive`（$c_w > 0$） | `ClipWMode::Negative`（$c_w < 0$）、`ClipWMode::DelMsh`（`m[11]` 連動反転と近平面 $c_z - m_{11} c_w \ge 0$） |
+| クリップ `w` 判定 | `ClipWMode::Positive`（$c_w > 0$） | `ClipWMode::Negative`（$c_w < 0$）、`ClipWMode::MatrixSign`（射影行列成分 `m[11]` の符号に応じた $c_w \cdot m_{11} < 0$ 判定と近平面 $c_z - m_{11} c_w \ge 0$） |
 | 幾何・逆伝播評価 | `GeometryMode::ScreenBarycentric` | `GeometryMode::RayPlane`（$\text{inv}(\text{MVP})$ 光線と 3D 三角形平面の交点に基づく評価・逆伝播） |
 
-### `del-msh`（Reverse-Z・Y-down・Top-Left）互換設定例
+### Reverse-Z・Y-down・Top-Left・光線平面交点方式の組み合わせ例
 
-`del-msh` の `camera_perspective_blender` など（`y = 0` が画像上端、$z$ 大きい方が手前、$w$ 負側前方、光線平面交点ベース微分）と合わせる場合は以下のように `RasterizeOptions` を設定します。
+一般的な画像座標系（`y = 0` が画像上端）、Reverse-Z（$z$ が大きい方が手前）、`w < 0` 前方射影（例：`m[11] > 0` でカメラ前方の $c_w$ が負となる射影行列）、Top-Left Fill Rule、光線平面交点ベース微分を組み合わせる場合は以下のように `RasterizeOptions` を設定します。
 
 - `y_direction = YDirection::Down`
 - `depth_compare = DepthCompare::Greater`
-- `clip_w_mode = ClipWMode::DelMsh`
+- `clip_w_mode = ClipWMode::MatrixSign`
 - `fill_rule = FillRule::TopLeft`（`edge_epsilon = 0.0f`）
 - `geometry_mode = GeometryMode::RayPlane`
 - `sample_offset_x = 0.5f, sample_offset_y = 0.5f`（必要に応じて `0.0f`）
@@ -80,7 +80,7 @@ $$
 `antialias` / `antialias_backward` に `AntialiasMode` を指定できます。
 
 - `AntialiasMode::AnalyticalBlend`（既定）: 順伝播で境界画素を解析ブレンドし、逆伝播で境界と画像の両方に勾配を流します。
-- `AntialiasMode::EdgeGradPassthrough`: 順伝播は入力画像（例：`extract_silhouette` / `barygrad.torch.silhouette` による正確な `0.0f / 1.0f` マスク）を変更せずそのまま通し、逆伝播では隣接画素 `tri_id` が異なるシルエット境界のみについて `del-msh` (`edgegrad.rs`) 方式のオーバーハング勾配および 2 三角形交差辺勾配を頂点座標へ流します（同じ `0/1` 値を持つ内部共有辺では勾配 `0`）。
+- `AntialiasMode::EdgeGradPassthrough`: 順伝播は入力画像（例：`extract_silhouette` / `barygrad.torch.silhouette` による正確な `0.0f / 1.0f` マスク）を変更せずそのまま通し、逆伝播では隣接画素 `tri_id` が異なるシルエット境界のみについてオーバーハング勾配および 2 三角形交差辺勾配を頂点座標へ流します（同じ `0/1` 値を持つ内部共有辺では勾配 `0`）。
 
 ## 三角形の巻き方向とカリング
 
