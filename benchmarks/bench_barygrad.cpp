@@ -396,6 +396,7 @@ void run_profile_mode(const std::string &backend, int samples)
 
 void run_elastic_scale_bench()
 {
+#ifdef BARYGRAD_HAS_D3D12
   constexpr std::array<int, 5> kGridNs{31, 99, 315, 999, 3161}; // 1k, 10k, 100k, 1M, 10M verts
   std::cout << "\n[Elastic Filter 1K -> 10M Scaling & Accuracy Comparison]\n";
   std::cout << std::left << std::setw(26) << "Case"
@@ -426,7 +427,6 @@ void run_elastic_scale_bench()
     return {l2, mx};
   };
 
-#ifdef BARYGRAD_HAS_D3D12
   auto ctx_res = d3d12::Context::create();
   if (!ctx_res)
   {
@@ -582,6 +582,8 @@ void run_elastic_scale_bench()
     bench_variant("d3d12/fmm_order2", ElasticFilterMethod::FastMultipole, 2, 1);
     bench_variant("d3d12/fmm_topo_reuse", ElasticFilterMethod::FastMultipole, 2, 100);
   }
+#else
+  std::cout << "\n[Elastic Filter 1K -> 10M Scaling & Accuracy Comparison] Skipped (D3D12 disabled).\n";
 #endif
 }
 

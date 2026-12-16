@@ -15,6 +15,7 @@ namespace
 
 using namespace barygrad;
 
+#ifdef BARYGRAD_HAS_D3D12
 [[nodiscard]] Mat4 make_perspective(float fov_y_rad, float aspect, float zn, float zf) noexcept
 {
   const float f = 1.0f / std::tan(fov_y_rad * 0.5f);
@@ -25,6 +26,7 @@ using namespace barygrad;
       0.0f, 0.0f, (zf + zn) * nf, -1.0f,
       0.0f, 0.0f, (2.0f * zf * zn) * nf, 0.0f};
 }
+#endif // BARYGRAD_HAS_D3D12
 
 [[nodiscard]] std::vector<float> ref_elastic_kernel_eval(
     std::span<const float> src_pos,

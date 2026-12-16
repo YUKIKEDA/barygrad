@@ -879,7 +879,7 @@ struct Optimizer::Impl
           sil_acb.num_vertices = static_cast<uint32_t>(num_vertices);
           sil_acb.num_triangles = static_cast<uint32_t>(num_triangles);
           sil_acb.raster_flags = rflags;
-          sil_acb.w_offset = static_cast<uint32_t>(cam * num_vertices);
+          sil_acb.w_offset = 0u;
           sil_acb.vp_x = static_cast<uint32_t>(viewports[cam].x);
           sil_acb.vp_y = static_cast<uint32_t>(viewports[cam].y);
           sil_acb.vp_w = static_cast<uint32_t>(viewports[cam].width);
@@ -1000,7 +1000,7 @@ struct Optimizer::Impl
         acb.num_vertices = static_cast<uint32_t>(num_vertices);
         acb.num_triangles = static_cast<uint32_t>(num_triangles);
         acb.raster_flags = rflags;
-        acb.w_offset = static_cast<uint32_t>(cam * num_vertices);
+        acb.w_offset = 0u;
         acb.vp_x = static_cast<uint32_t>(vp.x);
         acb.vp_y = static_cast<uint32_t>(vp.y);
         acb.vp_w = static_cast<uint32_t>(vp.width);
@@ -2793,7 +2793,6 @@ Result<void> Optimizer::set_scene(
   const UINT64 proj_bytes = static_cast<UINT64>(impl_->num_vertices) * 32ULL;
   const UINT64 idx_bytes = mesh.indices.size_bytes();
   const UINT64 attr_bytes = static_cast<UINT64>(impl_->num_vertices) * static_cast<UINT64>(impl_->attr_channels) * sizeof(float);
-  const UINT64 clip_w_bytes = static_cast<UINT64>(mvps.size()) * static_cast<UINT64>(impl_->num_vertices) * sizeof(float);
   const UINT64 g2_bytes = static_cast<UINT64>(impl_->num_vertices) * sizeof(float);
 
   const uint32_t dummy_nbr = 0u;
@@ -2817,7 +2816,6 @@ Result<void> Optimizer::set_scene(
   auto d_idx = make_uninitialized_device_buffer(dev, static_cast<std::size_t>(idx_bytes));
   auto d_attr = make_uninitialized_device_buffer(dev, static_cast<std::size_t>(attr_bytes));
   auto d_gpos = make_uninitialized_device_buffer(dev, static_cast<std::size_t>(pos_bytes));
-  auto d_gw = create_default_uav_buffer(dev, clip_w_bytes);
   auto d_adam_m = create_default_uav_buffer(dev, pos_bytes);
   auto d_adam_v = create_default_uav_buffer(dev, pos_bytes);
   auto d_uadam_g2 = create_default_uav_buffer(dev, g2_bytes);
@@ -2833,7 +2831,7 @@ Result<void> Optimizer::set_scene(
 
   if (!up_pos || !up_idx || !up_attr || !up_lap_off || !up_lap_nbr || !up_lap_init || !up_norm_u0 || !up_norm_mask ||
       !d_pos || !d_proj || !d_idx || !d_attr ||
-      !d_gpos || !d_gw || !d_adam_m || !d_adam_v || !d_uadam_g2 || !d_uadam_state ||
+      !d_gpos || !d_adam_m || !d_adam_v || !d_uadam_g2 || !d_uadam_state ||
       !d_lap_offsets || !d_lap_nbrs || !d_lap_init || !d_lap_diff || !d_norm_u0 || !d_norm_mask ||
       !d_elastic_radii || !d_dL_d_pos_filtered)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer scene buffers"});
@@ -2843,7 +2841,6 @@ Result<void> Optimizer::set_scene(
   impl_->dev_idx = std::move(*d_idx);
   impl_->dev_attr = std::move(*d_attr);
   impl_->dev_dL_d_pos = std::move(*d_gpos);
-  impl_->d_dL_d_clip_w = std::move(*d_gw);
   impl_->d_adam_m = std::move(*d_adam_m);
   impl_->d_adam_v = std::move(*d_adam_v);
   impl_->d_uadam_g2 = std::move(*d_uadam_g2);
@@ -2929,15 +2926,6 @@ Result<void> Optimizer::set_cameras(
         return std::unexpected(Error{ErrorCode::InvalidArgument, "Singular MVP matrix in GeometryMode::RayPlane"});
       n2w[cam] = to_hlsl_mat4(*inv);
     }
-  }
-
-  const UINT64 need_clip_w_bytes = static_cast<UINT64>(mvps.size()) * static_cast<UINT64>(impl_->num_vertices) * sizeof(float);
-  if (need_clip_w_bytes > impl_->d_dL_d_clip_w.size_bytes)
-  {
-    auto gw = create_default_uav_buffer(impl_->ctx->impl()->device.Get(), need_clip_w_bytes);
-    if (!gw)
-      return std::unexpected(gw.error());
-    impl_->d_dL_d_clip_w = std::move(*gw);
   }
 
   impl_->mvps.assign(mvps.begin(), mvps.end());

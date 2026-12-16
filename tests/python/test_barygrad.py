@@ -524,7 +524,7 @@ def test_wave3_torch_regularizers():
         p1 = torch.tensor(def_np, requires_grad=True)
         loss_l = bgt.laplacian_loss(p1, lap_reg, bg.LaplacianRegularizerOptions(1.0, True), ctx=d3d_ctx)
         loss_l.backward()
-        assert float(loss_l) > 0.0 and p1.grad is not None and torch.any(p1.grad != 0)
+        assert loss_l.item() > 0.0 and p1.grad is not None and torch.any(p1.grad != 0)
 
         p2 = torch.tensor(def_np, requires_grad=True)
         nrms = bgt.tri_normals(p2, idx_np, ctx=d3d_ctx)
@@ -534,7 +534,7 @@ def test_wave3_torch_regularizers():
         p3 = torch.tensor(def_np, requires_grad=True)
         loss_n = bgt.normal_loss(p3, nrm_reg, bg.NormalRegularizerOptions(1.0, 1e-6), ctx=d3d_ctx)
         loss_n.backward()
-        assert float(loss_n) > 0.0 and p3.grad is not None and torch.any(p3.grad != 0)
+        assert loss_n.item() > 0.0 and p3.grad is not None and torch.any(p3.grad != 0)
 
     run_reg(cpu_lap, cpu_nrm, None)
     if bg.HAS_D3D12:

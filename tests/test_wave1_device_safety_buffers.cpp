@@ -13,6 +13,7 @@ namespace
 
 using namespace barygrad;
 
+#ifdef BARYGRAD_HAS_D3D12
 Mat4 make_perspective_mvp() noexcept
 {
   Mat4 m{};
@@ -24,6 +25,7 @@ Mat4 make_perspective_mvp() noexcept
   m[15] = 2.0f;
   return m;
 }
+#endif // BARYGRAD_HAS_D3D12
 
 TEST(Wave1Validation, CpuInvalidInputsRejected)
 {

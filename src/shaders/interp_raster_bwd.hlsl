@@ -152,34 +152,42 @@ void main(uint3 dtid : SV_DispatchThreadID)
         dL_dsx * half_w * (-cx * inv_cw2) + dL_dsy * half_h * (-cy * inv_cw2));
   }
 
-  // Wave-coalesced reduction in clip-gradient space (before transpose MVP multiply):
-  // All active lanes sharing the same triangle sum 3-component clip gradients in registers,
-  // and only the single leader lane performs mul(model_view_proj, ...) + global CAS atomics.
-  bool done = false;
-  while (!done)
+  // Fast wave-coalesced path when all active lanes hit the same triangle,
+  // with race-free per-lane atomic fallback for dense sub-tile geometry.
+  if (WaveActiveAllEqual(tri))
   {
-    uint leader_tri = WaveReadLaneFirst(tri);
-    if (tri == leader_tri)
+    float3 c0_sum = WaveActiveSum(dclip[0]);
+    float3 c1_sum = WaveActiveSum(dclip[1]);
+    float3 c2_sum = WaveActiveSum(dclip[2]);
+    if (WaveIsFirstLane())
     {
-      float3 c0_sum = WaveActiveSum(dclip[0]);
-      float3 c1_sum = WaveActiveSum(dclip[1]);
-      float3 c2_sum = WaveActiveSum(dclip[2]);
-      if (WaveIsFirstLane())
-      {
-        float3 g0 = mul(model_view_proj, float4(c0_sum.x, c0_sum.y, 0.0f, c0_sum.z)).xyz;
-        float3 g1 = mul(model_view_proj, float4(c1_sum.x, c1_sum.y, 0.0f, c1_sum.z)).xyz;
-        float3 g2 = mul(model_view_proj, float4(c2_sum.x, c2_sum.y, 0.0f, c2_sum.z)).xyz;
-        atomicAddFloat(dL_d_positions_u32, 3 * i0 + 0, g0.x);
-        atomicAddFloat(dL_d_positions_u32, 3 * i0 + 1, g0.y);
-        atomicAddFloat(dL_d_positions_u32, 3 * i0 + 2, g0.z);
-        atomicAddFloat(dL_d_positions_u32, 3 * i1 + 0, g1.x);
-        atomicAddFloat(dL_d_positions_u32, 3 * i1 + 1, g1.y);
-        atomicAddFloat(dL_d_positions_u32, 3 * i1 + 2, g1.z);
-        atomicAddFloat(dL_d_positions_u32, 3 * i2 + 0, g2.x);
-        atomicAddFloat(dL_d_positions_u32, 3 * i2 + 1, g2.y);
-        atomicAddFloat(dL_d_positions_u32, 3 * i2 + 2, g2.z);
-      }
-      done = true;
+      float3 g0 = mul(model_view_proj, float4(c0_sum.x, c0_sum.y, 0.0f, c0_sum.z)).xyz;
+      float3 g1 = mul(model_view_proj, float4(c1_sum.x, c1_sum.y, 0.0f, c1_sum.z)).xyz;
+      float3 g2 = mul(model_view_proj, float4(c2_sum.x, c2_sum.y, 0.0f, c2_sum.z)).xyz;
+      atomicAddFloat(dL_d_positions_u32, 3 * i0 + 0, g0.x);
+      atomicAddFloat(dL_d_positions_u32, 3 * i0 + 1, g0.y);
+      atomicAddFloat(dL_d_positions_u32, 3 * i0 + 2, g0.z);
+      atomicAddFloat(dL_d_positions_u32, 3 * i1 + 0, g1.x);
+      atomicAddFloat(dL_d_positions_u32, 3 * i1 + 1, g1.y);
+      atomicAddFloat(dL_d_positions_u32, 3 * i1 + 2, g1.z);
+      atomicAddFloat(dL_d_positions_u32, 3 * i2 + 0, g2.x);
+      atomicAddFloat(dL_d_positions_u32, 3 * i2 + 1, g2.y);
+      atomicAddFloat(dL_d_positions_u32, 3 * i2 + 2, g2.z);
     }
+  }
+  else
+  {
+    float3 g0 = mul(model_view_proj, float4(dclip[0].x, dclip[0].y, 0.0f, dclip[0].z)).xyz;
+    float3 g1 = mul(model_view_proj, float4(dclip[1].x, dclip[1].y, 0.0f, dclip[1].z)).xyz;
+    float3 g2 = mul(model_view_proj, float4(dclip[2].x, dclip[2].y, 0.0f, dclip[2].z)).xyz;
+    atomicAddFloat(dL_d_positions_u32, 3 * i0 + 0, g0.x);
+    atomicAddFloat(dL_d_positions_u32, 3 * i0 + 1, g0.y);
+    atomicAddFloat(dL_d_positions_u32, 3 * i0 + 2, g0.z);
+    atomicAddFloat(dL_d_positions_u32, 3 * i1 + 0, g1.x);
+    atomicAddFloat(dL_d_positions_u32, 3 * i1 + 1, g1.y);
+    atomicAddFloat(dL_d_positions_u32, 3 * i1 + 2, g1.z);
+    atomicAddFloat(dL_d_positions_u32, 3 * i2 + 0, g2.x);
+    atomicAddFloat(dL_d_positions_u32, 3 * i2 + 1, g2.y);
+    atomicAddFloat(dL_d_positions_u32, 3 * i2 + 2, g2.z);
   }
 }

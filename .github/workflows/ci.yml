@@ -41,6 +41,21 @@ jobs:
           test -f out/install/linux-release/include/barygrad/barygrad.hpp
           test -f out/install/linux-release/share/barygrad/barygradConfig.cmake
 
+      - name: Setup Python
+        if: matrix.preset == 'linux-release'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Python build and pytest
+        if: matrix.preset == 'linux-release'
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest numpy scikit-build-core nanobind
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --no-build-isolation -e .
+          python -m pytest tests/python -v
+
   windows-d3d12:
     name: Windows MSVC + D3D12 (WARP)
     runs-on: windows-2025
@@ -65,6 +80,23 @@ jobs:
       - name: Test (CPU + D3D12 WARP)
         shell: pwsh
         run: ctest --preset windows-release --output-on-failure
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Python build and pytest (CPU + D3D12 WARP)
+        shell: pwsh
+        run: |
+          $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT
+          $dxcDir = Join-Path (Resolve-Path "out/build/windows-msvc/vcpkg_installed/x64-windows/tools/directx-dxc").Path ""
+          $env:PATH = "$dxcDir;$env:PATH"
+          python -m pip install --upgrade pip
+          python -m pip install pytest numpy scikit-build-core nanobind
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --no-build-isolation -e .
+          python -m pytest tests/python -v
 
       - name: Install verification
         shell: pwsh

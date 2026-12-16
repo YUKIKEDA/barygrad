@@ -181,28 +181,34 @@ void main(uint3 dtid : SV_DispatchThreadID)
     }
   }
 
-  bool done = false;
-  while (!done)
+  if (WaveActiveAllEqual(tri))
   {
-    uint leader_tri = WaveReadLaneFirst(tri);
-    if (tri == leader_tri)
+    float3 g0 = WaveActiveSum(gm[0]);
+    float3 g1 = WaveActiveSum(gm[1]);
+    float3 g2 = WaveActiveSum(gm[2]);
+    if (WaveIsFirstLane())
     {
-      float3 g0 = WaveActiveSum(gm[0]);
-      float3 g1 = WaveActiveSum(gm[1]);
-      float3 g2 = WaveActiveSum(gm[2]);
-      if (WaveIsFirstLane())
-      {
-        atomicAddFloat(dL_d_positions_u32, 3 * i0 + 0, g0.x);
-        atomicAddFloat(dL_d_positions_u32, 3 * i0 + 1, g0.y);
-        atomicAddFloat(dL_d_positions_u32, 3 * i0 + 2, g0.z);
-        atomicAddFloat(dL_d_positions_u32, 3 * i1 + 0, g1.x);
-        atomicAddFloat(dL_d_positions_u32, 3 * i1 + 1, g1.y);
-        atomicAddFloat(dL_d_positions_u32, 3 * i1 + 2, g1.z);
-        atomicAddFloat(dL_d_positions_u32, 3 * i2 + 0, g2.x);
-        atomicAddFloat(dL_d_positions_u32, 3 * i2 + 1, g2.y);
-        atomicAddFloat(dL_d_positions_u32, 3 * i2 + 2, g2.z);
-      }
-      done = true;
+      atomicAddFloat(dL_d_positions_u32, 3 * i0 + 0, g0.x);
+      atomicAddFloat(dL_d_positions_u32, 3 * i0 + 1, g0.y);
+      atomicAddFloat(dL_d_positions_u32, 3 * i0 + 2, g0.z);
+      atomicAddFloat(dL_d_positions_u32, 3 * i1 + 0, g1.x);
+      atomicAddFloat(dL_d_positions_u32, 3 * i1 + 1, g1.y);
+      atomicAddFloat(dL_d_positions_u32, 3 * i1 + 2, g1.z);
+      atomicAddFloat(dL_d_positions_u32, 3 * i2 + 0, g2.x);
+      atomicAddFloat(dL_d_positions_u32, 3 * i2 + 1, g2.y);
+      atomicAddFloat(dL_d_positions_u32, 3 * i2 + 2, g2.z);
     }
+  }
+  else
+  {
+    atomicAddFloat(dL_d_positions_u32, 3 * i0 + 0, gm[0].x);
+    atomicAddFloat(dL_d_positions_u32, 3 * i0 + 1, gm[0].y);
+    atomicAddFloat(dL_d_positions_u32, 3 * i0 + 2, gm[0].z);
+    atomicAddFloat(dL_d_positions_u32, 3 * i1 + 0, gm[1].x);
+    atomicAddFloat(dL_d_positions_u32, 3 * i1 + 1, gm[1].y);
+    atomicAddFloat(dL_d_positions_u32, 3 * i1 + 2, gm[1].z);
+    atomicAddFloat(dL_d_positions_u32, 3 * i2 + 0, gm[2].x);
+    atomicAddFloat(dL_d_positions_u32, 3 * i2 + 1, gm[2].y);
+    atomicAddFloat(dL_d_positions_u32, 3 * i2 + 2, gm[2].z);
   }
 }

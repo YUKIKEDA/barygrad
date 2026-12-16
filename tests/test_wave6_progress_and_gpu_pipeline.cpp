@@ -13,6 +13,8 @@ namespace
 
 using namespace barygrad;
 
+#ifdef BARYGRAD_HAS_D3D12
+
 [[nodiscard]] Mat4 make_perspective(float fov_y_rad, float aspect, float zn, float zf) noexcept
 {
   const float f = 1.0f / std::tan(fov_y_rad * 0.5f);
@@ -75,8 +77,6 @@ struct QuadScene
   s.tgt_sil = std::move(sil_img.data);
   return s;
 }
-
-#ifdef BARYGRAD_HAS_D3D12
 
 TEST(Wave6ProgressAndPipeline, LossHistoryMatchesStepByStepFastAndGeneral)
 {
