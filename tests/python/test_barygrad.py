@@ -545,3 +545,93 @@ def test_wave3_torch_regularizers():
             ctx,
         )
 
+
+def test_wave4_elastic_filter():
+    pos = np.array(
+        [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 1.0, 0.0], [0.0, 1.0, 0.0], [3.0, 3.0, 0.0]],
+        dtype=np.float32,
+    )
+    idx = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.uint32)
+    areas = bg.cpu.vertex_areas(pos, idx)
+    assert areas.shape == (5,)
+    assert np.isclose(float(areas.sum()), bg.cpu.mesh_surface_area(pos, idx), atol=1e-5)
+    assert areas[4] == 0.0
+
+    rad = bg.cpu.adaptive_vertex_radii(pos, idx, scale=2.0, min_radius=1e-4)
+    assert rad[4] == np.float32(1e-4)
+
+    rhs = np.array(
+        [[0.5, -0.2, 0.1], [0.0, 0.3, -0.4], [-0.1, 0.2, 0.3], [0.2, 0.1, -0.2], [1.0, 2.0, 3.0]],
+        dtype=np.float32,
+    )
+    single_out = bg.cpu.elastic_filter(pos[:1], rhs[:1], opts=bg.ElasticFilterOptions(enabled=True, nu=0.2))
+    np.testing.assert_allclose(single_out, rhs[:1], atol=1e-6)
+
+    opts = bg.ElasticFilterOptions(
+        enabled=True, nu=0.2, radius_mode=bg.ElasticRadiusMode.PER_VERTEX, adaptive_scale=2.0, min_radius=1e-4
+    )
+    qry = np.array([[0.5, 0.5, 0.2], [1.5, 0.2, -0.1]], dtype=np.float32)
+    cpu_out = bg.cpu.elastic_filter(pos, rhs, query_positions=qry, opts=opts, source_radii=rad)
+    assert cpu_out.shape == (2, 3) and np.all(np.isfinite(cpu_out))
+
+    if bg.HAS_D3D12:
+        ctx = bg.d3d12.Context()
+        d_areas = bg.d3d12.vertex_areas(ctx, pos, idx)
+        np.testing.assert_allclose(d_areas, areas, atol=1e-5)
+        d_rad = bg.d3d12.adaptive_vertex_radii(ctx, pos, idx, scale=2.0, min_radius=1e-4)
+        np.testing.assert_allclose(d_rad, rad, atol=1e-5)
+        d_out = bg.d3d12.elastic_filter(ctx, pos, rhs, query_positions=qry, opts=opts, source_radii=rad)
+        np.testing.assert_allclose(d_out, cpu_out, atol=1e-5)
+
+        d_src = bg.d3d12.DeviceBuffer.from_numpy(ctx, pos)
+        d_qry = bg.d3d12.DeviceBuffer.from_numpy(ctx, qry)
+        d_rhs = bg.d3d12.DeviceBuffer.from_numpy(ctx, rhs)
+        d_rad_buf = bg.d3d12.DeviceBuffer.from_numpy(ctx, rad)
+        d_lhs = bg.d3d12.DeviceBuffer.create(ctx, 2 * 3 * 4)
+        with ctx.batch():
+            bg.d3d12.elastic_filter_gpu(ctx, 5, d_src, d_rhs, d_lhs, 2, d_qry, opts, d_rad_buf)
+        np.testing.assert_allclose(d_lhs.download_f32(ctx).reshape(2, 3), cpu_out, atol=1e-5)
+
+        tgt_pos, idx_tri, _, mvp_tri = _sample_triangle()
+        init_pos = tgt_pos + np.array([[0.12, -0.08, 0.0], [0.0, 0.1, 0.0], [-0.06, 0.0, 0.0]], dtype=np.float32)
+        tgt_g = bg.cpu.rasterize(tgt_pos, idx_tri, mvp_tri, (24, 24))
+        opt = bg.d3d12.Optimizer(ctx, (24, 24), 1)
+        opt.set_optimizer_kind(bg.OptimizerKind.UNIFORM_ADAM)
+        opt.set_uniform_adam_options(bg.UniformAdamOptions(lr=0.03))
+        opt.set_antialias_mode(bg.AntialiasMode.EDGE_GRAD_PASSTHROUGH)
+        sil_only = bg.CompositeLossOptions()
+        sil_only.image.enabled = False
+        opt.set_loss_options(sil_only)
+        opt.set_scene(init_pos, idx_tri, np.ones((3, 1), dtype=np.float32), mvp_tri)
+        opt.set_target_silhouette(tgt_g.silhouette(), 1.0, bg.LossKind.L1)
+        opt.set_elastic_filter_options(opts)
+        opt.set_elastic_filter_radii(None)
+        l0 = opt.run(1)
+        l1 = opt.run(15)
+        assert l1 < l0
+        assert any(p.name == "ElasticFilter" for p in opt.profile(2))
+
+
+def test_wave4_torch_elastic_filter():
+    torch = pytest.importorskip("torch")
+    import barygrad.torch as bgt
+
+    pos_np = np.array(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.2], [0.0, 1.0, 0.0]],
+        dtype=np.float32,
+    )
+    idx_np = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.uint32)
+    opts = bg.ElasticFilterOptions(enabled=True, nu=0.2, radius_mode=bg.ElasticRadiusMode.PER_VERTEX, adaptive_scale=2.0)
+
+    def run_elastic(d3d_ctx=None):
+        p = torch.tensor(pos_np, requires_grad=True)
+        rad = bgt.adaptive_vertex_radii(p, idx_np, 2.0, ctx=d3d_ctx)
+        assert rad.shape == (4,)
+        p_filt = bgt.elastic_grad_filter(p, opts=opts, indices=idx_np, ctx=d3d_ctx)
+        ((p_filt[0] - 0.5) ** 2).sum().backward()
+        assert p.grad is not None and torch.all(p.grad != 0)
+
+    run_elastic(None)
+    if bg.HAS_D3D12:
+        run_elastic(bg.d3d12.Context())
+

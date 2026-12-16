@@ -439,4 +439,69 @@ inline constexpr std::size_t kMaxUint32SafeCount =
     return {};
 }
 
+[[nodiscard]] inline Result<void> validate_elastic_radius_mode(ElasticRadiusMode mode)
+{
+    if (static_cast<uint8_t>(mode) > static_cast<uint8_t>(ElasticRadiusMode::PerVertex))
+    {
+        return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid ElasticRadiusMode"});
+    }
+    return {};
+}
+
+[[nodiscard]] inline Result<void> validate_elastic_filter_options(const ElasticFilterOptions &opts)
+{
+    if (!std::isfinite(opts.nu) ||
+        opts.nu < -1.0f ||
+        static_cast<double>(opts.nu) >= (5.0 / 6.0 - 1e-4))
+    {
+        return std::unexpected(Error{
+            ErrorCode::InvalidArgument,
+            "ElasticFilterOptions::nu must be finite and in [-1.0, 5/6 - 1e-4)"});
+    }
+    if (auto ok = validate_elastic_radius_mode(opts.radius_mode); !ok)
+        return ok;
+    if (opts.radius_mode == ElasticRadiusMode::Fixed &&
+        (!std::isfinite(opts.fixed_radius) || opts.fixed_radius <= 0.0f))
+    {
+        return std::unexpected(Error{
+            ErrorCode::InvalidArgument,
+            "ElasticFilterOptions::fixed_radius must be finite and positive"});
+    }
+    if (!std::isfinite(opts.adaptive_scale) || opts.adaptive_scale <= 0.0f)
+    {
+        return std::unexpected(Error{
+            ErrorCode::InvalidArgument,
+            "ElasticFilterOptions::adaptive_scale must be finite and positive"});
+    }
+    if (!std::isfinite(opts.min_radius) || opts.min_radius <= 0.0f)
+    {
+        return std::unexpected(Error{
+            ErrorCode::InvalidArgument,
+            "ElasticFilterOptions::min_radius must be finite and positive"});
+    }
+    return {};
+}
+
+struct ElasticKernelCoeffs
+{
+    float a_minus_b = 0.0f;
+    float half_a = 0.0f;
+    float b_val = 0.0f;
+    float inv_denom = 0.0f;
+};
+
+[[nodiscard]] inline ElasticKernelCoeffs compute_elastic_kernel_coeffs(float nu) noexcept
+{
+    constexpr double kPi = 3.14159265358979323846;
+    const double a = 1.0 / (4.0 * kPi);
+    const double b = a / (4.0 * (1.0 - static_cast<double>(nu)));
+    const double denom = 1.5 * a - b;
+    return ElasticKernelCoeffs{
+        static_cast<float>(a - b),
+        static_cast<float>(0.5 * a),
+        static_cast<float>(b),
+        static_cast<float>(1.0 / denom),
+    };
+}
+
 } // namespace barygrad::detail

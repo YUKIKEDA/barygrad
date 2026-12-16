@@ -243,6 +243,32 @@ namespace barygrad
         float eps = 1e-12f;
     };
 
+    /// @brief 3次元弾性グリーン関数フィルターにおける正則化半径の指定方式。
+    enum class ElasticRadiusMode : uint8_t
+    {
+        /// @brief 全ソース点に共通の固定正則化半径 `fixed_radius` を使用する。
+        Fixed = 0,
+        /// @brief ソース頂点ごとの配列 `source_radii`（または頂点面積由来の適応半径）を使用する。
+        PerVertex = 1,
+    };
+
+    /// @brief 正則化 3 次元弾性グリーン関数（ケルビンレット）勾配フィルターの設定。
+    struct ElasticFilterOptions
+    {
+        /// @brief オプティマイザ内で弾性グリーン関数勾配フィルターを有効化する（既定は `false`）。
+        bool enabled = false;
+        /// @brief 弾性体のポアソン比 `nu`（`-1.0 <= nu < 5/6`）。既定は `0.2`。
+        float nu = 0.2f;
+        /// @brief 正則化半径の決定モード。既定は `ElasticRadiusMode::Fixed`。
+        ElasticRadiusMode radius_mode = ElasticRadiusMode::Fixed;
+        /// @brief `ElasticRadiusMode::Fixed` 時に使用する固定正則化半径（`> 0`）。
+        float fixed_radius = 1e-2f;
+        /// @brief 適応半径 `sqrt(vertex_area) * adaptive_scale` 計算時のスケール係数（`> 0`）。
+        float adaptive_scale = 2.0f;
+        /// @brief 正則化半径の最小クランプ値（ゼロ除算および数値発散の防止、`> 0`）。
+        float min_radius = 1e-7f;
+    };
+
     /// @brief ラスタライズ処理の動作を制御するオプション構造体。
     struct RasterizeOptions
     {

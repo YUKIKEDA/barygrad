@@ -21,6 +21,7 @@ add_library(barygrad_cpu STATIC
   src/cpu/texture.cpp
   src/cpu/loss.cpp
   src/cpu/regularizers.cpp
+  src/cpu/elastic_filter.cpp
 )
 add_library(barygrad::cpu ALIAS barygrad_cpu)
 
@@ -53,6 +54,7 @@ if(BARYGRAD_ENABLE_D3D12)
     src/d3d12/ops.cpp
     src/d3d12/optimizer.cpp
     src/d3d12/wave3_ops.cpp
+    src/d3d12/wave4_ops.cpp
   )
   add_library(barygrad::d3d12 ALIAS barygrad_d3d12)
 

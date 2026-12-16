@@ -774,4 +774,73 @@ namespace barygrad::d3d12
         float lr_override = -1.0f,
         bool zero_grad = true);
 
+    /// @brief GPU 上で各三角形面積の 1/3 を 3 頂点へ加算し頂点面積を求める。
+    [[nodiscard]] Result<void> vertex_areas_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        DeviceBuffer &out_areas);
+
+    /// @brief ホスト入出力で D3D12 による頂点面積計算を実行する。
+    [[nodiscard]] Result<void> vertex_areas(
+        Context &ctx,
+        const MeshView &mesh,
+        std::span<float> out_areas);
+
+    /// @brief GPU 上で頂点面積から適応正則化半径 `max(sqrt(area_v) * scale, min_radius)` を計算する。
+    [[nodiscard]] Result<void> adaptive_vertex_radii_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        float scale,
+        DeviceBuffer &out_radii,
+        float min_radius = 1e-7f);
+
+    /// @brief ホスト入出力で D3D12 による適応正則化半径計算を実行する。
+    [[nodiscard]] Result<void> adaptive_vertex_radii(
+        Context &ctx,
+        const MeshView &mesh,
+        float scale,
+        std::span<float> out_radii,
+        float min_radius = 1e-7f);
+
+    /// @brief GPU 常駐バッファ上で正則化 3 次元弾性グリーン関数フィルター（総当たり版）を適用する。
+    [[nodiscard]] Result<void> elastic_filter_gpu(
+        Context &ctx,
+        std::size_t num_sources,
+        const DeviceBuffer &source_positions,
+        std::size_t num_queries,
+        const DeviceBuffer &query_positions,
+        const DeviceBuffer &in_rhs,
+        DeviceBuffer &out_lhs,
+        const ElasticFilterOptions &opts = {},
+        const DeviceBuffer *source_radii = nullptr);
+
+    /// @brief GPU 常駐バッファ上で自己メッシュ（`query == source`）に対する弾性フィルターを適用する。
+    [[nodiscard]] Result<void> elastic_filter_gpu(
+        Context &ctx,
+        std::size_t num_vertices,
+        const DeviceBuffer &positions,
+        const DeviceBuffer &in_rhs,
+        DeviceBuffer &out_lhs,
+        const ElasticFilterOptions &opts = {},
+        const DeviceBuffer *source_radii = nullptr);
+
+    /// @brief ホスト入出力で D3D12 による弾性グリーン関数フィルター（総当たり版）を実行する。
+    [[nodiscard]] Result<void> elastic_filter(
+        Context &ctx,
+        std::span<const float> source_positions,
+        std::span<const float> query_positions,
+        std::span<const float> in_rhs,
+        std::span<float> out_lhs,
+        const ElasticFilterOptions &opts = {},
+        std::span<const float> source_radii = {});
+
+    /// @brief ホスト入出力で自己メッシュに対する D3D12 弾性フィルターを実行する。
+    [[nodiscard]] Result<void> elastic_filter(
+        Context &ctx,
+        std::span<const float> positions,
+        std::span<const float> in_rhs,
+        std::span<float> out_lhs,
+        const ElasticFilterOptions &opts = {},
+        std::span<const float> source_radii = {});
+
 } // namespace barygrad::d3d12

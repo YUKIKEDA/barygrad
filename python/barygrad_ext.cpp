@@ -285,6 +285,23 @@ namespace
             opt.set_learning_rate(lr);
         }
 
+        void set_elastic_filter_options(const barygrad::ElasticFilterOptions &opts) noexcept
+        {
+            opt.set_elastic_filter_options(opts);
+        }
+
+        void set_elastic_filter_radii(const std::optional<FloatArrayC> &vertex_radii)
+        {
+            if (!vertex_radii.has_value() || vertex_radii->size() == 0)
+            {
+                unwrap_result(opt.set_elastic_filter_radii({}));
+                return;
+            }
+            const std::span<const float> sp(vertex_radii->data(), vertex_radii->size());
+            nb::gil_scoped_release release;
+            unwrap_result(opt.set_elastic_filter_radii(sp));
+        }
+
         uint64_t read_step_count() const
         {
             nb::gil_scoped_release release;
@@ -605,6 +622,27 @@ NB_MODULE(_barygrad, m)
              "weight"_a = 1.0f, "eps"_a = 1e-12f)
         .def_rw("weight", &barygrad::NormalRegularizerOptions::weight)
         .def_rw("eps", &barygrad::NormalRegularizerOptions::eps);
+
+    nb::enum_<barygrad::ElasticRadiusMode>(m, "ElasticRadiusMode")
+        .value("FIXED", barygrad::ElasticRadiusMode::Fixed)
+        .value("PER_VERTEX", barygrad::ElasticRadiusMode::PerVertex);
+
+    nb::class_<barygrad::ElasticFilterOptions>(m, "ElasticFilterOptions")
+        .def(nb::init<>())
+        .def("__init__", [](barygrad::ElasticFilterOptions *self, bool enabled, float nu, barygrad::ElasticRadiusMode radius_mode, float fixed_radius, float adaptive_scale, float min_radius)
+             { new (self) barygrad::ElasticFilterOptions{enabled, nu, radius_mode, fixed_radius, adaptive_scale, min_radius}; },
+             "enabled"_a = false,
+             "nu"_a = 0.2f,
+             "radius_mode"_a = barygrad::ElasticRadiusMode::Fixed,
+             "fixed_radius"_a = 1e-2f,
+             "adaptive_scale"_a = 2.0f,
+             "min_radius"_a = 1e-7f)
+        .def_rw("enabled", &barygrad::ElasticFilterOptions::enabled)
+        .def_rw("nu", &barygrad::ElasticFilterOptions::nu)
+        .def_rw("radius_mode", &barygrad::ElasticFilterOptions::radius_mode)
+        .def_rw("fixed_radius", &barygrad::ElasticFilterOptions::fixed_radius)
+        .def_rw("adaptive_scale", &barygrad::ElasticFilterOptions::adaptive_scale)
+        .def_rw("min_radius", &barygrad::ElasticFilterOptions::min_radius);
 
     nb::class_<barygrad::UniformAdamOptions>(m, "UniformAdamOptions")
         .def(nb::init<>())
@@ -1165,6 +1203,63 @@ NB_MODULE(_barygrad, m)
              },
              "positions"_a, "opts"_a = barygrad::NormalRegularizerOptions{});
 
+    cpu.def("vertex_areas", [](const FloatArrayC &positions, const Uint32ArrayC &indices)
+            {
+                const auto mesh = to_mesh_view(positions, indices);
+                const std::size_t nv = mesh.num_vertices();
+                std::vector<float> out(nv, 0.0f);
+                {
+                    nb::gil_scoped_release release;
+                    unwrap_result(barygrad::cpu::vertex_areas(mesh, out));
+                }
+                return make_numpy_array(std::move(out), {nv});
+            },
+            "positions"_a, "indices"_a);
+
+    cpu.def("adaptive_vertex_radii", [](const FloatArrayC &positions, const Uint32ArrayC &indices, float scale, float min_radius)
+            {
+                const auto mesh = to_mesh_view(positions, indices);
+                const std::size_t nv = mesh.num_vertices();
+                std::vector<float> out(nv, 0.0f);
+                {
+                    nb::gil_scoped_release release;
+                    unwrap_result(barygrad::cpu::adaptive_vertex_radii(mesh, scale, out, min_radius));
+                }
+                return make_numpy_array(std::move(out), {nv});
+            },
+            "positions"_a, "indices"_a, "scale"_a = 2.0f, "min_radius"_a = 1e-7f);
+
+    cpu.def("elastic_filter", [](const FloatArrayC &source_positions, const FloatArrayC &in_rhs, const std::optional<FloatArrayC> &query_positions, const barygrad::ElasticFilterOptions &opts, const std::optional<FloatArrayC> &source_radii)
+            {
+                if (source_positions.ndim() != 2 || source_positions.shape(1) != 3)
+                    throw nb::value_error("source_positions must be a contiguous float32 array of shape (N_v, 3)");
+                if (in_rhs.ndim() != 2 || in_rhs.shape(1) != 3)
+                    throw nb::value_error("in_rhs must be a contiguous float32 array of shape (N_v, 3)");
+                const auto &qry = query_positions.has_value() ? *query_positions : source_positions;
+                if (qry.ndim() != 2 || qry.shape(1) != 3)
+                    throw nb::value_error("query_positions must be a contiguous float32 array of shape (N_w, 3)");
+                const std::size_t nw = qry.shape(0);
+                std::span<const float> rad_span{};
+                if (source_radii.has_value())
+                {
+                    if (source_radii->ndim() != 1)
+                        throw nb::value_error("source_radii must be a contiguous 1D float32 array");
+                    rad_span = std::span<const float>(source_radii->data(), source_radii->size());
+                }
+                std::vector<float> out(nw * 3, 0.0f);
+                {
+                    nb::gil_scoped_release release;
+                    unwrap_result(barygrad::cpu::elastic_filter(
+                        std::span<const float>(source_positions.data(), source_positions.size()),
+                        std::span<const float>(qry.data(), qry.size()),
+                        std::span<const float>(in_rhs.data(), in_rhs.size()),
+                        out, opts, rad_span));
+                }
+                return make_numpy_array(std::move(out), {nw, std::size_t{3}});
+            },
+            "source_positions"_a, "in_rhs"_a, "query_positions"_a = nb::none(),
+            "opts"_a = barygrad::ElasticFilterOptions{}, "source_radii"_a = nb::none());
+
     // ── Direct3D 12 backend submodule (Windows) ──────────────────────────────
 #ifdef BARYGRAD_HAS_D3D12
     auto d3d12 = m.def_submodule("d3d12", "Direct3D 12 GPU differentiable rasterization backend");
@@ -1366,6 +1461,8 @@ NB_MODULE(_barygrad, m)
         .def("set_learning_rate", &PyD3D12Optimizer::set_learning_rate, "lr"_a)
         .def("read_step_count", &PyD3D12Optimizer::read_step_count)
         .def("read_skipped_steps", &PyD3D12Optimizer::read_skipped_steps)
+        .def("set_elastic_filter_options", &PyD3D12Optimizer::set_elastic_filter_options, "opts"_a)
+        .def("set_elastic_filter_radii", &PyD3D12Optimizer::set_elastic_filter_radii, "vertex_radii"_a = nb::none())
         .def("reset_state", &PyD3D12Optimizer::reset_state)
         .def("set_scene", &PyD3D12Optimizer::set_scene,
              "positions"_a, "indices"_a, "vtx_attr"_a, "mvp"_a,
@@ -1988,5 +2085,93 @@ NB_MODULE(_barygrad, m)
                  return std::make_tuple(val, make_numpy_array(std::move(grad), {nv, std::size_t{3}}));
              },
              "ctx"_a, "positions"_a, "opts"_a = barygrad::NormalRegularizerOptions{});
+
+    d3d12.def("vertex_areas", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices)
+              {
+                  const auto mesh = to_mesh_view(positions, indices);
+                  const std::size_t nv = mesh.num_vertices();
+                  std::vector<float> out(nv, 0.0f);
+                  {
+                      nb::gil_scoped_release release;
+                      unwrap_result(barygrad::d3d12::vertex_areas(ctx, mesh, out));
+                  }
+                  return make_numpy_array(std::move(out), {nv});
+              },
+              "ctx"_a, "positions"_a, "indices"_a);
+
+    d3d12.def("vertex_areas_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, barygrad::d3d12::DeviceBuffer &out_areas)
+              {
+                  const auto m = mesh.to_cpp();
+                  nb::gil_scoped_release release;
+                  unwrap_result(barygrad::d3d12::vertex_areas_gpu(ctx, m, out_areas));
+              },
+              "ctx"_a, "mesh"_a, "out_areas"_a);
+
+    d3d12.def("adaptive_vertex_radii", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices, float scale, float min_radius)
+              {
+                  const auto mesh = to_mesh_view(positions, indices);
+                  const std::size_t nv = mesh.num_vertices();
+                  std::vector<float> out(nv, 0.0f);
+                  {
+                      nb::gil_scoped_release release;
+                      unwrap_result(barygrad::d3d12::adaptive_vertex_radii(ctx, mesh, scale, out, min_radius));
+                  }
+                  return make_numpy_array(std::move(out), {nv});
+              },
+              "ctx"_a, "positions"_a, "indices"_a, "scale"_a = 2.0f, "min_radius"_a = 1e-7f);
+
+    d3d12.def("adaptive_vertex_radii_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, float scale, barygrad::d3d12::DeviceBuffer &out_radii, float min_radius)
+              {
+                  const auto m = mesh.to_cpp();
+                  nb::gil_scoped_release release;
+                  unwrap_result(barygrad::d3d12::adaptive_vertex_radii_gpu(ctx, m, scale, out_radii, min_radius));
+              },
+              "ctx"_a, "mesh"_a, "scale"_a, "out_radii"_a, "min_radius"_a = 1e-7f);
+
+    d3d12.def("elastic_filter", [](barygrad::d3d12::Context &ctx, const FloatArrayC &source_positions, const FloatArrayC &in_rhs, const std::optional<FloatArrayC> &query_positions, const barygrad::ElasticFilterOptions &opts, const std::optional<FloatArrayC> &source_radii)
+              {
+                  if (source_positions.ndim() != 2 || source_positions.shape(1) != 3)
+                      throw nb::value_error("source_positions must be a contiguous float32 array of shape (N_v, 3)");
+                  if (in_rhs.ndim() != 2 || in_rhs.shape(1) != 3)
+                      throw nb::value_error("in_rhs must be a contiguous float32 array of shape (N_v, 3)");
+                  const auto &qry = query_positions.has_value() ? *query_positions : source_positions;
+                  if (qry.ndim() != 2 || qry.shape(1) != 3)
+                      throw nb::value_error("query_positions must be a contiguous float32 array of shape (N_w, 3)");
+                  const std::size_t nw = qry.shape(0);
+                  std::span<const float> rad_span{};
+                  if (source_radii.has_value())
+                  {
+                      if (source_radii->ndim() != 1)
+                          throw nb::value_error("source_radii must be a contiguous 1D float32 array");
+                      rad_span = std::span<const float>(source_radii->data(), source_radii->size());
+                  }
+                  std::vector<float> out(nw * 3, 0.0f);
+                  {
+                      nb::gil_scoped_release release;
+                      unwrap_result(barygrad::d3d12::elastic_filter(
+                          ctx,
+                          std::span<const float>(source_positions.data(), source_positions.size()),
+                          std::span<const float>(qry.data(), qry.size()),
+                          std::span<const float>(in_rhs.data(), in_rhs.size()),
+                          out, opts, rad_span));
+                  }
+                  return make_numpy_array(std::move(out), {nw, std::size_t{3}});
+              },
+              "ctx"_a, "source_positions"_a, "in_rhs"_a, "query_positions"_a = nb::none(),
+              "opts"_a = barygrad::ElasticFilterOptions{}, "source_radii"_a = nb::none());
+
+    d3d12.def("elastic_filter_gpu", [](barygrad::d3d12::Context &ctx, std::size_t num_sources, const barygrad::d3d12::DeviceBuffer &source_positions, const barygrad::d3d12::DeviceBuffer &in_rhs, barygrad::d3d12::DeviceBuffer &out_lhs, const std::optional<std::size_t> &num_queries, const barygrad::d3d12::DeviceBuffer *query_positions, const barygrad::ElasticFilterOptions &opts, const barygrad::d3d12::DeviceBuffer *source_radii)
+              {
+                  const auto &qry_buf = (query_positions != nullptr) ? *query_positions : source_positions;
+                  const std::size_t nq = num_queries.has_value()
+                                             ? *num_queries
+                                             : (query_positions != nullptr ? (query_positions->size_bytes() / (3ULL * sizeof(float))) : num_sources);
+                  nb::gil_scoped_release release;
+                  unwrap_result(barygrad::d3d12::elastic_filter_gpu(
+                      ctx, num_sources, source_positions, nq, qry_buf, in_rhs, out_lhs, opts, source_radii));
+              },
+              "ctx"_a, "num_sources"_a, "source_positions"_a, "in_rhs"_a, "out_lhs"_a,
+              "num_queries"_a = nb::none(), "query_positions"_a = nb::none(),
+              "opts"_a = barygrad::ElasticFilterOptions{}, "source_radii"_a = nb::none());
 #endif
 }

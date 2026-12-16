@@ -46,6 +46,9 @@ function(barygrad_compile_shaders TARGET_NAME OUT_HEADER_DIR)
     uniform_adam_reduce
     uniform_adam_step_state
     uniform_adam_apply
+    vertex_areas
+    vertex_radii_from_areas
+    elastic_filter_brute
   )
 
   set(_generated_headers "")

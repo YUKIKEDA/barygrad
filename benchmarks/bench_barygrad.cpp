@@ -558,6 +558,28 @@ int main(int argc, char **argv)
             (void)adam.step(pos, dL_d_pos);
           }));
     }
+
+    if (should_run("cpu/elastic_filter_1k", "cpu"))
+    {
+      auto ef_1k = make_grid_scene(31); // 1,024 vertices
+      std::vector<float> lhs(ef_1k.positions.size(), 0.0f);
+      ElasticFilterOptions ef{};
+      ef.enabled = true;
+      results.push_back(measure_case(
+          "cpu/elastic_filter_1k", "cpu", res_256, ef_1k.indices.size() / 3, warmup, samples, 1,
+          [&]() { (void)cpu::elastic_filter(ef_1k.positions, ef_1k.colors, lhs, ef); }));
+    }
+
+    if (should_run("cpu/elastic_filter_10k", "cpu"))
+    {
+      auto ef_10k = make_grid_scene(99); // 10,000 vertices
+      std::vector<float> lhs(ef_10k.positions.size(), 0.0f);
+      ElasticFilterOptions ef{};
+      ef.enabled = true;
+      results.push_back(measure_case(
+          "cpu/elastic_filter_10k", "cpu", res_512, ef_10k.indices.size() / 3, 1, std::max(3, samples / 5), 1,
+          [&]() { (void)cpu::elastic_filter(ef_10k.positions, ef_10k.colors, lhs, ef); }));
+    }
   }
 
   // ── D3D12 Benchmarks (Windows only) ───────────────────────────────────────
@@ -703,6 +725,71 @@ int main(int argc, char **argv)
           results.push_back(measure_case(
               "d3d12/opt_iter_1080p_8m", "d3d12", res_1080p, mesh_8m.num_triangles(), 1, std::max(3, samples / 5), kBatch,
               [&]() { (void)opt.run(kBatch, 1e-4f); }));
+        }
+      }
+
+      if (should_run("d3d12/elastic_filter_1k", "d3d12"))
+      {
+        auto ef_1k = make_grid_scene(31); // 1,024 vertices
+        const std::size_t nv = ef_1k.positions.size() / 3;
+        auto d_p = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(ef_1k.positions));
+        auto d_r = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(ef_1k.colors));
+        auto d_l = d3d12::DeviceBuffer::create(ctx, ef_1k.positions.size() * sizeof(float));
+        if (d_p && d_r && d_l)
+        {
+          ElasticFilterOptions ef{};
+          ef.enabled = true;
+          constexpr int kBatch = 20;
+          results.push_back(measure_case(
+              "d3d12/elastic_filter_1k", "d3d12", res_256, ef_1k.indices.size() / 3, 1, std::max(3, samples / 3), kBatch,
+              [&]()
+              {
+                (void)ctx.begin_batch();
+                for (int i = 0; i < kBatch; ++i)
+                  (void)d3d12::elastic_filter_gpu(ctx, nv, *d_p, *d_r, *d_l, ef);
+                (void)ctx.submit_batch();
+              }));
+        }
+      }
+
+      if (should_run("d3d12/elastic_filter_10k", "d3d12"))
+      {
+        auto ef_10k = make_grid_scene(99); // 10,000 vertices
+        const std::size_t nv = ef_10k.positions.size() / 3;
+        auto d_p = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(ef_10k.positions));
+        auto d_r = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(ef_10k.colors));
+        auto d_l = d3d12::DeviceBuffer::create(ctx, ef_10k.positions.size() * sizeof(float));
+        if (d_p && d_r && d_l)
+        {
+          ElasticFilterOptions ef{};
+          ef.enabled = true;
+          constexpr int kBatch = 5;
+          results.push_back(measure_case(
+              "d3d12/elastic_filter_10k", "d3d12", res_512, ef_10k.indices.size() / 3, 1, std::max(3, samples / 3), kBatch,
+              [&]()
+              {
+                (void)ctx.begin_batch();
+                for (int i = 0; i < kBatch; ++i)
+                  (void)d3d12::elastic_filter_gpu(ctx, nv, *d_p, *d_r, *d_l, ef);
+                (void)ctx.submit_batch();
+              }));
+        }
+      }
+
+      if (!ctx.is_warp() && should_run("d3d12/elastic_filter_50k", "d3d12"))
+      {
+        auto scene_50k = make_grid_scene(223); // 50,176 vertices
+        const std::size_t nv = scene_50k.positions.size() / 3;
+        auto d_p = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(scene_50k.positions));
+        auto d_r = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(scene_50k.colors));
+        auto d_l = d3d12::DeviceBuffer::create(ctx, scene_50k.positions.size() * sizeof(float));
+        if (d_p && d_r && d_l)
+        {
+          ElasticFilterOptions ef{};
+          ef.enabled = true;
+          results.push_back(measure_case(
+              "d3d12/elastic_filter_50k", "d3d12", Resolution{512, 512}, scene_50k.indices.size() / 3, 1, 3, 1,
+              [&]() { (void)d3d12::elastic_filter_gpu(ctx, nv, *d_p, *d_r, *d_l, ef); }));
         }
       }
     }

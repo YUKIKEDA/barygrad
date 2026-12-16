@@ -87,6 +87,9 @@ enum class ShaderId : std::size_t
   UniformAdamReduce,
   UniformAdamStepState,
   UniformAdamApply,
+  VertexAreas,
+  VertexRadiiFromAreas,
+  ElasticFilterBrute,
   Count
 };
 
@@ -842,6 +845,39 @@ struct alignas(16) UniformAdamCb
   float pad[2];
 };
 static_assert(sizeof(UniformAdamCb) == 48);
+
+struct alignas(16) VertexAreasCb
+{
+  uint32_t num_vertices;
+  uint32_t num_triangles;
+  uint32_t pad[2];
+};
+static_assert(sizeof(VertexAreasCb) == 16);
+
+struct alignas(16) VertexRadiiCb
+{
+  uint32_t num_vertices;
+  float scale;
+  float min_radius;
+  uint32_t pad;
+};
+static_assert(sizeof(VertexRadiiCb) == 16);
+
+struct alignas(16) ElasticFilterBruteCb
+{
+  uint32_t num_sources;
+  uint32_t query_offset;
+  uint32_t query_count;
+  uint32_t use_per_vertex_rad;
+  float fixed_radius;
+  float min_radius;
+  float a_minus_b;
+  float half_a;
+  float b_val;
+  float inv_denom;
+  float pad[2];
+};
+static_assert(sizeof(ElasticFilterBruteCb) == 48);
 
 [[nodiscard]] inline uint32_t encode_loss_term_flags(
     const LossTermConfig &cfg,
