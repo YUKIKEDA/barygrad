@@ -72,103 +72,260 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
   bool write_attr = (flags & 1u) != 0;
   bool write_w = (flags & 2u) != 0;
+  bool ray_plane = (raster_flags & kRasterFlagRayPlane) != 0u;
+  bool coalesce_vec4 = (write_attr || write_w) && (num_channels <= 4u);
 
-  if ((raster_flags & kRasterFlagRayPlane) != 0u)
+  float4 ga0 = float4(0.0f, 0.0f, 0.0f, 0.0f);
+  float4 ga1 = float4(0.0f, 0.0f, 0.0f, 0.0f);
+  float4 ga2 = float4(0.0f, 0.0f, 0.0f, 0.0f);
+  float gw0 = 0.0f;
+  float gw1 = 0.0f;
+  float gw2 = 0.0f;
+
+  if (ray_plane)
   {
     float dL_du = 0.0f;
     float dL_dv = 0.0f;
-    for (uint c = 0; c < num_channels; ++c)
+    if (num_channels <= 4u)
     {
-      float g_c = dL_d_image[img_base + c];
-      float A0 = vtx_attr[base0 + c];
-      float A1 = vtx_attr[base1 + c];
-      float A2 = vtx_attr[base2 + c];
-      dL_du += g_c * (A1 - A0);
-      dL_dv += g_c * (A2 - A0);
-      if (write_attr)
+      for (uint c = 0; c < num_channels; ++c)
       {
-        atomicAddFloat(dL_d_vtx_attr_u32, base0 + c, g_c * b0);
-        atomicAddFloat(dL_d_vtx_attr_u32, base1 + c, g_c * u);
-        atomicAddFloat(dL_d_vtx_attr_u32, base2 + c, g_c * v);
+        float g_c = dL_d_image[img_base + c];
+        float A0 = vtx_attr[base0 + c];
+        float A1 = vtx_attr[base1 + c];
+        float A2 = vtx_attr[base2 + c];
+        dL_du += g_c * (A1 - A0);
+        dL_dv += g_c * (A2 - A0);
+        if (write_attr)
+        {
+          ga0[c] = g_c * b0;
+          ga1[c] = g_c * u;
+          ga2[c] = g_c * v;
+        }
+      }
+    }
+    else
+    {
+      for (uint c = 0; c < num_channels; ++c)
+      {
+        float g_c = dL_d_image[img_base + c];
+        float A0 = vtx_attr[base0 + c];
+        float A1 = vtx_attr[base1 + c];
+        float A2 = vtx_attr[base2 + c];
+        dL_du += g_c * (A1 - A0);
+        dL_dv += g_c * (A2 - A0);
+        if (write_attr)
+        {
+          atomicAddFloat(dL_d_vtx_attr_u32, base0 + c, g_c * b0);
+          atomicAddFloat(dL_d_vtx_attr_u32, base1 + c, g_c * u);
+          atomicAddFloat(dL_d_vtx_attr_u32, base2 + c, g_c * v);
+        }
       }
     }
     dL_d_uv[idx] = float2(dL_du, dL_dv);
-    return;
   }
-
-  float cw0 = clip_w_of(i0);
-  float cw1 = clip_w_of(i1);
-  float cw2 = clip_w_of(i2);
-  if (abs(cw0) <= 1e-12f || abs(cw1) <= 1e-12f || abs(cw2) <= 1e-12f)
+  else
   {
-    dL_d_uv[idx] = float2(0.0f, 0.0f);
-    return;
-  }
+    float cw0 = clip_w_of(i0);
+    float cw1 = clip_w_of(i1);
+    float cw2 = clip_w_of(i2);
+    if (abs(cw0) <= 1e-12f || abs(cw1) <= 1e-12f || abs(cw2) <= 1e-12f)
+    {
+      dL_d_uv[idx] = float2(0.0f, 0.0f);
+      return;
+    }
 
-  float inv_w0 = 1.0f / cw0;
-  float inv_w1 = 1.0f / cw1;
-  float inv_w2 = 1.0f / cw2;
-  float bw0 = b0 * inv_w0;
-  float uw1 = u * inv_w1;
-  float vw2 = v * inv_w2;
-  float denom = bw0 + uw1 + vw2;
-  if (abs(denom) <= 1e-20f)
-  {
-    dL_d_uv[idx] = float2(0.0f, 0.0f);
-    return;
-  }
-  float w_interp = 1.0f / denom;
+    float inv_w0 = 1.0f / cw0;
+    float inv_w1 = 1.0f / cw1;
+    float inv_w2 = 1.0f / cw2;
+    float bw0 = b0 * inv_w0;
+    float uw1 = u * inv_w1;
+    float vw2 = v * inv_w2;
+    float denom = bw0 + uw1 + vw2;
+    if (abs(denom) <= 1e-20f)
+    {
+      dL_d_uv[idx] = float2(0.0f, 0.0f);
+      return;
+    }
+    float w_interp = 1.0f / denom;
 
-  float dL_d_inv_w = 0.0f;
-  float dL_du = 0.0f;
-  float dL_dv = 0.0f;
-  float sum_dLdN_A0 = 0.0f;
-  float sum_dLdN_A1 = 0.0f;
-  float sum_dLdN_A2 = 0.0f;
+    float dL_d_inv_w = 0.0f;
+    float dL_du = 0.0f;
+    float dL_dv = 0.0f;
+    float sum_dLdN_A0 = 0.0f;
+    float sum_dLdN_A1 = 0.0f;
+    float sum_dLdN_A2 = 0.0f;
 
-  for (uint c = 0; c < num_channels; ++c)
-  {
-    float g_c = dL_d_image[img_base + c];
-    float A0 = vtx_attr[base0 + c];
-    float A1 = vtx_attr[base1 + c];
-    float A2 = vtx_attr[base2 + c];
+    if (num_channels <= 4u)
+    {
+      for (uint c = 0; c < num_channels; ++c)
+      {
+        float g_c = dL_d_image[img_base + c];
+        float A0 = vtx_attr[base0 + c];
+        float A1 = vtx_attr[base1 + c];
+        float A2 = vtx_attr[base2 + c];
 
-    float A0_iw0 = A0 * inv_w0;
-    float A1_iw1 = A1 * inv_w1;
-    float A2_iw2 = A2 * inv_w2;
+        float A0_iw0 = A0 * inv_w0;
+        float A1_iw1 = A1 * inv_w1;
+        float A2_iw2 = A2 * inv_w2;
 
-    float N_c = b0 * A0_iw0 + u * A1_iw1 + v * A2_iw2;
-    float A_c = N_c * w_interp;
+        float N_c = b0 * A0_iw0 + u * A1_iw1 + v * A2_iw2;
+        float A_c = N_c * w_interp;
 
-    float dN = g_c * w_interp;
-    dL_d_inv_w += -g_c * A_c * w_interp;
+        float dN = g_c * w_interp;
+        dL_d_inv_w += -g_c * A_c * w_interp;
 
-    dL_du += dN * (A1_iw1 - A0_iw0);
-    dL_dv += dN * (A2_iw2 - A0_iw0);
+        dL_du += dN * (A1_iw1 - A0_iw0);
+        dL_dv += dN * (A2_iw2 - A0_iw0);
+
+        if (write_w)
+        {
+          sum_dLdN_A0 += dN * A0;
+          sum_dLdN_A1 += dN * A1;
+          sum_dLdN_A2 += dN * A2;
+        }
+        if (write_attr)
+        {
+          ga0[c] = dN * bw0;
+          ga1[c] = dN * uw1;
+          ga2[c] = dN * vw2;
+        }
+      }
+    }
+    else
+    {
+      for (uint c = 0; c < num_channels; ++c)
+      {
+        float g_c = dL_d_image[img_base + c];
+        float A0 = vtx_attr[base0 + c];
+        float A1 = vtx_attr[base1 + c];
+        float A2 = vtx_attr[base2 + c];
+
+        float A0_iw0 = A0 * inv_w0;
+        float A1_iw1 = A1 * inv_w1;
+        float A2_iw2 = A2 * inv_w2;
+
+        float N_c = b0 * A0_iw0 + u * A1_iw1 + v * A2_iw2;
+        float A_c = N_c * w_interp;
+
+        float dN = g_c * w_interp;
+        dL_d_inv_w += -g_c * A_c * w_interp;
+
+        dL_du += dN * (A1_iw1 - A0_iw0);
+        dL_dv += dN * (A2_iw2 - A0_iw0);
+
+        if (write_w)
+        {
+          sum_dLdN_A0 += dN * A0;
+          sum_dLdN_A1 += dN * A1;
+          sum_dLdN_A2 += dN * A2;
+        }
+        if (write_attr)
+        {
+          atomicAddFloat(dL_d_vtx_attr_u32, base0 + c, dN * bw0);
+          atomicAddFloat(dL_d_vtx_attr_u32, base1 + c, dN * uw1);
+          atomicAddFloat(dL_d_vtx_attr_u32, base2 + c, dN * vw2);
+        }
+      }
+    }
+
+    dL_du += dL_d_inv_w * (inv_w1 - inv_w0);
+    dL_dv += dL_d_inv_w * (inv_w2 - inv_w0);
+    dL_d_uv[idx] = float2(dL_du, dL_dv);
 
     if (write_w)
     {
-      sum_dLdN_A0 += dN * A0;
-      sum_dLdN_A1 += dN * A1;
-      sum_dLdN_A2 += dN * A2;
-    }
-
-    if (write_attr)
-    {
-      atomicAddFloat(dL_d_vtx_attr_u32, base0 + c, dN * bw0);
-      atomicAddFloat(dL_d_vtx_attr_u32, base1 + c, dN * uw1);
-      atomicAddFloat(dL_d_vtx_attr_u32, base2 + c, dN * vw2);
+      gw0 = -bw0 * inv_w0 * (sum_dLdN_A0 + dL_d_inv_w);
+      gw1 = -uw1 * inv_w1 * (sum_dLdN_A1 + dL_d_inv_w);
+      gw2 = -vw2 * inv_w2 * (sum_dLdN_A2 + dL_d_inv_w);
     }
   }
 
-  dL_du += dL_d_inv_w * (inv_w1 - inv_w0);
-  dL_dv += dL_d_inv_w * (inv_w2 - inv_w0);
-  dL_d_uv[idx] = float2(dL_du, dL_dv);
+  if (!coalesce_vec4)
+    return;
 
-  if (write_w)
+  if (WaveActiveAllEqual(tri))
   {
-    atomicAddFloat(dL_d_clip_w_u32, w_offset + i0, -bw0 * inv_w0 * (sum_dLdN_A0 + dL_d_inv_w));
-    atomicAddFloat(dL_d_clip_w_u32, w_offset + i1, -uw1 * inv_w1 * (sum_dLdN_A1 + dL_d_inv_w));
-    atomicAddFloat(dL_d_clip_w_u32, w_offset + i2, -vw2 * inv_w2 * (sum_dLdN_A2 + dL_d_inv_w));
+    float4 sa0 = WaveActiveSum(ga0);
+    float4 sa1 = WaveActiveSum(ga1);
+    float4 sa2 = WaveActiveSum(ga2);
+    float sw0 = write_w && !ray_plane ? WaveActiveSum(gw0) : 0.0f;
+    float sw1 = write_w && !ray_plane ? WaveActiveSum(gw1) : 0.0f;
+    float sw2 = write_w && !ray_plane ? WaveActiveSum(gw2) : 0.0f;
+    if (WaveIsFirstLane())
+    {
+      if (write_attr)
+      {
+        for (uint c = 0; c < num_channels; ++c)
+        {
+          atomicAddFloat(dL_d_vtx_attr_u32, base0 + c, sa0[c]);
+          atomicAddFloat(dL_d_vtx_attr_u32, base1 + c, sa1[c]);
+          atomicAddFloat(dL_d_vtx_attr_u32, base2 + c, sa2[c]);
+        }
+      }
+      if (write_w && !ray_plane)
+      {
+        atomicAddFloat(dL_d_clip_w_u32, w_offset + i0, sw0);
+        atomicAddFloat(dL_d_clip_w_u32, w_offset + i1, sw1);
+        atomicAddFloat(dL_d_clip_w_u32, w_offset + i2, sw2);
+      }
+    }
+  }
+  else
+  {
+    bool pending = true;
+    [unroll] for (int stage = 0; stage < 6; ++stage)
+    {
+      uint4 pmask = WaveActiveBallot(pending);
+      bool any_p = (pmask.x | pmask.y | pmask.z | pmask.w) != 0u;
+      uint leader = any_p ? ballot_first_bit(pmask) : WaveGetLaneIndex();
+      uint target_tri = WaveReadLaneAt(tri, leader);
+      bool match = any_p && pending && (tri == target_tri);
+
+      float4 sa0 = WaveActiveSum(match ? ga0 : float4(0.0f, 0.0f, 0.0f, 0.0f));
+      float4 sa1 = WaveActiveSum(match ? ga1 : float4(0.0f, 0.0f, 0.0f, 0.0f));
+      float4 sa2 = WaveActiveSum(match ? ga2 : float4(0.0f, 0.0f, 0.0f, 0.0f));
+      float sw0 = (write_w && !ray_plane) ? WaveActiveSum(match ? gw0 : 0.0f) : 0.0f;
+      float sw1 = (write_w && !ray_plane) ? WaveActiveSum(match ? gw1 : 0.0f) : 0.0f;
+      float sw2 = (write_w && !ray_plane) ? WaveActiveSum(match ? gw2 : 0.0f) : 0.0f;
+
+      if (match && (WaveGetLaneIndex() == leader))
+      {
+        if (write_attr)
+        {
+          for (uint c = 0; c < num_channels; ++c)
+          {
+            atomicAddFloat(dL_d_vtx_attr_u32, base0 + c, sa0[c]);
+            atomicAddFloat(dL_d_vtx_attr_u32, base1 + c, sa1[c]);
+            atomicAddFloat(dL_d_vtx_attr_u32, base2 + c, sa2[c]);
+          }
+        }
+        if (write_w && !ray_plane)
+        {
+          atomicAddFloat(dL_d_clip_w_u32, w_offset + i0, sw0);
+          atomicAddFloat(dL_d_clip_w_u32, w_offset + i1, sw1);
+          atomicAddFloat(dL_d_clip_w_u32, w_offset + i2, sw2);
+        }
+      }
+      pending = pending && !match;
+    }
+    if (pending)
+    {
+      if (write_attr)
+      {
+        for (uint c = 0; c < num_channels; ++c)
+        {
+          atomicAddFloat(dL_d_vtx_attr_u32, base0 + c, ga0[c]);
+          atomicAddFloat(dL_d_vtx_attr_u32, base1 + c, ga1[c]);
+          atomicAddFloat(dL_d_vtx_attr_u32, base2 + c, ga2[c]);
+        }
+      }
+      if (write_w && !ray_plane)
+      {
+        atomicAddFloat(dL_d_clip_w_u32, w_offset + i0, gw0);
+        atomicAddFloat(dL_d_clip_w_u32, w_offset + i1, gw1);
+        atomicAddFloat(dL_d_clip_w_u32, w_offset + i2, gw2);
+      }
+    }
   }
 }

@@ -358,6 +358,347 @@ TEST(D3D12ParityTest, OptimizerReducesLoss)
   EXPECT_LT(*loss30, *loss1);
 }
 
+TEST(D3D12ParityTest, DenseSubpixelGridRasterizeBackwardMatchesCpu)
+{
+  auto ctx_res = d3d12::Context::create();
+  ASSERT_TRUE(ctx_res.has_value()) << ctx_res.error().message;
+  auto &ctx = *ctx_res;
+
+  constexpr int kGridN = 64;
+  constexpr int kSide = kGridN + 1;
+  constexpr std::size_t kNv = static_cast<std::size_t>(kSide * kSide);
+  constexpr Resolution res{128, 128};
+  constexpr int C = 3;
+
+  std::vector<float> pos(kNv * 3);
+  std::vector<float> attr(kNv * C);
+  for (int y = 0; y < kSide; ++y)
+  {
+    const float fy = static_cast<float>(y) / static_cast<float>(kGridN);
+    for (int x = 0; x < kSide; ++x)
+    {
+      const float fx = static_cast<float>(x) / static_cast<float>(kGridN);
+      const std::size_t vi = static_cast<std::size_t>(y * kSide + x);
+      pos[3 * vi + 0] = -0.8f + 1.6f * fx;
+      pos[3 * vi + 1] = -0.8f + 1.6f * fy;
+      pos[3 * vi + 2] = -2.5f + 0.15f * std::sin(fx * 6.283185f) * std::cos(fy * 6.283185f);
+      attr[C * vi + 0] = 0.2f + 0.8f * fx;
+      attr[C * vi + 1] = 0.2f + 0.8f * fy;
+      attr[C * vi + 2] = 0.5f + 0.5f * std::sin((fx + fy) * 6.283185f);
+    }
+  }
+  std::vector<uint32_t> idx;
+  idx.reserve(static_cast<std::size_t>(kGridN * kGridN * 6));
+  for (int y = 0; y < kGridN; ++y)
+  {
+    for (int x = 0; x < kGridN; ++x)
+    {
+      const uint32_t v00 = static_cast<uint32_t>(y * kSide + x);
+      const uint32_t v10 = v00 + 1u;
+      const uint32_t v01 = v00 + static_cast<uint32_t>(kSide);
+      const uint32_t v11 = v01 + 1u;
+      idx.insert(idx.end(), {v00, v10, v11, v00, v11, v01});
+    }
+  }
+
+  const float f = 1.0f / std::tan(0.8f * 0.5f);
+  const float zn = 0.1f, zf = 10.0f, nf = 1.0f / (zn - zf);
+  const Mat4 mvp{
+      f, 0.0f, 0.0f, 0.0f,
+      0.0f, f, 0.0f, 0.0f,
+      0.0f, 0.0f, (zf + zn) * nf, -1.0f,
+      0.0f, 0.0f, (2.0f * zf * zn) * nf, 0.0f};
+
+  std::vector<float> dL_img(res.num_pixels() * C);
+  for (std::size_t i = 0; i < dL_img.size(); ++i)
+    dL_img[i] = 0.01f * std::sin(static_cast<float>(i) * 0.037f);
+
+  for (GeometryMode gm : {GeometryMode::ScreenBarycentric, GeometryMode::RayPlane})
+  {
+    RasterizeOptions ropts{};
+    ropts.geometry_mode = gm;
+
+    GeometryBuffer g_cpu, g_gpu;
+    ASSERT_TRUE(cpu::rasterize(MeshView{pos, idx}, mvp, res, g_cpu, ropts).has_value());
+    ASSERT_TRUE(d3d12::rasterize(ctx, MeshView{pos, idx}, mvp, res, g_gpu, ropts).has_value());
+
+    std::vector<float> ga_c(kNv * C, 0.0f), duv_c(res.num_pixels() * 2, 0.0f), dcw_c(kNv, 0.0f), gp_c(kNv * 3, 0.0f);
+    std::vector<float> ga_s(kNv * C, 0.0f), duv_s(res.num_pixels() * 2, 0.0f), dcw_s(kNv, 0.0f), gp_s(kNv * 3, 0.0f);
+    std::vector<float> ga_g(kNv * C, 0.0f), duv_g(res.num_pixels() * 2, 0.0f), dcw_g(kNv, 0.0f), gp_g(kNv * 3, 0.0f);
+
+    ASSERT_TRUE(cpu::interpolate_backward(
+                    MeshView{pos, idx}, mvp, g_cpu, {attr, C}, dL_img, {ga_c, C}, duv_c, dcw_c)
+                    .has_value());
+    ASSERT_TRUE(cpu::rasterize_backward(
+                    MeshView{pos, idx}, mvp, g_cpu, {duv_c, {}, dcw_c}, gp_c)
+                    .has_value());
+
+    ASSERT_TRUE(d3d12::interpolate_backward(
+                    ctx, MeshView{pos, idx}, mvp, g_cpu, {attr, C}, dL_img, {ga_s, C}, duv_s, dcw_s)
+                    .has_value());
+    ASSERT_TRUE(d3d12::rasterize_backward(
+                    ctx, MeshView{pos, idx}, mvp, g_cpu, {duv_s, {}, dcw_s}, gp_s)
+                    .has_value());
+
+    ASSERT_TRUE(d3d12::interpolate_backward(
+                    ctx, MeshView{pos, idx}, mvp, g_gpu, {attr, C}, dL_img, {ga_g, C}, duv_g, dcw_g)
+                    .has_value());
+    ASSERT_TRUE(d3d12::rasterize_backward(
+                    ctx, MeshView{pos, idx}, mvp, g_gpu, {duv_g, {}, dcw_g}, gp_g)
+                    .has_value());
+
+    double diff2_same = 0.0, diff2_e2e = 0.0, ref2 = 0.0;
+    for (std::size_t i = 0; i < gp_c.size(); ++i)
+    {
+      const double ds = static_cast<double>(gp_s[i]) - static_cast<double>(gp_c[i]);
+      const double de = static_cast<double>(gp_g[i]) - static_cast<double>(gp_c[i]);
+      const double r = static_cast<double>(gp_c[i]);
+      diff2_same += ds * ds;
+      diff2_e2e += de * de;
+      ref2 += r * r;
+    }
+    EXPECT_GT(ref2, 1e-3);
+    EXPECT_LT(std::sqrt(diff2_same / ref2), 1e-4);
+    EXPECT_LT(std::sqrt(diff2_e2e / ref2), 1e-2);
+  }
+}
+
+TEST(D3D12ParityTest, FusedInterpolateRasterizeBackwardMatchesCpuAndGpu)
+{
+  auto ctx_res = d3d12::Context::create();
+  ASSERT_TRUE(ctx_res.has_value()) << ctx_res.error().message;
+  auto &ctx = *ctx_res;
+
+  constexpr int kGridN = 24;
+  constexpr int kSide = kGridN + 1;
+  constexpr std::size_t kNv = static_cast<std::size_t>(kSide * kSide);
+  constexpr Resolution res{64, 64};
+  constexpr int C = 3;
+
+  std::vector<float> pos(kNv * 3);
+  std::vector<float> attr(kNv * C);
+  for (int y = 0; y < kSide; ++y)
+  {
+    const float fy = static_cast<float>(y) / static_cast<float>(kGridN);
+    for (int x = 0; x < kSide; ++x)
+    {
+      const float fx = static_cast<float>(x) / static_cast<float>(kGridN);
+      const std::size_t vi = static_cast<std::size_t>(y * kSide + x);
+      pos[3 * vi + 0] = -0.75f + 1.5f * fx;
+      pos[3 * vi + 1] = -0.75f + 1.5f * fy;
+      pos[3 * vi + 2] = -2.4f + 0.12f * std::sin(fx * 6.283185f) * std::cos(fy * 6.283185f);
+      attr[C * vi + 0] = 0.2f + 0.8f * fx;
+      attr[C * vi + 1] = 0.2f + 0.8f * fy;
+      attr[C * vi + 2] = 0.5f + 0.4f * std::cos(fx * 3.14159f);
+    }
+  }
+  std::vector<uint32_t> idx;
+  for (int y = 0; y < kGridN; ++y)
+  {
+    for (int x = 0; x < kGridN; ++x)
+    {
+      const uint32_t v00 = static_cast<uint32_t>(y * kSide + x);
+      const uint32_t v10 = v00 + 1u;
+      const uint32_t v01 = v00 + static_cast<uint32_t>(kSide);
+      const uint32_t v11 = v01 + 1u;
+      idx.insert(idx.end(), {v00, v10, v11, v00, v11, v01});
+    }
+  }
+
+  const float f = 1.0f / std::tan(0.8f * 0.5f);
+  const float zn = 0.1f, zf = 10.0f, nf = 1.0f / (zn - zf);
+  const Mat4 mvp{
+      f, 0.0f, 0.0f, 0.0f,
+      0.0f, f, 0.0f, 0.0f,
+      0.0f, 0.0f, (zf + zn) * nf, -1.0f,
+      0.0f, 0.0f, (2.0f * zf * zn) * nf, 0.0f};
+
+  std::vector<float> dL_img(res.num_pixels() * C);
+  std::vector<float> dL_dep(res.num_pixels());
+  for (std::size_t i = 0; i < dL_img.size(); ++i)
+    dL_img[i] = 0.01f * std::sin(static_cast<float>(i) * 0.037f);
+  for (std::size_t i = 0; i < dL_dep.size(); ++i)
+    dL_dep[i] = 0.005f * std::cos(static_cast<float>(i) * 0.029f);
+
+  for (GeometryMode gm : {GeometryMode::ScreenBarycentric, GeometryMode::RayPlane})
+  {
+    RasterizeOptions ropts{};
+    ropts.geometry_mode = gm;
+
+    GeometryBuffer g_cpu;
+    ASSERT_TRUE(cpu::rasterize(MeshView{pos, idx}, mvp, res, g_cpu, ropts).has_value());
+
+    std::vector<float> gp_c(kNv * 3, 0.0f), ga_c(kNv * C, 0.0f);
+    std::vector<float> gp_h(kNv * 3, 0.0f), ga_h(kNv * C, 0.0f);
+    ASSERT_TRUE(cpu::interpolate_rasterize_backward(
+                    MeshView{pos, idx}, mvp, g_cpu, {attr, C}, dL_img, gp_c, {ga_c, C}, dL_dep)
+                    .has_value());
+    ASSERT_TRUE(d3d12::interpolate_rasterize_backward(
+                    ctx, MeshView{pos, idx}, mvp, g_cpu, {attr, C}, dL_img, gp_h, {ga_h, C}, dL_dep)
+                    .has_value());
+
+    auto d_pos = d3d12::DeviceBuffer::from_span<float>(ctx, pos);
+    auto d_idx = d3d12::DeviceBuffer::from_span<uint32_t>(ctx, idx);
+    auto d_attr = d3d12::DeviceBuffer::from_span<float>(ctx, attr);
+    auto d_geom = d3d12::DeviceBuffer::from_bytes(
+        ctx, std::as_bytes(std::span<const GeometryPixel>(g_cpu.pixels)));
+    auto d_img = d3d12::DeviceBuffer::from_span<float>(ctx, dL_img);
+    auto d_dep = d3d12::DeviceBuffer::from_span<float>(ctx, dL_dep);
+    auto d_gp = d3d12::DeviceBuffer::create(ctx, pos.size() * sizeof(float));
+    auto d_ga = d3d12::DeviceBuffer::create(ctx, attr.size() * sizeof(float));
+    ASSERT_TRUE(d_pos && d_idx && d_attr && d_geom && d_img && d_dep && d_gp && d_ga);
+    ASSERT_TRUE(d_gp->clear_zero(ctx).has_value());
+    ASSERT_TRUE(d_ga->clear_zero(ctx).has_value());
+
+    const d3d12::GpuMeshView gm_view{d_pos.operator->(), d_idx.operator->(), kNv, idx.size() / 3};
+    ASSERT_TRUE(d3d12::interpolate_rasterize_backward_gpu(
+                    ctx, gm_view, mvp, res, *d_geom, *d_attr, C, *d_img, d_gp.operator->(), d_ga.operator->(), d_dep.operator->(), ropts)
+                    .has_value());
+    std::vector<float> gp_g(kNv * 3, 0.0f), ga_g(kNv * C, 0.0f);
+    ASSERT_TRUE(d_gp->download<float>(ctx, gp_g).has_value());
+    ASSERT_TRUE(d_ga->download<float>(ctx, ga_g).has_value());
+
+    double diff_p2 = 0.0, diff_gp2 = 0.0, ref_p2 = 0.0;
+    double diff_a2 = 0.0, diff_ga2 = 0.0, ref_a2 = 0.0;
+    for (std::size_t i = 0; i < gp_c.size(); ++i)
+    {
+      const double dh = static_cast<double>(gp_h[i]) - static_cast<double>(gp_c[i]);
+      const double dg = static_cast<double>(gp_g[i]) - static_cast<double>(gp_c[i]);
+      diff_p2 += dh * dh;
+      diff_gp2 += dg * dg;
+      ref_p2 += static_cast<double>(gp_c[i]) * static_cast<double>(gp_c[i]);
+    }
+    for (std::size_t i = 0; i < ga_c.size(); ++i)
+    {
+      const double dh = static_cast<double>(ga_h[i]) - static_cast<double>(ga_c[i]);
+      const double dg = static_cast<double>(ga_g[i]) - static_cast<double>(ga_c[i]);
+      diff_a2 += dh * dh;
+      diff_ga2 += dg * dg;
+      ref_a2 += static_cast<double>(ga_c[i]) * static_cast<double>(ga_c[i]);
+    }
+    EXPECT_GT(ref_p2, 1e-4);
+    EXPECT_GT(ref_a2, 1e-4);
+    EXPECT_LT(std::sqrt(diff_p2 / ref_p2), 1e-4);
+    EXPECT_LT(std::sqrt(diff_gp2 / ref_p2), 1e-4);
+    EXPECT_LT(std::sqrt(diff_a2 / ref_a2), 1e-4);
+    EXPECT_LT(std::sqrt(diff_ga2 / ref_a2), 1e-4);
+  }
+}
+
+TEST(D3D12ParityTest, DirectPass1AndDualExtractMatchCpuAcrossConventions)
+{
+  auto ctx_res = d3d12::Context::create();
+  ASSERT_TRUE(ctx_res.has_value()) << ctx_res.error().message;
+  auto &ctx = *ctx_res;
+
+  constexpr int kGridN = 10; // 200 triangles -> triggers ProjectVerticesGeneral & scanline spans
+  constexpr int kSide = kGridN + 1;
+  constexpr std::size_t kNv = static_cast<std::size_t>(kSide * kSide);
+  constexpr Resolution res{80, 64};
+
+  std::vector<float> pos(kNv * 3);
+  for (int y = 0; y < kSide; ++y)
+  {
+    const float fy = static_cast<float>(y) / static_cast<float>(kGridN);
+    for (int x = 0; x < kSide; ++x)
+    {
+      const float fx = static_cast<float>(x) / static_cast<float>(kGridN);
+      const std::size_t vi = static_cast<std::size_t>(y * kSide + x);
+      pos[3 * vi + 0] = -0.8f + 1.6f * fx;
+      pos[3 * vi + 1] = -0.8f + 1.6f * fy;
+      pos[3 * vi + 2] = -2.2f + 0.2f * std::sin(fx * 5.0f) * std::cos(fy * 4.0f);
+    }
+  }
+  std::vector<uint32_t> idx;
+  for (int y = 0; y < kGridN; ++y)
+  {
+    for (int x = 0; x < kGridN; ++x)
+    {
+      const uint32_t v00 = static_cast<uint32_t>(y * kSide + x);
+      const uint32_t v10 = v00 + 1u;
+      const uint32_t v01 = v00 + static_cast<uint32_t>(kSide);
+      const uint32_t v11 = v01 + 1u;
+      idx.insert(idx.end(), {v00, v10, v11, v00, v11, v01});
+    }
+  }
+
+  const float f = 1.0f / std::tan(0.8f * 0.5f);
+  const float zn = 0.1f, zf = 10.0f, nf = 1.0f / (zn - zf);
+  const Mat4 mvp{
+      f, 0.0f, 0.0f, 0.0f,
+      0.0f, f, 0.0f, 0.0f,
+      0.0f, 0.0f, (zf + zn) * nf, -1.0f,
+      0.0f, 0.0f, (2.0f * zf * zn) * nf, 0.0f};
+  const std::vector<Mat4> mvps{mvp, mvp};
+  const std::vector<Viewport> vps{{0, 0, 40, 64}, {40, 0, 40, 64}};
+
+  auto d_pos = d3d12::DeviceBuffer::from_span<float>(ctx, pos);
+  auto d_idx = d3d12::DeviceBuffer::from_span<uint32_t>(ctx, idx);
+  auto d_geom = d3d12::DeviceBuffer::create(ctx, res.num_pixels() * sizeof(GeometryPixel));
+  auto d_depth_id = d3d12::DeviceBuffer::create(ctx, res.num_pixels() * sizeof(uint64_t));
+  auto d_depth = d3d12::DeviceBuffer::create(ctx, res.num_pixels() * sizeof(float));
+  auto d_tid = d3d12::DeviceBuffer::create(ctx, res.num_pixels() * sizeof(uint32_t));
+  auto d_depth_dual = d3d12::DeviceBuffer::create(ctx, res.num_pixels() * sizeof(float));
+  auto d_tid_dual = d3d12::DeviceBuffer::create(ctx, res.num_pixels() * sizeof(uint32_t));
+  ASSERT_TRUE(d_pos && d_idx && d_geom && d_depth_id && d_depth && d_tid && d_depth_dual && d_tid_dual);
+  const d3d12::GpuMeshView gm_view{d_pos.operator->(), d_idx.operator->(), kNv, idx.size() / 3};
+
+  for (GeometryMode gm : {GeometryMode::ScreenBarycentric, GeometryMode::RayPlane})
+  {
+    RasterizeOptions opts{};
+    opts.geometry_mode = gm;
+    opts.fill_rule = FillRule::TopLeft;
+    opts.depth_mapping = DepthMapping::ZeroToOne;
+    opts.background_depth = 1.0f;
+
+    GeometryBuffer geom_cpu;
+    ScalarBuffer<uint32_t> tri_cpu, tri_host, tri_gpu, tri_dual;
+    ScalarBuffer<float> dep_cpu, dep_host, dep_gpu, dep_dual;
+    tri_gpu.resize(res, 0u);
+    tri_dual.resize(res, 0u);
+    dep_gpu.resize(res, 0.0f);
+    dep_dual.resize(res, 0.0f);
+
+    ASSERT_TRUE(cpu::rasterize(MeshView{pos, idx}, mvps, vps, res, geom_cpu, opts).has_value());
+    ASSERT_TRUE(cpu::extract_tri_id(geom_cpu, tri_cpu).has_value());
+    ASSERT_TRUE(cpu::extract_depth(geom_cpu, dep_cpu).has_value());
+
+    ASSERT_TRUE(d3d12::pix2tri(ctx, MeshView{pos, idx}, mvps, vps, res, tri_host, opts).has_value());
+    ASSERT_TRUE(d3d12::pix2depth(ctx, MeshView{pos, idx}, mvps, vps, res, dep_host, opts).has_value());
+    ASSERT_TRUE(d3d12::rasterize_depth_id_gpu(ctx, gm_view, mvps, vps, res, *d_depth_id, opts).has_value());
+    ASSERT_TRUE(d3d12::pix2tri_gpu(ctx, gm_view, mvps, vps, res, *d_tid, nullptr, opts).has_value());
+    ASSERT_TRUE(d3d12::pix2depth_gpu(ctx, gm_view, mvps, vps, res, *d_depth, nullptr, opts).has_value());
+    ASSERT_TRUE(d3d12::rasterize_gpu(ctx, gm_view, mvps, vps, res, *d_geom, nullptr, opts).has_value());
+    ASSERT_TRUE(d3d12::extract_depth_and_tri_id_gpu(ctx, res, *d_geom, *d_depth_dual, *d_tid_dual).has_value());
+    ASSERT_TRUE(d3d12::pix2depth_and_tri_gpu(ctx, gm_view, mvps, vps, res, *d_depth_dual, *d_tid_dual, nullptr, opts).has_value());
+
+    ASSERT_TRUE(d_tid->download<uint32_t>(ctx, tri_gpu.data).has_value());
+    ASSERT_TRUE(d_depth->download<float>(ctx, dep_gpu.data).has_value());
+    ASSERT_TRUE(d_tid_dual->download<uint32_t>(ctx, tri_dual.data).has_value());
+    ASSERT_TRUE(d_depth_dual->download<float>(ctx, dep_dual.data).has_value());
+
+    std::vector<uint64_t> packed(res.num_pixels());
+    ASSERT_TRUE(d_depth_id->download<uint64_t>(ctx, packed).has_value());
+
+    int mismatches = 0;
+    for (std::size_t i = 0; i < res.num_pixels(); ++i)
+    {
+      EXPECT_EQ(tri_host.data[i], tri_gpu.data[i]);
+      EXPECT_EQ(tri_host.data[i], tri_dual.data[i]);
+      EXPECT_EQ(static_cast<uint32_t>(packed[i] & 0xFFFFFFFFull), tri_gpu.data[i]);
+      EXPECT_NEAR(dep_host.data[i], dep_gpu.data[i], 1e-6f);
+      EXPECT_NEAR(dep_host.data[i], dep_dual.data[i], 1e-6f);
+      if (tri_cpu.data[i] != tri_gpu.data[i])
+      {
+        ++mismatches;
+        continue;
+      }
+      EXPECT_NEAR(dep_cpu.data[i], dep_gpu.data[i], 1e-4f);
+    }
+    EXPECT_LE(mismatches, 8);
+  }
+}
+
 } // namespace
 
 #endif // BARYGRAD_HAS_D3D12

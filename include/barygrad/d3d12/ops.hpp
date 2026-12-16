@@ -183,6 +183,31 @@ namespace barygrad::d3d12
         std::span<float> dL_d_uv,
         std::span<float> dL_d_clip_w = {});
 
+    /// @brief GPU 上で補間逆伝播とラスタライズ逆伝播を単一パスで融合実行し、`dL_d_positions`（および任意の `dL_d_vtx_attr`）へ加算する。
+    [[nodiscard]] Result<void> interpolate_rasterize_backward(
+        Context &ctx,
+        const MeshView &mesh,
+        const Mat4 &mvp,
+        const GeometryBuffer &geom,
+        VertexAttrView vtx_attr,
+        std::span<const float> dL_d_image,
+        std::span<float> dL_d_positions,
+        VertexAttrGradView dL_d_vtx_attr = {},
+        std::span<const float> dL_d_depth = {});
+
+    /// @brief GPU 上で複数カメラの補間・ラスタライズ融合逆伝播を実行する。
+    [[nodiscard]] Result<void> interpolate_rasterize_backward(
+        Context &ctx,
+        const MeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        const GeometryBuffer &geom,
+        VertexAttrView vtx_attr,
+        std::span<const float> dL_d_image,
+        std::span<float> dL_d_positions,
+        VertexAttrGradView dL_d_vtx_attr = {},
+        std::span<const float> dL_d_depth = {});
+
     /// @brief GPU 上でテクスチャサンプリング結果の勾配をテクセルおよび UV 座標へ逆伝播する。
     /// @param[in,out] ctx 有効な D3D12 コンテキスト。
     /// @param[in] tex 入力 2D テクスチャビュー。
@@ -357,6 +382,25 @@ namespace barygrad::d3d12
         DeviceBuffer *scratch_depth_id = nullptr,
         const RasterizeOptions &opts = {});
 
+    /// @brief GPU 常駐バッファで Pass 1（深度＋1始まり三角形IDのパッキング結果 `uint64_t`）のみを実行する。
+    [[nodiscard]] Result<void> rasterize_depth_id_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        const Mat4 &mvp,
+        Resolution res,
+        DeviceBuffer &out_depth_id,
+        const RasterizeOptions &opts = {});
+
+    /// @brief GPU 常駐バッファで複数カメラ・複数ビューポートの Pass 1 のみを実行する。
+    [[nodiscard]] Result<void> rasterize_depth_id_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        Resolution canvas_res,
+        DeviceBuffer &out_depth_id,
+        const RasterizeOptions &opts = {});
+
     /// @brief GPU 常駐バッファで頂点属性の透視補正補間を実行する。
     [[nodiscard]] Result<void> interpolate_gpu(
         Context &ctx,
@@ -491,6 +535,37 @@ namespace barygrad::d3d12
         DeviceBuffer *dL_d_clip_w = nullptr,
         const RasterizeOptions &opts = {});
 
+    /// @brief GPU 常駐バッファで補間逆伝播とラスタライズ逆伝播を単一パスで融合実行する（中間 `dL_d_uv` / `dL_d_clip_w` 不要）。
+    [[nodiscard]] Result<void> interpolate_rasterize_backward_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        const Mat4 &mvp,
+        Resolution res,
+        const DeviceBuffer &geom,
+        const DeviceBuffer &vtx_attr,
+        int num_channels,
+        const DeviceBuffer &dL_d_image,
+        DeviceBuffer *dL_d_positions,
+        DeviceBuffer *dL_d_vtx_attr = nullptr,
+        const DeviceBuffer *dL_d_depth = nullptr,
+        const RasterizeOptions &opts = {});
+
+    /// @brief GPU 常駐バッファで複数カメラ・複数ビューポートの補間・ラスタライズ融合逆伝播を実行する。
+    [[nodiscard]] Result<void> interpolate_rasterize_backward_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        Resolution canvas_res,
+        const DeviceBuffer &geom,
+        const DeviceBuffer &vtx_attr,
+        int num_channels,
+        const DeviceBuffer &dL_d_image,
+        DeviceBuffer *dL_d_positions,
+        DeviceBuffer *dL_d_vtx_attr = nullptr,
+        const DeviceBuffer *dL_d_depth = nullptr,
+        const RasterizeOptions &opts = {});
+
     /// @brief GPU 常駐バッファでテクスチャサンプリング逆伝播を実行する。
     [[nodiscard]] Result<void> texture_backward_gpu(
         Context &ctx,
@@ -559,6 +634,79 @@ namespace barygrad::d3d12
         const DeviceBuffer &geom,
         DeviceBuffer &out_tri_id);
 
+    /// @brief GPU 常駐ジオメトリバッファから深度 (`float`) と三角形 ID (`uint32_t`) を 1 パスで同時抽出する。
+    [[nodiscard]] Result<void> extract_depth_and_tri_id_gpu(
+        Context &ctx,
+        Resolution res,
+        const DeviceBuffer &geom,
+        DeviceBuffer &out_depth,
+        DeviceBuffer &out_tri_id);
+
+    /// @brief GPU 常駐バッファから直接 1 始まり三角形 ID マップ (`uint32_t`) を生成する（Pass 2 省略）。
+    [[nodiscard]] Result<void> pix2tri_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        const Mat4 &mvp,
+        Resolution res,
+        DeviceBuffer &out_tri_id,
+        DeviceBuffer *scratch_depth_id = nullptr,
+        const RasterizeOptions &opts = {});
+
+    /// @brief GPU 常駐バッファから複数カメラの 1 始まり三角形 ID マップ (`uint32_t`) を直接生成する。
+    [[nodiscard]] Result<void> pix2tri_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        Resolution canvas_res,
+        DeviceBuffer &out_tri_id,
+        DeviceBuffer *scratch_depth_id = nullptr,
+        const RasterizeOptions &opts = {});
+
+    /// @brief GPU 常駐バッファから直接深度マップ (`float`) を生成する（Pass 2 省略）。
+    [[nodiscard]] Result<void> pix2depth_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        const Mat4 &mvp,
+        Resolution res,
+        DeviceBuffer &out_depth,
+        DeviceBuffer *scratch_depth_id = nullptr,
+        const RasterizeOptions &opts = {});
+
+    /// @brief GPU 常駐バッファから複数カメラの深度マップ (`float`) を直接生成する。
+    [[nodiscard]] Result<void> pix2depth_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        Resolution canvas_res,
+        DeviceBuffer &out_depth,
+        DeviceBuffer *scratch_depth_id = nullptr,
+        const RasterizeOptions &opts = {});
+
+    /// @brief GPU 常駐バッファから 1 回のパス1ラスタライズ＋展開で深度マップと1始まり三角形IDマップを同時生成する。
+    [[nodiscard]] Result<void> pix2depth_and_tri_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        const Mat4 &mvp,
+        Resolution res,
+        DeviceBuffer &out_depth,
+        DeviceBuffer &out_tri_id,
+        DeviceBuffer *scratch_depth_id = nullptr,
+        const RasterizeOptions &opts = {});
+
+    /// @brief GPU 常駐バッファから複数カメラの深度マップと1始まり三角形IDマップを同時生成する。
+    [[nodiscard]] Result<void> pix2depth_and_tri_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        Resolution canvas_res,
+        DeviceBuffer &out_depth,
+        DeviceBuffer &out_tri_id,
+        DeviceBuffer *scratch_depth_id = nullptr,
+        const RasterizeOptions &opts = {});
+
     /// @brief GPU 常駐バッファ上のパラメータを Adam で 1 ステップ更新する。
     [[nodiscard]] Result<void> adam_step_gpu(
         Context &ctx,
@@ -572,7 +720,7 @@ namespace barygrad::d3d12
         float lr_override = -1.0f,
         bool zero_grad = true);
 
-    // ── 5. 損失・正則化・UniformAdam（Wave 3） ────────────────────────────
+    // ── 5. 損失・正則化・UniformAdam ───────────────────────────────────────
 
     /// @brief GPU 常駐の重み付き複合損失（画像・深度・シルエット）の入力バッファ群。
     struct GpuCompositeLossInput

@@ -350,7 +350,7 @@ namespace barygrad
             return background_depth.value_or(clear_depth);
         }
 
-        /// @brief Wave 1 以前と同一の単一カメラ高速パス条件を満たすかを判定する。
+        /// @brief デフォルト規約と同一の単一カメラ高速パス条件を満たすかを判定する。
         [[nodiscard]] constexpr bool is_default_fast_path() const noexcept
         {
             return !clip_near_plane &&

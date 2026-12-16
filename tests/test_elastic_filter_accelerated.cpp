@@ -26,6 +26,7 @@ using namespace barygrad;
   return (r2 > 0.0) ? std::sqrt(d2 / r2) : 0.0;
 }
 
+#ifdef BARYGRAD_HAS_D3D12
 [[nodiscard]] Mat4 make_perspective(float fov_y_rad, float aspect, float zn, float zf) noexcept
 {
   const float f = 1.0f / std::tan(fov_y_rad * 0.5f);
@@ -36,8 +37,9 @@ using namespace barygrad;
       0.0f, 0.0f, (zf + zn) * nf, -1.0f,
       0.0f, 0.0f, (2.0f * zf * zn) * nf, 0.0f};
 }
+#endif // BARYGRAD_HAS_D3D12
 
-TEST(Wave5ElasticFilterAccel, ThetaConvergenceOrder2AndModeAccuracyParity)
+TEST(ElasticFilterAcceleratedTest, ThetaConvergenceOrder2AndModeAccuracyParity)
 {
   // Non-trivial 1,296-vertex 3D rippled grid
   const int side = 36;
@@ -139,10 +141,15 @@ TEST(Wave5ElasticFilterAccel, ThetaConvergenceOrder2AndModeAccuracyParity)
   EXPECT_LT(relative_l2_error(gpu_bh2, ref_fixed), 1e-2);
   EXPECT_LT(relative_l2_error(gpu_fmm, ref_fixed), 3e-3);
   EXPECT_LT(relative_l2_error(gpu_fmm_sep, ref_sep), 5e-3);
+  {
+    auto over_lim = gf.reserve(67'107'841ULL);
+    ASSERT_FALSE(over_lim.has_value());
+    EXPECT_EQ(over_lim.error().code, ErrorCode::InvalidArgument);
+  }
 #endif
 }
 
-TEST(Wave5ElasticFilterAccel, TopologyReuseDegeneratePointsAndMultiViewOptimizer)
+TEST(ElasticFilterAcceleratedTest, TopologyReuseDegeneratePointsAndMultiViewOptimizer)
 {
   // Stress test 1: Duplicate points & planar z=0 layout (never hangs, stays finite)
   {
@@ -326,6 +333,11 @@ TEST(Wave5ElasticFilterAccel, TopologyReuseDegeneratePointsAndMultiViewOptimizer
     ASSERT_TRUE(d_l1m->download(ctx, std::span<float>(full_lhs)).has_value());
     for (std::size_t i = 0; i < 30; ++i)
       EXPECT_TRUE(std::isfinite(full_lhs[i]));
+  }
+  {
+    auto over_lim = gf.reserve(67'107'841ULL);
+    ASSERT_FALSE(over_lim.has_value());
+    EXPECT_EQ(over_lim.error().code, ErrorCode::InvalidArgument);
   }
 #endif
 }

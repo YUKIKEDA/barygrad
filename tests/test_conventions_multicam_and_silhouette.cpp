@@ -88,7 +88,7 @@ using namespace barygrad;
   return (denom > 0.0) ? static_cast<float>(dot / denom) : 0.0f;
 }
 
-TEST(Wave2ConventionsTest, YDirectionDownFlipsRowsAndMatchesFiniteDiff)
+TEST(RasterConventionsTest, YDirectionDownFlipsRowsAndMatchesFiniteDiff)
 {
   const std::vector<float> pos = {
       -0.6f, -0.4f, 0.1f,
@@ -186,7 +186,7 @@ TEST(Wave2ConventionsTest, YDirectionDownFlipsRowsAndMatchesFiniteDiff)
 #endif
 }
 
-TEST(Wave2ConventionsTest, ReverseZZeroToOneAndUnclippedRange)
+TEST(RasterConventionsTest, ReverseZZeroToOneAndUnclippedRange)
 {
   // Two triangles: tri 1 at z = -0.2, tri 2 overlapping at z = 0.6, and tri 3 off to the side at z = -1.5 (< -1.0)
   const std::vector<float> pos = {
@@ -232,7 +232,7 @@ TEST(Wave2ConventionsTest, ReverseZZeroToOneAndUnclippedRange)
 #endif
 }
 
-TEST(Wave2ConventionsTest, TopLeftFillRuleAndSampleOffset)
+TEST(RasterConventionsTest, TopLeftFillRuleAndSampleOffset)
 {
   // Quad covering [-0.5, 0.5] x [-0.5, 0.5] split along y = x diagonal in 16x16 with sample_offset = 0
   const std::vector<float> pos = {
@@ -276,7 +276,7 @@ TEST(Wave2ConventionsTest, TopLeftFillRuleAndSampleOffset)
 #endif
 }
 
-TEST(Wave2ConventionsTest, MatrixSignClipWModeAndNearPlaneClipping)
+TEST(RasterConventionsTest, MatrixSignClipWModeAndNearPlaneClipping)
 {
   // Triangle in front of camera at z in [-2.5, -1.5], plus one spanning across near plane z = -1.0 -> z = -0.5
   const std::vector<float> pos = {
@@ -343,7 +343,7 @@ TEST(Wave2ConventionsTest, MatrixSignClipWModeAndNearPlaneClipping)
 #endif
 }
 
-TEST(Wave2ConventionsTest, RayPlaneForwardBackwardFiniteDiffAndParity)
+TEST(RasterConventionsTest, RayPlaneForwardBackwardFiniteDiffAndParity)
 {
   const std::vector<float> pos = {
       -0.8f, -0.7f, -2.0f,
@@ -463,7 +463,7 @@ TEST(Wave2ConventionsTest, RayPlaneForwardBackwardFiniteDiffAndParity)
 #endif
 }
 
-TEST(Wave2MultiCamTest, Tiled2x2ValidationForwardAndGradientSumParity)
+TEST(MultiCameraTiledTest, Tiled2x2ValidationForwardAndGradientSumParity)
 {
   const std::vector<float> pos = {
       -0.4f, -0.4f, -1.8f,
@@ -660,11 +660,11 @@ TEST(Wave2MultiCamTest, Tiled2x2ValidationForwardAndGradientSumParity)
   EXPECT_LT(*l20, *l1 * 0.5f);
   auto timings = opt->profile(3, 0.02f);
   ASSERT_TRUE(timings.has_value());
-  EXPECT_EQ(timings->size(), 9u);
+  EXPECT_EQ(timings->size(), 8u);
 #endif
 }
 
-TEST(Wave2EdgeGradTest, ExtractSilhouetteAndPassthroughValues)
+TEST(SilhouetteEdgeGradTest, ExtractSilhouetteAndPassthroughValues)
 {
   const std::vector<float> pos = {
       -0.6f, -0.6f, 0.2f,
@@ -694,7 +694,7 @@ TEST(Wave2EdgeGradTest, ExtractSilhouetteAndPassthroughValues)
   EXPECT_TRUE(any_bg);
 }
 
-TEST(Wave2EdgeGradTest, InternalSeamZeroAndOverhangIntersectionParity)
+TEST(SilhouetteEdgeGradTest, InternalSeamZeroAndOverhangIntersectionParity)
 {
   const Mat4 mvp = identity_mat4();
   // 1) Internal seam only inside cropped viewport -> exact 0 position gradient
@@ -801,7 +801,7 @@ TEST(Wave2EdgeGradTest, InternalSeamZeroAndOverhangIntersectionParity)
 #endif
 }
 
-TEST(Wave2EdgeGradTest, SilhouetteOptimizationReducesLossOnCpuAndD3D12)
+TEST(SilhouetteEdgeGradTest, SilhouetteOptimizationReducesLossOnCpuAndD3D12)
 {
   const std::vector<float> tgt_pos = {
       -0.55f, -0.50f, 0.2f,

@@ -32,6 +32,7 @@ static const uint kRasterFlagClipWNegative = 1u << 5;
 static const uint kRasterFlagClipWMatrixSign = 1u << 6;
 static const uint kRasterFlagRayPlane = 1u << 7;
 static const uint kRasterFlagClipNearPlane = 1u << 8;
+static const uint kRasterFlagUseProjVerts = 1u << 9;
 
 float bsel(bool cond, float t_val, float f_val)
 {
@@ -320,6 +321,62 @@ void atomicAddFloat(RWStructuredBuffer<uint> buf, uint idx, float value)
       break;
     expected = original;
   }
+}
+
+void atomicAddFloat3(RWStructuredBuffer<uint> buf, uint vtx_idx, float3 value)
+{
+  uint base = 3u * vtx_idx;
+  atomicAddFloat(buf, base + 0u, value.x);
+  atomicAddFloat(buf, base + 1u, value.y);
+  atomicAddFloat(buf, base + 2u, value.z);
+}
+
+uint ballot_first_bit(uint4 mask)
+{
+  if (mask.x != 0u) return firstbitlow(mask.x);
+  if (mask.y != 0u) return 32u + firstbitlow(mask.y);
+  if (mask.z != 0u) return 64u + firstbitlow(mask.z);
+  return 96u + firstbitlow(mask.w);
+}
+
+void compute_scanline_span(
+    int ixmin,
+    int ixmax,
+    float u_row,
+    float v_row,
+    float du_dx,
+    float dv_dx,
+    float neg_edge_eps,
+    out int out_xmin,
+    out int out_xmax)
+{
+  if (ixmax - ixmin < 4)
+  {
+    out_xmin = ixmin;
+    out_xmax = ixmax;
+    return;
+  }
+  float b0_row = 1.0f - u_row - v_row;
+  float db0_dx = -(du_dx + dv_dx);
+  float max_dx = (float)(ixmax - ixmin);
+  float dx_lo = 0.0f;
+  float dx_hi = max_dx;
+  if (du_dx > 1e-4f)
+    dx_lo = max(dx_lo, (neg_edge_eps - u_row) / du_dx);
+  else if (du_dx < -1e-4f)
+    dx_hi = min(dx_hi, (neg_edge_eps - u_row) / du_dx);
+  if (dv_dx > 1e-4f)
+    dx_lo = max(dx_lo, (neg_edge_eps - v_row) / dv_dx);
+  else if (dv_dx < -1e-4f)
+    dx_hi = min(dx_hi, (neg_edge_eps - v_row) / dv_dx);
+  if (db0_dx > 1e-4f)
+    dx_lo = max(dx_lo, (neg_edge_eps - b0_row) / db0_dx);
+  else if (db0_dx < -1e-4f)
+    dx_hi = min(dx_hi, (neg_edge_eps - b0_row) / db0_dx);
+  dx_lo = clamp(dx_lo, 0.0f, max_dx + 2.0f);
+  dx_hi = clamp(dx_hi, -2.0f, max_dx);
+  out_xmin = max(ixmin, ixmin + (int)floor(dx_lo) - 1);
+  out_xmax = min(ixmax, ixmin + (int)ceil(dx_hi) + 1);
 }
 
 bool clip_triangle_sub_branchless(

@@ -1,5 +1,5 @@
 // rasterize_depth_id_ray.hlsl — Pass 1 rasterizer for GeometryMode::RayPlane
-// Evaluates pixel ray vs 3D triangle plane intersection with zero-diamond CFG.
+// Uses exact projective screen-space depth identity (3 FMAs/px), pre-projected vertices, and scanline spans.
 #include "common.hlsli"
 
 cbuffer Constants : register(b0)
@@ -24,6 +24,7 @@ cbuffer Constants : register(b0)
 
 StructuredBuffer<float> positions : register(t0);
 StructuredBuffer<uint> indices : register(t1);
+StructuredBuffer<ProjectedVertex> proj_verts : register(t2);
 RWStructuredBuffer<uint64_t> depth_id_buf : register(u0);
 
 float3 load_pos(uint vi)
@@ -67,10 +68,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
   bool clip_near = (raster_flags & kRasterFlagClipNearPlane) != 0u;
   bool is_mat_sign_w = (raster_flags & kRasterFlagClipWMatrixSign) != 0u;
   bool is_neg_w = (raster_flags & kRasterFlagClipWNegative) != 0u;
+  bool use_proj_verts = (raster_flags & kRasterFlagUseProjVerts) != 0u;
 
   uint depth_xor_mask = depth_greater ? 0xFFFFFFFFu : 0u;
   float y_sign = bsel(y_down, -1.0f, 1.0f);
   float neg_edge_eps = -edge_epsilon;
+  float span_eps = bsel(top_left, 0.0f, neg_edge_eps);
   float w_mul = bsel(is_mat_sign_w, -m11, bsel(is_neg_w, -1.0f, 1.0f));
   float w_thr = bsel(is_mat_sign_w, 0.0f, max(0.0f, near_w_epsilon));
   bool w_abs_mode = is_mat_sign_w & (m11 == 0.0f);
@@ -80,8 +83,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
   int vp_ymin = (int)viewport.y;
   int vp_xmax = vp_xmin + (int)viewport.z - 1;
   int vp_ymax = vp_ymin + (int)viewport.w - 1;
-  float inv_vp_w = 2.0f / (float)viewport.z;
-  float inv_vp_h = 2.0f / (float)viewport.w;
 
   for (uint tri = dtid.x; tri < num_triangles; tri = (kGridStride1D <= num_triangles - tri) ? (tri + kGridStride1D) : num_triangles)
   {
@@ -91,45 +92,117 @@ void main(uint3 dtid : SV_DispatchThreadID)
     if ((i0 >= num_vertices) | (i1 >= num_vertices) | (i2 >= num_vertices))
       continue;
 
-    float3 p0 = load_pos(i0);
-    float3 p1 = load_pos(i1);
-    float3 p2 = load_pos(i2);
+    float4 c0, c1, c2;
+    float2 s0, s1, s2;
+    float inv_w0, inv_w1, inv_w2;
+    float d0, d1, d2;
+    bool all_w_ok;
 
-    float4 c0 = mul(float4(p0, 1.0f), model_view_proj);
-    float4 c1 = mul(float4(p1, 1.0f), model_view_proj);
-    float4 c2 = mul(float4(p2, 1.0f), model_view_proj);
+    if (use_proj_verts)
+    {
+      ProjectedVertex pv0 = proj_verts[i0];
+      ProjectedVertex pv1 = proj_verts[i1];
+      ProjectedVertex pv2 = proj_verts[i2];
+      c0 = pv0.clip;
+      c1 = pv1.clip;
+      c2 = pv2.clip;
+      s0 = pv0.scr;
+      s1 = pv1.scr;
+      s2 = pv2.scr;
+      inv_w0 = pv0.inv_w;
+      inv_w1 = pv1.inv_w;
+      inv_w2 = pv2.inv_w;
+      d0 = pv0.depth;
+      d1 = pv1.depth;
+      d2 = pv2.depth;
+      all_w_ok = (inv_w0 != 0.0f) & (inv_w1 != 0.0f) & (inv_w2 != 0.0f);
+    }
+    else
+    {
+      c0 = mul(float4(load_pos(i0), 1.0f), model_view_proj);
+      c1 = mul(float4(load_pos(i1), 1.0f), model_view_proj);
+      c2 = mul(float4(load_pos(i2), 1.0f), model_view_proj);
+      float tw0 = bsel(w_abs_mode, abs(c0.w) - 1e-12f, c0.w * w_mul - w_thr);
+      float tw1 = bsel(w_abs_mode, abs(c1.w) - 1e-12f, c1.w * w_mul - w_thr);
+      float tw2 = bsel(w_abs_mode, abs(c2.w) - 1e-12f, c2.w * w_mul - w_thr);
+      all_w_ok = (tw0 > 0.0f) & (tw1 > 0.0f) & (tw2 > 0.0f);
+      s0 = float2(0.0f, 0.0f);
+      s1 = float2(0.0f, 0.0f);
+      s2 = float2(0.0f, 0.0f);
+      inv_w0 = 0.0f;
+      inv_w1 = 0.0f;
+      inv_w2 = 0.0f;
+      d0 = 0.0f;
+      d1 = 0.0f;
+      d2 = 0.0f;
+    }
 
-    float tw0 = bsel(w_abs_mode, abs(c0.w) - 1e-12f, c0.w * w_mul - w_thr);
-    float tw1 = bsel(w_abs_mode, abs(c1.w) - 1e-12f, c1.w * w_mul - w_thr);
-    float tw2 = bsel(w_abs_mode, abs(c2.w) - 1e-12f, c2.w * w_mul - w_thr);
-    bool all_w_ok = (tw0 > 0.0f) & (tw1 > 0.0f) & (tw2 > 0.0f);
-    bool unclipped_ok = (sub_pass == 0u) & all_w_ok;
+    if (!clip_near)
+    {
+      if ((sub_pass != 0u) | !all_w_ok)
+        continue;
+      if (!use_proj_verts)
+      {
+        inv_w0 = 1.0f / c0.w;
+        inv_w1 = 1.0f / c1.w;
+        inv_w2 = 1.0f / c2.w;
+        s0 = ndc_to_viewport_screen(c0.xy * inv_w0, viewport, sample_offset, y_down);
+        s1 = ndc_to_viewport_screen(c1.xy * inv_w1, viewport, sample_offset, y_down);
+        s2 = ndc_to_viewport_screen(c2.xy * inv_w2, viewport, sample_offset, y_down);
+        d0 = c0.z * inv_w0;
+        d1 = c1.z * inv_w1;
+        d2 = c2.z * inv_w2;
+      }
+    }
+    else
+    {
+      float d0_near = near_plane_dist(c0, raster_flags, m11, near_w_epsilon);
+      float d1_near = near_plane_dist(c1, raster_flags, m11, near_w_epsilon);
+      float d2_near = near_plane_dist(c2, raster_flags, m11, near_w_epsilon);
+      if ((d0_near < 0.0f) & (d1_near < 0.0f) & (d2_near < 0.0f))
+        continue;
 
-    float d0_near = near_plane_dist(c0, raster_flags, m11, near_w_epsilon);
-    float d1_near = near_plane_dist(c1, raster_flags, m11, near_w_epsilon);
-    float d2_near = near_plane_dist(c2, raster_flags, m11, near_w_epsilon);
-    float4 clip_ca, clip_cb, clip_cc;
-    float3 ba, bb, bc;
-    bool sub_ok = clip_triangle_sub_branchless(
-        c0, c1, c2, d0_near, d1_near, d2_near, sub_pass,
-        clip_ca, clip_cb, clip_cc, ba, bb, bc);
-    bool clipped_ok = ((!is_mat_sign_w) | all_w_ok) & sub_ok;
+      bool all_in = (d0_near >= 0.0f) & (d1_near >= 0.0f) & (d2_near >= 0.0f);
+      if ((sub_pass == 1u) & all_in)
+        continue;
 
-    bool tri_ok = clip_near ? clipped_ok : unclipped_ok;
-    if (!tri_ok)
-      continue;
-
-    float4 ca = bsel4(clip_near, clip_ca, c0);
-    float4 cb = bsel4(clip_near, clip_cb, c1);
-    float4 cc = bsel4(clip_near, clip_cc, c2);
-
-    float inv_w0 = 1.0f / ca.w;
-    float inv_w1 = 1.0f / cb.w;
-    float inv_w2 = 1.0f / cc.w;
-
-    float2 s0 = ndc_to_viewport_screen(ca.xy * inv_w0, viewport, sample_offset, y_down);
-    float2 s1 = ndc_to_viewport_screen(cb.xy * inv_w1, viewport, sample_offset, y_down);
-    float2 s2 = ndc_to_viewport_screen(cc.xy * inv_w2, viewport, sample_offset, y_down);
+      if (all_in)
+      {
+        if (is_mat_sign_w & !all_w_ok)
+          continue;
+        if (!use_proj_verts)
+        {
+          inv_w0 = 1.0f / c0.w;
+          inv_w1 = 1.0f / c1.w;
+          inv_w2 = 1.0f / c2.w;
+          s0 = ndc_to_viewport_screen(c0.xy * inv_w0, viewport, sample_offset, y_down);
+          s1 = ndc_to_viewport_screen(c1.xy * inv_w1, viewport, sample_offset, y_down);
+          s2 = ndc_to_viewport_screen(c2.xy * inv_w2, viewport, sample_offset, y_down);
+          d0 = c0.z * inv_w0;
+          d1 = c1.z * inv_w1;
+          d2 = c2.z * inv_w2;
+        }
+      }
+      else
+      {
+        float4 ca, cb, cc;
+        float3 ba, bb, bc;
+        bool sub_ok = clip_triangle_sub_branchless(
+            c0, c1, c2, d0_near, d1_near, d2_near, sub_pass,
+            ca, cb, cc, ba, bb, bc);
+        if ((is_mat_sign_w & !all_w_ok) | !sub_ok)
+          continue;
+        inv_w0 = 1.0f / ca.w;
+        inv_w1 = 1.0f / cb.w;
+        inv_w2 = 1.0f / cc.w;
+        s0 = ndc_to_viewport_screen(ca.xy * inv_w0, viewport, sample_offset, y_down);
+        s1 = ndc_to_viewport_screen(cb.xy * inv_w1, viewport, sample_offset, y_down);
+        s2 = ndc_to_viewport_screen(cc.xy * inv_w2, viewport, sample_offset, y_down);
+        d0 = ca.z * inv_w0;
+        d1 = cb.z * inv_w1;
+        d2 = cc.z * inv_w2;
+      }
+    }
 
     float two_a = (s0.x - s1.x) * (s2.y - s1.y) - (s0.y - s1.y) * (s2.x - s1.x);
     float signed_two_a = bsel(y_down, -two_a, two_a);
@@ -177,10 +250,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
       float u_row = u_base + dy * du_dy;
       float v_row = v_base + dy * dv_dy;
       uint row = (uint)pj * resolution.x;
-      float ly = (float)(pj - vp_ymin) + sample_offset.y;
-      float ndc_y = y_sign * (ly * inv_vp_h - 1.0f);
+      int span_xmin, span_xmax;
+      compute_scanline_span(ixmin, ixmax, u_row, v_row, du_dx, dv_dx, span_eps, span_xmin, span_xmax);
 
-      for (int pi = ixmin; pi <= ixmax; ++pi)
+      for (int pi = span_xmin; pi <= span_xmax; ++pi)
       {
         float dx = (float)(pi - ixmin);
         float qx = (float)pi;
@@ -199,19 +272,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
         if (!inside)
           continue;
 
-        float lx = (float)(pi - vp_xmin) + sample_offset.x;
-        float2 ndc = float2(lx * inv_vp_w - 1.0f, ndc_y);
-        float3 ray_org, ray_dir;
-        float rt, ru, rv;
-        bool r_ok = ray_for_pixel_ndc_branchless(ndc, ndc_to_world, ray_org, ray_dir);
-        bool h_ok = ray_tri_plane_intersect_branchless(p0, p1, p2, ray_org, ray_dir, rt, ru, rv);
-        float3 q = ray_org + rt * ray_dir;
-        float4 cq = mul(float4(q, 1.0f), model_view_proj);
-        float cq_test = bsel(w_abs_mode, abs(cq.w) - 1e-12f, cq.w * w_valid_sign);
+        float depth = b0 * d0 + u_bary * d1 + v_bary * d2;
+        float inv_w_p = b0 * inv_w0 + u_bary * inv_w1 + v_bary * inv_w2;
+        float cq_test = bsel(w_abs_mode, abs(inv_w_p) - 1e-20f, inv_w_p * w_valid_sign);
         bool cq_ok = cq_test > 0.0f;
-        float depth = cq.z / bsel(cq_ok, cq.w, 1.0f);
-        bool depth_ok = isfinite(depth) & (no_clip_depth | ((depth >= min_depth) & (depth <= max_depth)));
-        if (!(r_ok & h_ok & cq_ok & depth_ok))
+        bool depth_ok = cq_ok & isfinite(depth) & (no_clip_depth | ((depth >= min_depth) & (depth <= max_depth)));
+        if (!depth_ok)
           continue;
 
         uint pix = row + (uint)pi;

@@ -53,9 +53,9 @@ if(BARYGRAD_ENABLE_D3D12)
     src/d3d12/context.cpp
     src/d3d12/ops.cpp
     src/d3d12/optimizer.cpp
-    src/d3d12/wave3_ops.cpp
-    src/d3d12/wave4_ops.cpp
-    src/d3d12/wave5_ops.cpp
+    src/d3d12/loss_and_regularizers.cpp
+    src/d3d12/elastic_filter.cpp
+    src/d3d12/elastic_filter_lbvh.cpp
   )
   add_library(barygrad::d3d12 ALIAS barygrad_d3d12)
 

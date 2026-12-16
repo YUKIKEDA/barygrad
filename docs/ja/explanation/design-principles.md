@@ -39,7 +39,7 @@ Windows 上の高速実行を担う `barygrad::d3d12` は、グラフィック�
 
 ### SM 6.6 Wave 集約とロックフリー CAS 浮動小数点アトミック加算
 
-逆伝播では複数ピクセルの勾配が同じ頂点やテクセルへ合算されます。HLSL では `float` に対するネイティブな `InterlockedAdd` が広範に利用できないため、Barygrad では `InterlockedCompareExchange`（CAS ループ）による `atomicAddFloat` を共通ヘッダ（`common.hlsli`）に実装し、さらに `WaveReadLaneFirst` + `WaveActiveSum` で同一三角形のクリップ空間勾配を MVP 転置乗算前にレジスタ集約することでグローバルアトミック競合と行列乗算を大幅に削減しています。
+逆伝播では複数ピクセルの勾配が同じ頂点やテクセルへ合算されます。HLSL では `float` に対するネイティブな `InterlockedAdd` が広範に利用できないため、Barygrad では `InterlockedCompareExchange`（CAS ループ）による `atomicAddFloat` を共通ヘッダ（`common.hlsli`）に実装し、さらに `WaveActiveAllEqual` と `WaveActiveBallot` による均一ペール縮約で同一三角形のクリップ空間勾配を MVP 転置乗算前にレジスタ集約することでグローバルアトミック競合と行列乗算を大幅に削減しています。
 
 ### ビルド時 DXIL コンパイルとヘッダ埋め込み
 

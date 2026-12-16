@@ -26,11 +26,14 @@
 #include "interp_raster_bwd_dxil.h"
 #include "interpolate_bwd_dxil.h"
 #include "interpolate_fwd_dxil.h"
+#include "interpolate_rasterize_bwd_dxil.h"
 #include "laplacian_mul_dxil.h"
 #include "loss_general_dxil.h"
 #include "loss_mse_dxil.h"
 #include "normal_reg_fwd_bwd_dxil.h"
+#include "normal_reg_gather_bwd_dxil.h"
 #include "project_vertices_dxil.h"
+#include "project_vertices_general_dxil.h"
 #include "radix_histogram_dxil.h"
 #include "radix_scan_dxil.h"
 #include "radix_scatter_dxil.h"
@@ -496,6 +499,7 @@ Result<Context> Context::create(const ContextOptions &opts)
   };
   const std::array<ShaderEntry, static_cast<std::size_t>(ShaderId::Count)> shaders = {{
       {ShaderId::ProjectVertices, g_project_vertices_dxil, sizeof(g_project_vertices_dxil), "project_vertices"},
+      {ShaderId::ProjectVerticesGeneral, g_project_vertices_general_dxil, sizeof(g_project_vertices_general_dxil), "project_vertices_general"},
       {ShaderId::RasterizeDepthId, g_rasterize_depth_id_dxil, sizeof(g_rasterize_depth_id_dxil), "rasterize_depth_id"},
       {ShaderId::RasterizeDepthIdClip, g_rasterize_depth_id_clip_dxil, sizeof(g_rasterize_depth_id_clip_dxil), "rasterize_depth_id_clip"},
       {ShaderId::RasterizeDepthIdRay, g_rasterize_depth_id_ray_dxil, sizeof(g_rasterize_depth_id_ray_dxil), "rasterize_depth_id_ray"},
@@ -507,6 +511,7 @@ Result<Context> Context::create(const ContextOptions &opts)
       {ShaderId::RasterizeBwd, g_rasterize_bwd_dxil, sizeof(g_rasterize_bwd_dxil), "rasterize_bwd"},
       {ShaderId::InterpRasterBwd, g_interp_raster_bwd_dxil, sizeof(g_interp_raster_bwd_dxil), "interp_raster_bwd"},
       {ShaderId::AntialiasInterpRasterBwd, g_antialias_interp_raster_bwd_dxil, sizeof(g_antialias_interp_raster_bwd_dxil), "antialias_interp_raster_bwd"},
+      {ShaderId::InterpolateRasterizeBwd, g_interpolate_rasterize_bwd_dxil, sizeof(g_interpolate_rasterize_bwd_dxil), "interpolate_rasterize_bwd"},
       {ShaderId::InterpolateFwd, g_interpolate_fwd_dxil, sizeof(g_interpolate_fwd_dxil), "interpolate_fwd"},
       {ShaderId::InterpolateBwd, g_interpolate_bwd_dxil, sizeof(g_interpolate_bwd_dxil), "interpolate_bwd"},
       {ShaderId::AntialiasFwd, g_antialias_fwd_dxil, sizeof(g_antialias_fwd_dxil), "antialias_fwd"},
@@ -527,6 +532,7 @@ Result<Context> Context::create(const ContextOptions &opts)
       {ShaderId::TriNormalsFwd, g_tri_normals_fwd_dxil, sizeof(g_tri_normals_fwd_dxil), "tri_normals_fwd"},
       {ShaderId::TriNormalsBwd, g_tri_normals_bwd_dxil, sizeof(g_tri_normals_bwd_dxil), "tri_normals_bwd"},
       {ShaderId::NormalRegFwdBwd, g_normal_reg_fwd_bwd_dxil, sizeof(g_normal_reg_fwd_bwd_dxil), "normal_reg_fwd_bwd"},
+      {ShaderId::NormalRegGatherBwd, g_normal_reg_gather_bwd_dxil, sizeof(g_normal_reg_gather_bwd_dxil), "normal_reg_gather_bwd"},
       {ShaderId::UniformAdamReduce, g_uniform_adam_reduce_dxil, sizeof(g_uniform_adam_reduce_dxil), "uniform_adam_reduce"},
       {ShaderId::UniformAdamStepState, g_uniform_adam_step_state_dxil, sizeof(g_uniform_adam_step_state_dxil), "uniform_adam_step_state"},
       {ShaderId::UniformAdamApply, g_uniform_adam_apply_dxil, sizeof(g_uniform_adam_apply_dxil), "uniform_adam_apply"},

@@ -43,8 +43,17 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
   if (gp.tri_id == 0 || gp.tri_id > num_triangles)
   {
-    for (uint c = 0; c < num_channels; ++c)
-      out_image[out_base + c] = background_value;
+    if (num_channels == 3u)
+    {
+      out_image[out_base + 0u] = background_value;
+      out_image[out_base + 1u] = background_value;
+      out_image[out_base + 2u] = background_value;
+    }
+    else
+    {
+      for (uint c = 0; c < num_channels; ++c)
+        out_image[out_base + c] = background_value;
+    }
     return;
   }
 
@@ -54,8 +63,17 @@ void main(uint3 dtid : SV_DispatchThreadID)
   uint i2 = indices[3 * tri + 2];
   if (i0 >= num_vertices || i1 >= num_vertices || i2 >= num_vertices)
   {
-    for (uint c = 0; c < num_channels; ++c)
-      out_image[out_base + c] = background_value;
+    if (num_channels == 3u)
+    {
+      out_image[out_base + 0u] = background_value;
+      out_image[out_base + 1u] = background_value;
+      out_image[out_base + 2u] = background_value;
+    }
+    else
+    {
+      for (uint c = 0; c < num_channels; ++c)
+        out_image[out_base + c] = background_value;
+    }
     return;
   }
 
@@ -87,11 +105,24 @@ void main(uint3 dtid : SV_DispatchThreadID)
   uint base1 = i1 * num_channels;
   uint base2 = i2 * num_channels;
 
-  for (uint c = 0; c < num_channels; ++c)
+  if (num_channels == 3u)
   {
-    float A0 = vtx_attr[base0 + c];
-    float A1 = vtx_attr[base1 + c];
-    float A2 = vtx_attr[base2 + c];
-    out_image[out_base + c] = tw0 * A0 + tw1 * A1 + tw2 * A2;
+    float3 a0 = float3(vtx_attr[base0 + 0u], vtx_attr[base0 + 1u], vtx_attr[base0 + 2u]);
+    float3 a1 = float3(vtx_attr[base1 + 0u], vtx_attr[base1 + 1u], vtx_attr[base1 + 2u]);
+    float3 a2 = float3(vtx_attr[base2 + 0u], vtx_attr[base2 + 1u], vtx_attr[base2 + 2u]);
+    float3 out_c = tw0 * a0 + tw1 * a1 + tw2 * a2;
+    out_image[out_base + 0u] = out_c.x;
+    out_image[out_base + 1u] = out_c.y;
+    out_image[out_base + 2u] = out_c.z;
+  }
+  else
+  {
+    for (uint c = 0; c < num_channels; ++c)
+    {
+      float A0 = vtx_attr[base0 + c];
+      float A1 = vtx_attr[base1 + c];
+      float A2 = vtx_attr[base2 + c];
+      out_image[out_base + c] = tw0 * A0 + tw1 * A1 + tw2 * A2;
+    }
   }
 }

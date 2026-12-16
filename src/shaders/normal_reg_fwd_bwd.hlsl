@@ -19,6 +19,7 @@ StructuredBuffer<float> valid_mask : register(t3);
 
 RWStructuredBuffer<uint> dL_d_positions_u32 : register(u0);
 RWStructuredBuffer<uint> loss_accum_u32 : register(u1);
+RWStructuredBuffer<float> out_grad_normals : register(u2);
 
 groupshared float gs_loss[256];
 
@@ -37,13 +38,29 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
   for (uint t = dtid.x; t < num_triangles; t = (kGridStride1D <= num_triangles - t) ? (t + kGridStride1D) : num_triangles)
   {
     if (valid_mask[t] <= 0.0f)
+    {
+      if (write_grad == 2u)
+      {
+        out_grad_normals[3u * t + 0u] = 0.0f;
+        out_grad_normals[3u * t + 1u] = 0.0f;
+        out_grad_normals[3u * t + 2u] = 0.0f;
+      }
       continue;
+    }
 
     uint i0 = indices[3u * t + 0u];
     uint i1 = indices[3u * t + 1u];
     uint i2 = indices[3u * t + 2u];
     if ((i0 >= num_vertices) | (i1 >= num_vertices) | (i2 >= num_vertices))
+    {
+      if (write_grad == 2u)
+      {
+        out_grad_normals[3u * t + 0u] = 0.0f;
+        out_grad_normals[3u * t + 1u] = 0.0f;
+        out_grad_normals[3u * t + 2u] = 0.0f;
+      }
       continue;
+    }
 
     float3 p0 = load_pos(i0);
     float3 p1 = load_pos(i1);
@@ -64,19 +81,22 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
       float3 g_n_clamped = g_u * inv_len;
       float3 g_n = bsel3(len > eps, g_n_proj, g_n_clamped);
 
-      float3 g0 = cross(p1 - p2, g_n);
-      float3 g1 = cross(p2 - p0, g_n);
-      float3 g2 = cross(p0 - p1, g_n);
+      if (write_grad == 2u)
+      {
+        out_grad_normals[3u * t + 0u] = g_n.x;
+        out_grad_normals[3u * t + 1u] = g_n.y;
+        out_grad_normals[3u * t + 2u] = g_n.z;
+      }
+      else
+      {
+        float3 g0 = cross(p1 - p2, g_n);
+        float3 g1 = cross(p2 - p0, g_n);
+        float3 g2 = cross(p0 - p1, g_n);
 
-      atomicAddFloat(dL_d_positions_u32, 3u * i0 + 0u, g0.x);
-      atomicAddFloat(dL_d_positions_u32, 3u * i0 + 1u, g0.y);
-      atomicAddFloat(dL_d_positions_u32, 3u * i0 + 2u, g0.z);
-      atomicAddFloat(dL_d_positions_u32, 3u * i1 + 0u, g1.x);
-      atomicAddFloat(dL_d_positions_u32, 3u * i1 + 1u, g1.y);
-      atomicAddFloat(dL_d_positions_u32, 3u * i1 + 2u, g1.z);
-      atomicAddFloat(dL_d_positions_u32, 3u * i2 + 0u, g2.x);
-      atomicAddFloat(dL_d_positions_u32, 3u * i2 + 1u, g2.y);
-      atomicAddFloat(dL_d_positions_u32, 3u * i2 + 2u, g2.z);
+        atomicAddFloat3(dL_d_positions_u32, i0, g0);
+        atomicAddFloat3(dL_d_positions_u32, i1, g1);
+        atomicAddFloat3(dL_d_positions_u32, i2, g2);
+      }
     }
   }
 

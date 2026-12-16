@@ -170,6 +170,29 @@ namespace barygrad::cpu
         std::span<float> dL_d_uv,
         std::span<float> dL_d_clip_w = {});
 
+    /// @brief 補間逆伝播とラスタライズ逆伝播を単一パスで融合実行し、頂点座標（および任意の属性）勾配を加算更新する。
+    [[nodiscard]] Result<void> interpolate_rasterize_backward(
+        const MeshView &mesh,
+        const Mat4 &mvp,
+        const GeometryBuffer &geom,
+        VertexAttrView vtx_attr,
+        std::span<const float> dL_d_image,
+        std::span<float> dL_d_positions,
+        VertexAttrGradView dL_d_vtx_attr = {},
+        std::span<const float> dL_d_depth = {});
+
+    /// @brief 複数カメラの補間・ラスタライズ融合逆伝播を実行し、`dL_d_positions`（および任意の `dL_d_vtx_attr`）へ加算更新する。
+    [[nodiscard]] Result<void> interpolate_rasterize_backward(
+        const MeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        const GeometryBuffer &geom,
+        VertexAttrView vtx_attr,
+        std::span<const float> dL_d_image,
+        std::span<float> dL_d_positions,
+        VertexAttrGradView dL_d_vtx_attr = {},
+        std::span<const float> dL_d_depth = {});
+
     /// @brief テクスチャサンプリング結果の勾配をテクセル配列および UV 座標画像へ逆伝播する。
     /// @details `dL_d_tex` と `dL_d_uv_image` はいずれも加算（accumulate）更新される。
     /// @param[in] tex 順伝播時の 2D テクスチャビュー。
@@ -395,6 +418,8 @@ namespace barygrad::cpu
         [[nodiscard]] std::size_t num_triangles() const noexcept { return indices_.size() / 3; }
         [[nodiscard]] std::span<const float> initial_unit_normals() const noexcept { return u0_; }
         [[nodiscard]] std::span<const float> valid_mask() const noexcept { return valid_mask_; }
+        [[nodiscard]] std::span<const uint32_t> vtx2inc_offset() const noexcept { return vtx2inc_offset_; }
+        [[nodiscard]] std::span<const uint32_t> inc2tri_corner() const noexcept { return inc2tri_corner_; }
 
         /// @brief 損失 `(weight / (3 * T)) * sum_t w_t ||u_t - u_t^(0)||^2` を評価し、`dL_d_positions` へ勾配を加算（`+=`）する。
         [[nodiscard]] Result<float> forward_backward(
@@ -407,6 +432,8 @@ namespace barygrad::cpu
         std::vector<uint32_t> indices_{};
         std::vector<float> u0_{};
         std::vector<float> valid_mask_{};
+        std::vector<uint32_t> vtx2inc_offset_{};
+        std::vector<uint32_t> inc2tri_corner_{};
     };
 
     // ── 5. 頂点面積・弾性グリーン関数空間フィルター ──────────────────────────────

@@ -16,6 +16,8 @@ namespace barygrad::d3d12
 
 using namespace barygrad::d3d12::detail;
 
+inline constexpr std::size_t kMaxGpuRadixSortElements = 65535ULL * 1024ULL; // 67,107,840 (D3D12 65,535 tile dispatch limit)
+
 struct GpuElasticFilter::Impl
 {
   ID3D12Device *owner_device = nullptr;
@@ -68,6 +70,12 @@ struct GpuElasticFilter::Impl
       bool need_qry_perm,
       ScratchPool *retire_pool)
   {
+    if (req_sources > kMaxGpuRadixSortElements || req_queries > kMaxGpuRadixSortElements)
+    {
+      return std::unexpected(Error{
+          ErrorCode::InvalidArgument,
+          "GpuElasticFilter accelerated path supports at most 67,107,840 elements (65,535 radix-tile dispatch limit)"});
+    }
     const std::size_t new_src = std::max(cap_sources, req_sources);
     const std::size_t new_qry = std::max(cap_queries, req_queries);
     const std::size_t new_max = std::max<std::size_t>(1ULL, std::max(new_src, new_qry));
@@ -547,6 +555,12 @@ Result<void> GpuElasticFilter::reserve(std::size_t max_sources, std::size_t max_
   {
     return std::unexpected(Error{ErrorCode::InvalidArgument, "reserve count exceeds safe 32-bit limit"});
   }
+  if (max_sources > kMaxGpuRadixSortElements || max_queries > kMaxGpuRadixSortElements)
+  {
+    return std::unexpected(Error{
+        ErrorCode::InvalidArgument,
+        "GpuElasticFilter accelerated path supports at most 67,107,840 elements (65,535 radix-tile dispatch limit)"});
+  }
   if (max_sources == 0 && max_queries == 0)
     return {};
   const bool need_q = (max_queries > 0);
@@ -634,6 +648,13 @@ Result<void> GpuElasticFilter::apply_gpu(
         num_sources, 1u, 1u, impl_->workspace_bytes, impl_->topology_builds, impl_->moment_refits};
     return elastic_filter_brute_gpu_impl(
         ctx, num_sources, **b_src, num_queries, **b_qry, **b_rhs, **b_lhs, opts, b_rad);
+  }
+
+  if (num_sources > kMaxGpuRadixSortElements || num_queries > kMaxGpuRadixSortElements)
+  {
+    return std::unexpected(Error{
+        ErrorCode::InvalidArgument,
+        "GpuElasticFilter accelerated path supports at most 67,107,840 elements (65,535 radix-tile dispatch limit)"});
   }
 
   auto *cimpl = ctx.impl();
@@ -777,6 +798,13 @@ Result<void> elastic_filter_gpu(
     return ok;
   if (auto ok = ::barygrad::detail::validate_elastic_filter_options(opts); !ok)
     return ok;
+
+  if (num_sources > kMaxGpuRadixSortElements || num_queries > kMaxGpuRadixSortElements)
+  {
+    return std::unexpected(Error{
+        ErrorCode::InvalidArgument,
+        "GpuElasticFilter accelerated path supports at most 67,107,840 elements (65,535 radix-tile dispatch limit)"});
+  }
 
   auto *cimpl = ctx.impl();
   if (!cimpl->elastic_workspace)

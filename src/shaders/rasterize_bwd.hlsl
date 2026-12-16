@@ -181,28 +181,44 @@ void main(uint3 dtid : SV_DispatchThreadID)
     }
   }
 
-  bool done = false;
-  while (!done)
+  if (WaveActiveAllEqual(tri))
   {
-    uint leader_tri = WaveReadLaneFirst(tri);
-    if (tri == leader_tri)
+    float3 g0 = WaveActiveSum(gm[0]);
+    float3 g1 = WaveActiveSum(gm[1]);
+    float3 g2 = WaveActiveSum(gm[2]);
+    if (WaveIsFirstLane())
     {
-      float3 g0 = WaveActiveSum(gm[0]);
-      float3 g1 = WaveActiveSum(gm[1]);
-      float3 g2 = WaveActiveSum(gm[2]);
-      if (WaveIsFirstLane())
+      atomicAddFloat3(dL_d_positions_u32, i0, g0);
+      atomicAddFloat3(dL_d_positions_u32, i1, g1);
+      atomicAddFloat3(dL_d_positions_u32, i2, g2);
+    }
+  }
+  else
+  {
+    bool pending = true;
+    [unroll] for (int stage = 0; stage < 6; ++stage)
+    {
+      uint4 pmask = WaveActiveBallot(pending);
+      bool any_p = (pmask.x | pmask.y | pmask.z | pmask.w) != 0u;
+      uint leader = any_p ? ballot_first_bit(pmask) : WaveGetLaneIndex();
+      uint target_tri = WaveReadLaneAt(tri, leader);
+      bool match = any_p && pending && (tri == target_tri);
+      float3 s0 = WaveActiveSum(match ? gm[0] : float3(0.0f, 0.0f, 0.0f));
+      float3 s1 = WaveActiveSum(match ? gm[1] : float3(0.0f, 0.0f, 0.0f));
+      float3 s2 = WaveActiveSum(match ? gm[2] : float3(0.0f, 0.0f, 0.0f));
+      if (match && (WaveGetLaneIndex() == leader))
       {
-        atomicAddFloat(dL_d_positions_u32, 3 * i0 + 0, g0.x);
-        atomicAddFloat(dL_d_positions_u32, 3 * i0 + 1, g0.y);
-        atomicAddFloat(dL_d_positions_u32, 3 * i0 + 2, g0.z);
-        atomicAddFloat(dL_d_positions_u32, 3 * i1 + 0, g1.x);
-        atomicAddFloat(dL_d_positions_u32, 3 * i1 + 1, g1.y);
-        atomicAddFloat(dL_d_positions_u32, 3 * i1 + 2, g1.z);
-        atomicAddFloat(dL_d_positions_u32, 3 * i2 + 0, g2.x);
-        atomicAddFloat(dL_d_positions_u32, 3 * i2 + 1, g2.y);
-        atomicAddFloat(dL_d_positions_u32, 3 * i2 + 2, g2.z);
+        atomicAddFloat3(dL_d_positions_u32, i0, s0);
+        atomicAddFloat3(dL_d_positions_u32, i1, s1);
+        atomicAddFloat3(dL_d_positions_u32, i2, s2);
       }
-      done = true;
+      pending = pending && !match;
+    }
+    if (pending)
+    {
+      atomicAddFloat3(dL_d_positions_u32, i0, gm[0]);
+      atomicAddFloat3(dL_d_positions_u32, i1, gm[1]);
+      atomicAddFloat3(dL_d_positions_u32, i2, gm[2]);
     }
   }
 }
