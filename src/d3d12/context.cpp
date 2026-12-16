@@ -11,12 +11,16 @@
 #include "antialias_loss_fwd_dxil.h"
 #include "buffer_fill_u32_dxil.h"
 #include "clip_w_bwd_dxil.h"
+#include "count_foreground_dxil.h"
 #include "edgegrad_bwd_dxil.h"
 #include "extract_silhouette_dxil.h"
 #include "interp_raster_bwd_dxil.h"
 #include "interpolate_bwd_dxil.h"
 #include "interpolate_fwd_dxil.h"
+#include "laplacian_mul_dxil.h"
+#include "loss_general_dxil.h"
 #include "loss_mse_dxil.h"
+#include "normal_reg_fwd_bwd_dxil.h"
 #include "project_vertices_dxil.h"
 #include "rasterize_bwd_dxil.h"
 #include "rasterize_depth_id_clip_dxil.h"
@@ -29,6 +33,11 @@
 #include "rasterize_geom_ray_dxil.h"
 #include "texture_bwd_dxil.h"
 #include "texture_fwd_dxil.h"
+#include "tri_normals_bwd_dxil.h"
+#include "tri_normals_fwd_dxil.h"
+#include "uniform_adam_apply_dxil.h"
+#include "uniform_adam_reduce_dxil.h"
+#include "uniform_adam_step_state_dxil.h"
 #include "vertex_update_dxil.h"
 
 #include <cstdio>
@@ -497,6 +506,15 @@ Result<Context> Context::create(const ContextOptions &opts)
       {ShaderId::VertexUpdate, g_vertex_update_dxil, sizeof(g_vertex_update_dxil), "vertex_update"},
       {ShaderId::BufferFillU32, g_buffer_fill_u32_dxil, sizeof(g_buffer_fill_u32_dxil), "buffer_fill_u32"},
       {ShaderId::ClipWBwd, g_clip_w_bwd_dxil, sizeof(g_clip_w_bwd_dxil), "clip_w_bwd"},
+      {ShaderId::CountForeground, g_count_foreground_dxil, sizeof(g_count_foreground_dxil), "count_foreground"},
+      {ShaderId::LossGeneral, g_loss_general_dxil, sizeof(g_loss_general_dxil), "loss_general"},
+      {ShaderId::LaplacianMul, g_laplacian_mul_dxil, sizeof(g_laplacian_mul_dxil), "laplacian_mul"},
+      {ShaderId::TriNormalsFwd, g_tri_normals_fwd_dxil, sizeof(g_tri_normals_fwd_dxil), "tri_normals_fwd"},
+      {ShaderId::TriNormalsBwd, g_tri_normals_bwd_dxil, sizeof(g_tri_normals_bwd_dxil), "tri_normals_bwd"},
+      {ShaderId::NormalRegFwdBwd, g_normal_reg_fwd_bwd_dxil, sizeof(g_normal_reg_fwd_bwd_dxil), "normal_reg_fwd_bwd"},
+      {ShaderId::UniformAdamReduce, g_uniform_adam_reduce_dxil, sizeof(g_uniform_adam_reduce_dxil), "uniform_adam_reduce"},
+      {ShaderId::UniformAdamStepState, g_uniform_adam_step_state_dxil, sizeof(g_uniform_adam_step_state_dxil), "uniform_adam_step_state"},
+      {ShaderId::UniformAdamApply, g_uniform_adam_apply_dxil, sizeof(g_uniform_adam_apply_dxil), "uniform_adam_apply"},
   }};
 
   for (const auto &s : shaders)

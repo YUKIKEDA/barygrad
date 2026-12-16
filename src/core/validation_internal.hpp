@@ -359,4 +359,84 @@ inline constexpr std::size_t kMaxUint32SafeCount =
     return {};
 }
 
+[[nodiscard]] inline Result<void> validate_loss_term_config(const LossTermConfig &cfg)
+{
+    if (static_cast<uint8_t>(cfg.kind) > static_cast<uint8_t>(LossKind::L1))
+    {
+        return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid LossKind"});
+    }
+    if (static_cast<uint8_t>(cfg.denominator) > static_cast<uint8_t>(LossDenominator::Sum))
+    {
+        return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid LossDenominator"});
+    }
+    if (!std::isfinite(cfg.weight) || cfg.weight < 0.0f)
+    {
+        return std::unexpected(Error{ErrorCode::InvalidArgument, "LossTermConfig::weight must be finite and non-negative"});
+    }
+    return {};
+}
+
+[[nodiscard]] inline Result<void> validate_composite_loss_options(const CompositeLossOptions &opts)
+{
+    if (auto ok = validate_loss_term_config(opts.image); !ok)
+        return ok;
+    if (auto ok = validate_loss_term_config(opts.depth); !ok)
+        return ok;
+    if (auto ok = validate_loss_term_config(opts.silhouette); !ok)
+        return ok;
+    return {};
+}
+
+[[nodiscard]] inline Result<void> validate_laplacian_options(const LaplacianRegularizerOptions &opts)
+{
+    if (!std::isfinite(opts.weight) || opts.weight < 0.0f)
+    {
+        return std::unexpected(Error{ErrorCode::InvalidArgument, "LaplacianRegularizerOptions::weight must be finite and non-negative"});
+    }
+    return {};
+}
+
+[[nodiscard]] inline Result<void> validate_normal_options(const NormalRegularizerOptions &opts)
+{
+    if (!std::isfinite(opts.weight) || opts.weight < 0.0f)
+    {
+        return std::unexpected(Error{ErrorCode::InvalidArgument, "NormalRegularizerOptions::weight must be finite and non-negative"});
+    }
+    if (!std::isfinite(opts.eps) || opts.eps <= 0.0f)
+    {
+        return std::unexpected(Error{ErrorCode::InvalidArgument, "NormalRegularizerOptions::eps must be finite and positive"});
+    }
+    return {};
+}
+
+[[nodiscard]] inline Result<void> validate_uniform_adam_options(const UniformAdamOptions &opts)
+{
+    if (!std::isfinite(opts.lr) ||
+        !std::isfinite(opts.beta1) ||
+        !std::isfinite(opts.beta2) ||
+        !std::isfinite(opts.eps))
+    {
+        return std::unexpected(Error{ErrorCode::InvalidArgument, "UniformAdamOptions fields must be finite"});
+    }
+    if (opts.lr < 0.0f ||
+        opts.beta1 < 0.0f || opts.beta1 >= 1.0f ||
+        opts.beta2 < 0.0f || opts.beta2 >= 1.0f ||
+        opts.eps <= 0.0f ||
+        opts.vector_dim == 0 ||
+        static_cast<uint8_t>(opts.non_finite_policy) > static_cast<uint8_t>(NonFiniteGradPolicy::SkipElement))
+    {
+        return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid UniformAdamOptions hyperparameter range"});
+    }
+    return {};
+}
+
+[[nodiscard]] inline Result<void> validate_optimizer_kind(OptimizerKind kind)
+{
+    if (static_cast<uint8_t>(kind) > static_cast<uint8_t>(OptimizerKind::UniformAdam))
+    {
+        return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid OptimizerKind"});
+    }
+    return {};
+}
+
 } // namespace barygrad::detail

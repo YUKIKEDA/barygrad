@@ -2,7 +2,9 @@
 
 #include "barygrad/d3d12/buffer.hpp"
 #include "barygrad/d3d12/context.hpp"
+#include "barygrad/d3d12/ops.hpp"
 #include "barygrad/types.hpp"
+#include "core/validation_internal.hpp"
 
 #ifdef _WIN32
 
@@ -76,6 +78,15 @@ enum class ShaderId : std::size_t
   VertexUpdate,
   BufferFillU32,
   ClipWBwd,
+  CountForeground,
+  LossGeneral,
+  LaplacianMul,
+  TriNormalsFwd,
+  TriNormalsBwd,
+  NormalRegFwdBwd,
+  UniformAdamReduce,
+  UniformAdamStepState,
+  UniformAdamApply,
   Count
 };
 
@@ -759,6 +770,226 @@ struct Context::Impl
     return psos[static_cast<std::size_t>(id)].Get();
   }
 };
+
+namespace detail
+{
+
+struct alignas(16) CountForegroundCb
+{
+  uint32_t num_pixels;
+  uint32_t pad[3];
+};
+static_assert(sizeof(CountForegroundCb) == 16);
+
+struct alignas(16) LossGeneralCb
+{
+  uint32_t res_x;
+  uint32_t res_y;
+  uint32_t img_channels;
+  uint32_t accumulate_loss;
+  uint32_t img_flags;
+  uint32_t depth_flags;
+  uint32_t sil_flags;
+  uint32_t write_mask;
+  float img_weight;
+  float depth_weight;
+  float sil_weight;
+  float pad0;
+};
+static_assert(sizeof(LossGeneralCb) == 48);
+
+struct alignas(16) LaplacianMulCb
+{
+  uint32_t num_vertices;
+  uint32_t mode;
+  float scale;
+  uint32_t accumulate_loss;
+};
+static_assert(sizeof(LaplacianMulCb) == 16);
+
+struct alignas(16) TriNormalsCb
+{
+  uint32_t num_vertices;
+  uint32_t num_triangles;
+  uint32_t pad[2];
+};
+static_assert(sizeof(TriNormalsCb) == 16);
+
+struct alignas(16) NormalRegCb
+{
+  uint32_t num_vertices;
+  uint32_t num_triangles;
+  float weight_inv_3T;
+  float eps;
+  uint32_t accumulate_loss;
+  uint32_t write_grad;
+  uint32_t pad[2];
+};
+static_assert(sizeof(NormalRegCb) == 32);
+
+struct alignas(16) UniformAdamCb
+{
+  uint32_t num_elements;
+  uint32_t vector_dim;
+  uint32_t policy;
+  uint32_t zero_grad;
+  float lr;
+  float beta1;
+  float beta2;
+  float eps;
+  float om_b1;
+  float om_b2;
+  float pad[2];
+};
+static_assert(sizeof(UniformAdamCb) == 48);
+
+[[nodiscard]] inline uint32_t encode_loss_term_flags(
+    const LossTermConfig &cfg,
+    bool sil_from_geom = false) noexcept
+{
+  uint32_t f = 0u;
+  if (cfg.enabled)
+    f |= 1u;
+  if (cfg.kind == LossKind::L1)
+    f |= 2u;
+  if (cfg.foreground_only)
+    f |= 4u;
+  if (sil_from_geom)
+    f |= 8u;
+  f |= (static_cast<uint32_t>(cfg.denominator) & 3u) << 4u;
+  return f;
+}
+
+[[nodiscard]] inline Result<void> require_valid(const Context &ctx)
+{
+  if (!ctx.valid())
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid D3D12 Context"});
+  return {};
+}
+
+[[nodiscard]] inline Result<void> require_valid_host_op(const Context &ctx)
+{
+  if (!ctx.valid())
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid D3D12 Context"});
+  if (ctx.is_recording_batch())
+  {
+    return std::unexpected(Error{
+        ErrorCode::InvalidArgument,
+        "Cannot call host readback op while recording a GPU batch; use *_gpu ops or submit_batch first"});
+  }
+  return {};
+}
+
+[[nodiscard]] inline Result<GpuBuffer *> validate_dev_buf(
+    const Context &ctx,
+    DeviceBuffer *buf,
+    std::size_t min_bytes,
+    std::string_view name)
+{
+  if (buf == nullptr || !buf->valid() || buf->impl() == nullptr)
+  {
+    return std::unexpected(Error{
+        ErrorCode::InvalidArgument,
+        std::string(name) + " must be a valid DeviceBuffer"});
+  }
+  if (buf->impl()->owner_device != ctx.impl()->device.Get())
+  {
+    return std::unexpected(Error{
+        ErrorCode::InvalidArgument,
+        std::string(name) + " belongs to a different D3D12 Context"});
+  }
+  if (buf->size_bytes() < min_bytes)
+  {
+    return std::unexpected(Error{
+        ErrorCode::DimensionMismatch,
+        std::string(name) + " byte size is smaller than required"});
+  }
+  return &buf->impl()->gpu;
+}
+
+[[nodiscard]] inline Result<GpuBuffer *> validate_dev_buf(
+    const Context &ctx,
+    const DeviceBuffer *buf,
+    std::size_t min_bytes,
+    std::string_view name)
+{
+  return validate_dev_buf(ctx, const_cast<DeviceBuffer *>(buf), min_bytes, name);
+}
+
+[[nodiscard]] inline Result<void> validate_gpu_mesh_view(
+    const Context &ctx,
+    const GpuMeshView &mesh,
+    GpuBuffer **out_pos,
+    GpuBuffer **out_idx)
+{
+  if (mesh.num_vertices > ::barygrad::detail::kMaxUint32SafeCount / 3ULL ||
+      mesh.num_triangles > ::barygrad::detail::kMaxUint32SafeCount)
+  {
+    return std::unexpected(Error{
+        ErrorCode::InvalidArgument,
+        "GpuMeshView vertex/triangle count exceeds safe 32-bit limit"});
+  }
+  if (mesh.num_triangles > 0 && mesh.num_vertices == 0)
+  {
+    return std::unexpected(Error{
+        ErrorCode::InvalidArgument,
+        "GpuMeshView has triangles but zero vertices"});
+  }
+  auto pos_floats = ::barygrad::detail::checked_mul_size(mesh.num_vertices, 3ULL, "positions");
+  if (!pos_floats)
+    return std::unexpected(pos_floats.error());
+  auto pos_bytes = ::barygrad::detail::checked_mul_size(*pos_floats, sizeof(float), "positions");
+  if (!pos_bytes)
+    return std::unexpected(pos_bytes.error());
+
+  auto idx_ints = ::barygrad::detail::checked_mul_size(mesh.num_triangles, 3ULL, "indices");
+  if (!idx_ints)
+    return std::unexpected(idx_ints.error());
+  auto idx_bytes = ::barygrad::detail::checked_mul_size(*idx_ints, sizeof(uint32_t), "indices");
+  if (!idx_bytes)
+    return std::unexpected(idx_bytes.error());
+
+  auto pos_buf = validate_dev_buf(ctx, mesh.positions, *pos_bytes, "mesh.positions");
+  if (!pos_buf)
+    return std::unexpected(pos_buf.error());
+  auto idx_buf = validate_dev_buf(ctx, mesh.indices, *idx_bytes, "mesh.indices");
+  if (!idx_buf)
+    return std::unexpected(idx_buf.error());
+
+  *out_pos = *pos_buf;
+  *out_idx = *idx_buf;
+  return {};
+}
+
+[[nodiscard]] inline Result<void> begin_gpu_op(Context &ctx, uint64_t work_units)
+{
+  auto *impl = ctx.impl();
+  if (impl->in_batch)
+    return impl->maybe_flush_batch_for_tdr(work_units);
+  impl->scratch.reset_cursors();
+  return impl->begin_commands();
+}
+
+[[nodiscard]] inline Result<void> end_gpu_op(Context &ctx)
+{
+  auto *impl = ctx.impl();
+  if (impl->in_batch)
+    return {};
+  return impl->submit_and_wait();
+}
+
+inline void accumulate_bitcast_u32(std::span<const uint32_t> src_u32, std::span<float> dst) noexcept
+{
+  const std::size_t n = src_u32.size();
+  for (std::size_t i = 0; i < n; ++i)
+  {
+    float v = 0.0f;
+    std::memcpy(&v, &src_u32[i], sizeof(float));
+    dst[i] += v;
+  }
+}
+
+} // namespace detail
 
 } // namespace barygrad::d3d12
 

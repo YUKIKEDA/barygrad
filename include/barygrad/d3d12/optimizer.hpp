@@ -57,6 +57,36 @@ namespace barygrad::d3d12
         /// @brief シルエット境界勾配の計算モード（`AnalyticalBlend` / `EdgeGradPassthrough`）を設定する。
         void set_antialias_mode(AntialiasMode mode) noexcept;
 
+        /// @brief 画像・深度・シルエットの複数損失項の種別（L1 / L2）・分母規約・重み設定を行う。
+        void set_loss_options(const CompositeLossOptions &opts) noexcept;
+
+        /// @brief 教師データとなるターゲットシルエットマップおよび損失重み・種別を設定する。
+        [[nodiscard]] Result<void> set_target_silhouette(
+            std::span<const float> target_silhouette,
+            float silhouette_weight = 1.0f,
+            LossKind kind = LossKind::L1);
+
+        /// @brief 対称グラフラプラシアン正則化の設定（`weight > 0` で有効化）を行う。
+        [[nodiscard]] Result<void> set_laplacian_options(const LaplacianRegularizerOptions &opts);
+
+        /// @brief 単位面法線正則化の設定（`weight > 0` で有効化）を行う。
+        [[nodiscard]] Result<void> set_normal_options(const NormalRegularizerOptions &opts);
+
+        /// @brief パラメータ更新アルゴリズム（`Adam` または `UniformAdam`）を選択する。
+        void set_optimizer_kind(OptimizerKind kind) noexcept;
+
+        /// @brief `UniformAdam` のハイパーパラメータを設定する。
+        void set_uniform_adam_options(const UniformAdamOptions &opts) noexcept;
+
+        /// @brief 最適化途中で `Adam` / `UniformAdam` の学習率を動的に変更する（モーメント・ステップ数は保持）。
+        void set_learning_rate(float lr) noexcept;
+
+        /// @brief これまでに適用された更新ステップ数を取得する。
+        [[nodiscard]] Result<uint64_t> read_step_count() const;
+
+        /// @brief 非有限勾配によりスキップされたステップ数を取得する（`UniformAdam` 時）。
+        [[nodiscard]] Result<uint64_t> read_skipped_steps() const;
+
         /// @brief Adam の 1 次・2 次モーメントバッファおよびステップカウンタを 0 にリセットする。
         /// @return 成功時は空の値、失敗時は `barygrad::Error`。
         [[nodiscard]] Result<void> reset_state();

@@ -278,4 +278,135 @@ namespace barygrad::cpu
         float foreground_value = 1.0f,
         float background_value = 0.0f);
 
+    // ── 4. 損失関数・正則化演算 ──────────────────────────────────────────────
+
+    /// @brief 複数損失項（画像・深度・シルエット）の重み付き合算評価への入力データ。
+    struct CompositeLossInput
+    {
+        /// @brief 評価対象のキャンバス解像度。
+        Resolution resolution{};
+        /// @brief `pred_image` / `target_image` のチャンネル数。
+        int image_channels = 0;
+        /// @brief 予測画像スパン（`H * W * image_channels`）。画像項が無効な場合は空可。
+        std::span<const float> pred_image{};
+        /// @brief 教師画像スパン（`H * W * image_channels`）。画像項が無効な場合は空可。
+        std::span<const float> target_image{};
+        /// @brief ジオメトリバッファ（深度項、`foreground_only`、またはシルエット自動抽出時に使用）。
+        const GeometryBuffer *geom = nullptr;
+        /// @brief 教師深度マップ（`H * W`）。深度項が無効な場合は空可。
+        std::span<const float> target_depth{};
+        /// @brief 予測シルエットマップ（`H * W`）。空かつシルエット項が有効な場合は `geom` から `0/1` 抽出する。
+        std::span<const float> pred_silhouette{};
+        /// @brief 教師シルエットマップ（`H * W`）。シルエット項が無効な場合は空可。
+        std::span<const float> target_silhouette{};
+    };
+
+    /// @brief 複数損失項の逆伝播上流勾配の出力先スパン群。
+    struct CompositeLossGradOutput
+    {
+        /// @brief 画像に対する勾配出力先（`H * W * image_channels`、任意）。
+        std::span<float> dL_d_image{};
+        /// @brief 深度に対する勾配出力先（`H * W`、任意）。
+        std::span<float> dL_d_depth{};
+        /// @brief シルエットに対する勾配出力先（`H * W`、任意）。
+        std::span<float> dL_d_silhouette{};
+    };
+
+    /// @brief 単一テンソル対に対して L1 または L2 損失および上流勾配を計算する。
+    /// @details `LossKind::L1` において `pred[k] == target[k]` の要素の勾配は厳密に `0.0f` とする。
+    [[nodiscard]] Result<float> loss(
+        Resolution res,
+        int num_channels,
+        std::span<const float> pred,
+        std::span<const float> target,
+        std::span<float> out_grad,
+        LossKind kind = LossKind::L2,
+        LossDenominator denominator = LossDenominator::AllPixels,
+        float weight = 1.0f,
+        const GeometryBuffer *geom = nullptr,
+        bool foreground_only = false);
+
+    /// @brief 画像・深度・シルエットの各損失項を重み付き合算し、各上流勾配を書き出す。
+    [[nodiscard]] Result<float> composite_loss(
+        const CompositeLossInput &in,
+        const CompositeLossOptions &opts,
+        CompositeLossGradOutput out_grad = {});
+
+    /// @brief 三角形メッシュの総表面積 `sum_t 0.5 * ||(p1 - p0) x (p2 - p0)||` を計算する。
+    [[nodiscard]] Result<float> mesh_surface_area(const MeshView &mesh);
+
+    /// @brief 三角形インデックス列から無向グラフの重複・自己ループなし CSR 頂点隣接リストを構築する。
+    [[nodiscard]] Result<GraphLaplacianCsr> build_graph_laplacian(
+        std::size_t num_vertices,
+        std::span<const uint32_t> indices);
+
+    /// @brief 次数未正規化・対称グラフラプラシアン `L = D - A` を 3 次元頂点属性配列へ乗算する。
+    /// @details `(L * in)_i = deg(i) * in_i - sum_{j in N(i)} in_j` を計算する（孤立頂点は `0`）。
+    [[nodiscard]] Result<void> multiply_graph_laplacian(
+        const GraphLaplacianCsr &csr,
+        std::span<const float> in_vec3,
+        std::span<float> out_vec3);
+
+    /// @brief 初期形状の微分座標を保持し、局所凹凸形状を保存する CPU グラフラプラシアン正則化器。
+    class LaplacianRegularizer
+    {
+    public:
+        /// @brief 初期メッシュから CSR 隣接構造・初期ラプラシアン `L(V_0)`・初期総表面積を事前計算する。
+        [[nodiscard]] static Result<LaplacianRegularizer> create(const MeshView &initial_mesh);
+
+        [[nodiscard]] std::size_t num_vertices() const noexcept { return csr_.num_vertices; }
+        [[nodiscard]] float initial_surface_area() const noexcept { return initial_area_; }
+        [[nodiscard]] const GraphLaplacianCsr &csr() const noexcept { return csr_; }
+        [[nodiscard]] std::span<const float> initial_laplacian() const noexcept { return initial_lap_; }
+
+        /// @brief 損失 `(weight / denom) * ||L V - L V_0||^2` を計算し、指定時は `dL_d_positions` に勾配を加算（`+=`）する。
+        [[nodiscard]] Result<float> forward_backward(
+            std::span<const float> positions,
+            std::span<float> dL_d_positions = {},
+            const LaplacianRegularizerOptions &opts = {}) const;
+
+    private:
+        GraphLaplacianCsr csr_{};
+        std::vector<float> initial_lap_{};
+        float initial_area_ = 0.0f;
+    };
+
+    /// @brief 各三角形の非正規化外積法線ベクトル `n_t = (p1 - p0) x (p2 - p0)` を計算する。
+    [[nodiscard]] Result<void> tri_normals(
+        const MeshView &mesh,
+        std::span<float> out_normals);
+
+    /// @brief 非正規化面法線に対する上流勾配 `dL_d_normals` を頂点座標勾配 `dL_d_positions` へ加算（`+=`）逆伝播する。
+    [[nodiscard]] Result<void> tri_normals_backward(
+        const MeshView &mesh,
+        std::span<const float> dL_d_normals,
+        std::span<float> dL_d_positions);
+
+    /// @brief 初期形状の各三角形単位面法線を保持し、退化三角形に安全な面法線正則化器。
+    class NormalRegularizer
+    {
+    public:
+        /// @brief 初期メッシュから初期単位法線 `u_t^(0)` と非退化有効マスク `w_t` を構築する。
+        [[nodiscard]] static Result<NormalRegularizer> create(
+            const MeshView &initial_mesh,
+            float init_eps = 1e-12f);
+
+        [[nodiscard]] std::size_t num_vertices() const noexcept { return num_vertices_; }
+        [[nodiscard]] std::size_t num_triangles() const noexcept { return indices_.size() / 3; }
+        [[nodiscard]] std::span<const float> initial_unit_normals() const noexcept { return u0_; }
+        [[nodiscard]] std::span<const float> valid_mask() const noexcept { return valid_mask_; }
+
+        /// @brief 損失 `(weight / (3 * T)) * sum_t w_t ||u_t - u_t^(0)||^2` を評価し、`dL_d_positions` へ勾配を加算（`+=`）する。
+        [[nodiscard]] Result<float> forward_backward(
+            std::span<const float> positions,
+            std::span<float> dL_d_positions = {},
+            const NormalRegularizerOptions &opts = {}) const;
+
+    private:
+        std::size_t num_vertices_ = 0;
+        std::vector<uint32_t> indices_{};
+        std::vector<float> u0_{};
+        std::vector<float> valid_mask_{};
+    };
+
 } // namespace barygrad::cpu

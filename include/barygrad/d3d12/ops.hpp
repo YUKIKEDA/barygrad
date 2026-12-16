@@ -6,12 +6,14 @@
 
 #pragma once
 
+#include "barygrad/cpu/ops.hpp"
 #include "barygrad/d3d12/buffer.hpp"
 #include "barygrad/d3d12/context.hpp"
 #include "barygrad/optim.hpp"
 #include "barygrad/types.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <span>
 
 namespace barygrad::d3d12
@@ -553,6 +555,222 @@ namespace barygrad::d3d12
         std::size_t num_floats,
         uint64_t step_1based,
         const AdamOptions &opts = {},
+        float lr_override = -1.0f,
+        bool zero_grad = true);
+
+    // ── 5. 損失・正則化・UniformAdam（Wave 3） ────────────────────────────
+
+    /// @brief GPU 常駐の重み付き複合損失（画像・深度・シルエット）の入力バッファ群。
+    struct GpuCompositeLossInput
+    {
+        Resolution resolution{};
+        int image_channels = 0;
+        const DeviceBuffer *pred_image = nullptr;
+        const DeviceBuffer *target_image = nullptr;
+        const DeviceBuffer *geom = nullptr;
+        const DeviceBuffer *target_depth = nullptr;
+        const DeviceBuffer *pred_silhouette = nullptr;
+        const DeviceBuffer *target_silhouette = nullptr;
+    };
+
+    /// @brief GPU 常駐の重み付き複合損失における勾配出力先バッファ群。
+    struct GpuCompositeLossGradOutput
+    {
+        DeviceBuffer *dL_d_image = nullptr;
+        DeviceBuffer *dL_d_depth = nullptr;
+        DeviceBuffer *dL_d_silhouette = nullptr;
+    };
+
+    /// @brief GPU 常駐バッファで単一テンソル対の L1 / L2 損失と勾配を計算する。
+    [[nodiscard]] Result<void> loss_gpu(
+        Context &ctx,
+        Resolution res,
+        int num_channels,
+        const DeviceBuffer &pred,
+        const DeviceBuffer &target,
+        DeviceBuffer *out_grad,
+        DeviceBuffer *out_loss_scalar = nullptr,
+        LossKind kind = LossKind::L2,
+        LossDenominator denominator = LossDenominator::AllPixels,
+        float weight = 1.0f,
+        const DeviceBuffer *geom = nullptr,
+        bool foreground_only = false);
+
+    /// @brief ホスト入出力で D3D12 による単一テンソル対の L1 / L2 損失と勾配を計算する。
+    [[nodiscard]] Result<float> loss(
+        Context &ctx,
+        Resolution res,
+        int num_channels,
+        std::span<const float> pred,
+        std::span<const float> target,
+        std::span<float> out_grad = {},
+        LossKind kind = LossKind::L2,
+        LossDenominator denominator = LossDenominator::AllPixels,
+        float weight = 1.0f,
+        const GeometryBuffer *geom = nullptr,
+        bool foreground_only = false);
+
+    /// @brief GPU 常駐バッファで画像・深度・シルエットの重み付き複合損失と各勾配を計算する。
+    [[nodiscard]] Result<void> composite_loss_gpu(
+        Context &ctx,
+        const GpuCompositeLossInput &in,
+        const CompositeLossOptions &opts,
+        GpuCompositeLossGradOutput out_grad = {},
+        DeviceBuffer *out_loss_scalar = nullptr);
+
+    /// @brief ホスト入出力で D3D12 による重み付き複合損失（画像・深度・シルエット）を計算する。
+    [[nodiscard]] Result<float> composite_loss(
+        Context &ctx,
+        const cpu::CompositeLossInput &in,
+        const CompositeLossOptions &opts,
+        cpu::CompositeLossGradOutput out_grad = {});
+
+    /// @brief GPU 常駐バッファ上の頂点座標列に対して対称グラフラプラシアン `L = D - A` を乗算する。
+    [[nodiscard]] Result<void> multiply_graph_laplacian_gpu(
+        Context &ctx,
+        std::size_t num_vertices,
+        const DeviceBuffer &vtx2idx_offset,
+        const DeviceBuffer &idx2vtx,
+        const DeviceBuffer &in_vec3,
+        DeviceBuffer &out_vec3);
+
+    /// @brief GPU 上に CSR 隣接構造と初期ラプラシアン `L(V_0)` を常駐保持するラプラシアン正則化器。
+    class GpuLaplacianRegularizer
+    {
+    public:
+        [[nodiscard]] static Result<GpuLaplacianRegularizer> create(
+            Context &ctx,
+            const MeshView &initial_mesh);
+
+        GpuLaplacianRegularizer() noexcept;
+        ~GpuLaplacianRegularizer();
+        GpuLaplacianRegularizer(GpuLaplacianRegularizer &&) noexcept;
+        GpuLaplacianRegularizer &operator=(GpuLaplacianRegularizer &&) noexcept;
+        GpuLaplacianRegularizer(const GpuLaplacianRegularizer &) = delete;
+        GpuLaplacianRegularizer &operator=(const GpuLaplacianRegularizer &) = delete;
+
+        [[nodiscard]] std::size_t num_vertices() const noexcept;
+        [[nodiscard]] float initial_surface_area() const noexcept;
+        [[nodiscard]] bool valid() const noexcept;
+
+        /// @brief GPU 常駐バッファで損失と勾配を計算し、`dL_d_positions`（`float` ビットキャスト `uint32_t` 配列）へ加算（`+=`）する。
+        [[nodiscard]] Result<void> forward_backward_gpu(
+            Context &ctx,
+            const DeviceBuffer &d_positions,
+            DeviceBuffer *d_dL_d_positions = nullptr,
+            const LaplacianRegularizerOptions &opts = {},
+            DeviceBuffer *out_loss_scalar = nullptr,
+            bool accumulate_scalar_loss = false) const;
+
+        /// @brief ホスト入出力で D3D12 によるラプラシアン正則化損失および勾配加算を実行する。
+        [[nodiscard]] Result<float> forward_backward(
+            Context &ctx,
+            std::span<const float> positions,
+            std::span<float> dL_d_positions = {},
+            const LaplacianRegularizerOptions &opts = {}) const;
+
+    private:
+        struct Impl;
+        explicit GpuLaplacianRegularizer(std::unique_ptr<Impl> impl) noexcept;
+        std::unique_ptr<Impl> impl_;
+    };
+
+    /// @brief GPU 常駐バッファで各三角形の非正規化外積法線 `n_t = (p1 - p0) x (p2 - p0)` を計算する。
+    [[nodiscard]] Result<void> tri_normals_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        DeviceBuffer &out_normals);
+
+    /// @brief GPU 常駐バッファで非正規化面法線勾配を `dL_d_positions` へ加算逆伝播する。
+    [[nodiscard]] Result<void> tri_normals_backward_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        const DeviceBuffer &dL_d_normals,
+        DeviceBuffer &dL_d_positions);
+
+    /// @brief ホスト入出力で D3D12 による非正規化面法線計算を実行する。
+    [[nodiscard]] Result<void> tri_normals(
+        Context &ctx,
+        const MeshView &mesh,
+        std::span<float> out_normals);
+
+    /// @brief ホスト入出力で D3D12 による非正規化面法線逆伝播を実行する。
+    [[nodiscard]] Result<void> tri_normals_backward(
+        Context &ctx,
+        const MeshView &mesh,
+        std::span<const float> dL_d_normals,
+        std::span<float> dL_d_positions);
+
+    /// @brief GPU 上に初期単位面法線 `u_t^(0)` と有効マスクを常駐保持する面法線正則化器。
+    class GpuNormalRegularizer
+    {
+    public:
+        [[nodiscard]] static Result<GpuNormalRegularizer> create(
+            Context &ctx,
+            const MeshView &initial_mesh,
+            float init_eps = 1e-12f);
+
+        GpuNormalRegularizer() noexcept;
+        ~GpuNormalRegularizer();
+        GpuNormalRegularizer(GpuNormalRegularizer &&) noexcept;
+        GpuNormalRegularizer &operator=(GpuNormalRegularizer &&) noexcept;
+        GpuNormalRegularizer(const GpuNormalRegularizer &) = delete;
+        GpuNormalRegularizer &operator=(const GpuNormalRegularizer &) = delete;
+
+        [[nodiscard]] std::size_t num_vertices() const noexcept;
+        [[nodiscard]] std::size_t num_triangles() const noexcept;
+        [[nodiscard]] bool valid() const noexcept;
+
+        /// @brief GPU 常駐バッファで単位面法線正則化の損失と勾配を計算し、`dL_d_positions` へ原子加算する。
+        [[nodiscard]] Result<void> forward_backward_gpu(
+            Context &ctx,
+            const DeviceBuffer &d_positions,
+            DeviceBuffer *d_dL_d_positions = nullptr,
+            const NormalRegularizerOptions &opts = {},
+            DeviceBuffer *out_loss_scalar = nullptr,
+            bool accumulate_scalar_loss = false) const;
+
+        /// @brief ホスト入出力で D3D12 による単位面法線正則化を実行する。
+        [[nodiscard]] Result<float> forward_backward(
+            Context &ctx,
+            std::span<const float> positions,
+            std::span<float> dL_d_positions = {},
+            const NormalRegularizerOptions &opts = {}) const;
+
+    private:
+        struct Impl;
+        explicit GpuNormalRegularizer(std::unique_ptr<Impl> impl) noexcept;
+        std::unique_ptr<Impl> impl_;
+    };
+
+    /// @brief GPU 上の UniformAdam 内部状態バッファ（32 バイト = `8 * uint32_t`）の必要サイズ。
+    inline constexpr std::size_t kUniformAdamStateBytes = 8 * sizeof(uint32_t);
+
+    /// @brief UniformAdam GPU 状態バッファから読み出した診断・進行状態。
+    struct UniformAdamStateInfo
+    {
+        uint32_t step_count = 0;
+        uint32_t skipped_steps = 0;
+    };
+
+    /// @brief ゼロ初期化済み UniformAdam GPU 状態バッファ（32 バイト）を生成する。
+    [[nodiscard]] Result<DeviceBuffer> create_uniform_adam_state_gpu(Context &ctx);
+
+    /// @brief UniformAdam GPU 状態バッファから現在の `step_count` と `skipped_steps` を読み出す。
+    [[nodiscard]] Result<UniformAdamStateInfo> read_uniform_adam_state(
+        Context &ctx,
+        const DeviceBuffer &state_buf);
+
+    /// @brief GPU 常駐バッファ上のパラメータを UniformAdam で 1 ステップ更新する。
+    [[nodiscard]] Result<void> uniform_adam_step_gpu(
+        Context &ctx,
+        DeviceBuffer &params,
+        DeviceBuffer &grads,
+        DeviceBuffer &g1,
+        DeviceBuffer &g2,
+        DeviceBuffer &state_buf,
+        std::size_t num_floats,
+        const UniformAdamOptions &opts = {},
         float lr_override = -1.0f,
         bool zero_grad = true);
 
