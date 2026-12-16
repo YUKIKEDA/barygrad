@@ -46,6 +46,7 @@
 #include "rasterize_geom_dxil.h"
 #include "rasterize_geom_interp_dxil.h"
 #include "rasterize_geom_ray_dxil.h"
+#include "resolve_grad_i64_dxil.h"
 #include "texture_bwd_dxil.h"
 #include "texture_fwd_dxil.h"
 #include "tri_normals_bwd_dxil.h"
@@ -533,6 +534,7 @@ Result<Context> Context::create(const ContextOptions &opts)
       {ShaderId::TriNormalsBwd, g_tri_normals_bwd_dxil, sizeof(g_tri_normals_bwd_dxil), "tri_normals_bwd"},
       {ShaderId::NormalRegFwdBwd, g_normal_reg_fwd_bwd_dxil, sizeof(g_normal_reg_fwd_bwd_dxil), "normal_reg_fwd_bwd"},
       {ShaderId::NormalRegGatherBwd, g_normal_reg_gather_bwd_dxil, sizeof(g_normal_reg_gather_bwd_dxil), "normal_reg_gather_bwd"},
+      {ShaderId::ResolveGradI64, g_resolve_grad_i64_dxil, sizeof(g_resolve_grad_i64_dxil), "resolve_grad_i64"},
       {ShaderId::UniformAdamReduce, g_uniform_adam_reduce_dxil, sizeof(g_uniform_adam_reduce_dxil), "uniform_adam_reduce"},
       {ShaderId::UniformAdamStepState, g_uniform_adam_step_state_dxil, sizeof(g_uniform_adam_step_state_dxil), "uniform_adam_step_state"},
       {ShaderId::UniformAdamApply, g_uniform_adam_apply_dxil, sizeof(g_uniform_adam_apply_dxil), "uniform_adam_apply"},

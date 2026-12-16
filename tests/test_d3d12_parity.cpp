@@ -699,6 +699,154 @@ TEST(D3D12ParityTest, DirectPass1AndDualExtractMatchCpuAcrossConventions)
   }
 }
 
+TEST(D3D12ParityTest, GradAccumFixed64ExtremeRangesAndBatchAccumParity)
+{
+  auto ctx_res = d3d12::Context::create();
+  ASSERT_TRUE(ctx_res.has_value()) << ctx_res.error().message;
+  auto &ctx = *ctx_res;
+
+  // Two adjacent triangles so vertex gradients collide on shared vertices (0, 1).
+  const std::vector<float> pos = {
+      -0.6f, -0.5f, 1.5f,
+       0.6f, -0.4f, 1.8f,
+       0.0f,  0.7f, 1.4f,
+       0.7f,  0.6f, 2.0f};
+  const std::vector<uint32_t> idx = {0, 1, 2, 1, 3, 2};
+  const std::vector<float> attr = {
+      0.9f, 0.2f, 0.1f,
+      0.1f, 0.8f, 0.3f,
+      0.2f, 0.3f, 0.9f,
+      0.7f, 0.6f, 0.2f};
+  constexpr Resolution res{64, 64};
+  const Mat4 mvp = make_perspective_mvp();
+
+  RasterizeOptions opts{};
+  opts.geometry_mode = GeometryMode::RayPlane;
+  opts.depth_mapping = DepthMapping::ZeroToOne;
+
+  GeometryBuffer geom_cpu;
+  ASSERT_TRUE(cpu::rasterize(MeshView{pos, idx}, mvp, res, geom_cpu, opts).has_value());
+
+  auto d_pos = d3d12::DeviceBuffer::from_span<const float>(ctx, pos);
+  auto d_idx = d3d12::DeviceBuffer::from_span<const uint32_t>(ctx, idx);
+  auto d_attr = d3d12::DeviceBuffer::from_span<const float>(ctx, attr);
+  auto d_geom = d3d12::DeviceBuffer::from_span<GeometryPixel>(ctx, geom_cpu.pixels);
+  auto d_gnrm = d3d12::DeviceBuffer::create(ctx, 2ULL * 3ULL * sizeof(float));
+  auto d_gimg = d3d12::DeviceBuffer::create(ctx, res.num_pixels() * 3ULL * sizeof(float));
+  auto d_gpos = d3d12::DeviceBuffer::create(ctx, 4ULL * 3ULL * sizeof(float));
+  auto d_gattr = d3d12::DeviceBuffer::create(ctx, 4ULL * 3ULL * sizeof(float));
+  ASSERT_TRUE(d_pos && d_idx && d_attr && d_geom && d_gnrm && d_gimg && d_gpos && d_gattr);
+
+  const d3d12::GpuMeshView gm_view{d_pos.operator->(), d_idx.operator->(), 4, 2};
+
+  // Exercises fixed-point tier 0 (2^44), tier 1 (2^22), and 32-bit float CAS fallback (1e6).
+  for (float scale : {1e-9f, 1e-5f, 0.2f, 100.0f, 1e6f})
+  {
+    const std::vector<float> base_gnrm = {0.3f, -0.7f, 0.5f, -0.4f, 0.9f, -0.2f};
+    std::vector<float> gnrm(base_gnrm.size());
+    for (std::size_t i = 0; i < gnrm.size(); ++i)
+      gnrm[i] = base_gnrm[i] * scale;
+
+    std::vector<float> cpu_gp_nrm(12, 0.0f);
+    ASSERT_TRUE(cpu::tri_normals_backward(MeshView{pos, idx}, gnrm, cpu_gp_nrm).has_value());
+
+    ASSERT_TRUE(d_gnrm->upload<float>(ctx, gnrm).has_value());
+    const std::vector<float> zeros12(12, 0.0f);
+    ASSERT_TRUE(d_gpos->upload<const float>(ctx, zeros12).has_value());
+    ASSERT_TRUE(d3d12::tri_normals_backward_gpu(ctx, gm_view, *d_gnrm, *d_gpos).has_value());
+
+    std::vector<float> gpu_gp_nrm(12, 0.0f);
+    ASSERT_TRUE(d_gpos->download<float>(ctx, gpu_gp_nrm).has_value());
+    for (std::size_t i = 0; i < 12; ++i)
+    {
+      const float tol = std::max(1e-13f, std::abs(cpu_gp_nrm[i]) * 1e-3f);
+      EXPECT_NEAR(gpu_gp_nrm[i], cpu_gp_nrm[i], tol) << "tri_normals scale=" << scale << " idx=" << i;
+    }
+
+    std::vector<float> gimg(res.num_pixels() * 3ULL, 0.0f);
+    for (std::size_t i = 0; i < res.num_pixels(); ++i)
+    {
+      gimg[i * 3 + 0] = 0.0015f * scale * (static_cast<float>((i % 13) + 1) / 13.0f);
+      gimg[i * 3 + 1] = -0.0011f * scale;
+      gimg[i * 3 + 2] = 0.0007f * scale;
+    }
+
+    std::vector<float> cpu_gpos(12, 0.0f);
+    std::vector<float> cpu_gattr(12, 0.0f);
+    ASSERT_TRUE(cpu::interpolate_rasterize_backward(
+                    MeshView{pos, idx}, mvp, geom_cpu, VertexAttrView{attr, 3},
+                    gimg, cpu_gpos, VertexAttrGradView{cpu_gattr, 3})
+                    .has_value());
+
+    ASSERT_TRUE(d_gimg->upload<float>(ctx, gimg).has_value());
+    ASSERT_TRUE(d_gpos->upload<const float>(ctx, zeros12).has_value());
+    ASSERT_TRUE(d_gattr->upload<const float>(ctx, zeros12).has_value());
+    ASSERT_TRUE(d3d12::interpolate_rasterize_backward_gpu(
+                    ctx, gm_view, mvp, res, *d_geom, *d_attr, 3,
+                    *d_gimg, d_gpos.operator->(), d_gattr.operator->(), nullptr, opts)
+                    .has_value());
+
+    std::vector<float> gpu_gpos(12, 0.0f);
+    std::vector<float> gpu_gattr(12, 0.0f);
+    ASSERT_TRUE(d_gpos->download<float>(ctx, gpu_gpos).has_value());
+    ASSERT_TRUE(d_gattr->download<float>(ctx, gpu_gattr).has_value());
+    for (std::size_t i = 0; i < 12; ++i)
+    {
+      const float tol_p = std::max(1e-13f, std::abs(cpu_gpos[i]) * 2e-3f);
+      const float tol_a = std::max(1e-13f, std::abs(cpu_gattr[i]) * 2e-3f);
+      EXPECT_NEAR(gpu_gpos[i], cpu_gpos[i], tol_p) << "interp_pos scale=" << scale << " idx=" << i;
+      EXPECT_NEAR(gpu_gattr[i], cpu_gattr[i], tol_a) << "interp_attr scale=" << scale << " idx=" << i;
+    }
+  }
+
+  // Batch += accumulation check with non-zero seed buffers.
+  const std::vector<float> seed_pos = {
+      0.25f, -0.5f, 1.0f, -0.125f, 0.75f, -1.5f,
+      0.5f, 0.125f, -0.25f, 1.25f, -0.75f, 0.375f};
+  const std::vector<float> seed_attr = {
+      -0.5f, 0.25f, 0.125f, 1.0f, -1.25f, 0.5f,
+      0.375f, -0.75f, 0.625f, -0.125f, 0.875f, -0.25f};
+  const std::vector<float> gnrm = {0.1f, -0.2f, 0.15f, -0.05f, 0.3f, -0.1f};
+  std::vector<float> gimg(res.num_pixels() * 3ULL, 0.002f);
+
+  std::vector<float> cpu_pos_acc = seed_pos;
+  std::vector<float> cpu_attr_acc = seed_attr;
+  for (int rep = 0; rep < 2; ++rep)
+  {
+    ASSERT_TRUE(cpu::tri_normals_backward(MeshView{pos, idx}, gnrm, cpu_pos_acc).has_value());
+    ASSERT_TRUE(cpu::interpolate_rasterize_backward(
+                    MeshView{pos, idx}, mvp, geom_cpu, VertexAttrView{attr, 3},
+                    gimg, cpu_pos_acc, VertexAttrGradView{cpu_attr_acc, 3})
+                    .has_value());
+  }
+
+  ASSERT_TRUE(d_gnrm->upload<const float>(ctx, gnrm).has_value());
+  ASSERT_TRUE(d_gimg->upload<float>(ctx, gimg).has_value());
+  ASSERT_TRUE(d_gpos->upload<const float>(ctx, seed_pos).has_value());
+  ASSERT_TRUE(d_gattr->upload<const float>(ctx, seed_attr).has_value());
+
+  ASSERT_TRUE(ctx.begin_batch().has_value());
+  for (int rep = 0; rep < 2; ++rep)
+  {
+    ASSERT_TRUE(d3d12::tri_normals_backward_gpu(ctx, gm_view, *d_gnrm, *d_gpos).has_value());
+    ASSERT_TRUE(d3d12::interpolate_rasterize_backward_gpu(
+                    ctx, gm_view, mvp, res, *d_geom, *d_attr, 3,
+                    *d_gimg, d_gpos.operator->(), d_gattr.operator->(), nullptr, opts)
+                    .has_value());
+  }
+  ASSERT_TRUE(ctx.submit_batch().has_value());
+
+  std::vector<float> gpu_pos_acc(12, 0.0f);
+  std::vector<float> gpu_attr_acc(12, 0.0f);
+  ASSERT_TRUE(d_gpos->download<float>(ctx, gpu_pos_acc).has_value());
+  ASSERT_TRUE(d_gattr->download<float>(ctx, gpu_attr_acc).has_value());
+  for (std::size_t i = 0; i < 12; ++i)
+  {
+    EXPECT_NEAR(gpu_pos_acc[i], cpu_pos_acc[i], 1e-4f) << "batch pos idx=" << i;
+    EXPECT_NEAR(gpu_attr_acc[i], cpu_attr_acc[i], 1e-4f) << "batch attr idx=" << i;
+  }
+}
+
 } // namespace
 
 #endif // BARYGRAD_HAS_D3D12

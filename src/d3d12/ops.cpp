@@ -1396,6 +1396,12 @@ Result<void> interpolate_rasterize_backward(
       return ok;
   }
 
+  if (auto ok = impl->prepare_grad_accum(
+          write_pos ? (nv * 3ULL) : 0ULL,
+          write_attr ? (nv * static_cast<std::size_t>(C)) : 0ULL);
+      !ok)
+    return ok;
+
   transition(cmd, *d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_idx, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_attr, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -1415,12 +1421,20 @@ Result<void> interpolate_rasterize_backward(
     cmd->SetComputeRootShaderResourceView(kRootSrv5, up_dep->gpu_va());
     cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_gpos->gpu_va());
     cmd->SetComputeRootUnorderedAccessView(kRootUav1, d_gattr->gpu_va());
+    cmd->SetComputeRootUnorderedAccessView(kRootUav2, impl->grad_accum_0.gpu_va());
+    cmd->SetComputeRootUnorderedAccessView(kRootUav3, impl->grad_accum_1.gpu_va());
     cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
-    if (write_pos)
-      uav_barrier(cmd, d_gpos->resource.Get());
-    if (write_attr)
-      uav_barrier(cmd, d_gattr->resource.Get());
+    if (cam + 1 < mvps.size())
+      uav_barrier(cmd, nullptr);
   }
+
+  if (auto ok = impl->record_resolve_grad_i64(
+          *d_gpos,
+          *d_gattr,
+          write_pos ? static_cast<uint32_t>(nv * 3ULL) : 0u,
+          write_attr ? static_cast<uint32_t>(nv * static_cast<std::size_t>(C)) : 0u);
+      !ok)
+    return ok;
 
   if (write_pos)
     copy_to_readback(cmd, *rb_gpos, *d_gpos, pos_bytes);
@@ -3338,6 +3352,12 @@ Result<void> interpolate_rasterize_backward_gpu(
       return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate interpolate_rasterize_backward_gpu CBV"});
   }
 
+  if (auto ok = impl->prepare_grad_accum(
+          write_pos ? (nv * 3ULL) : 0ULL,
+          write_attr ? (nv * static_cast<std::size_t>(num_channels)) : 0ULL);
+      !ok)
+    return ok;
+
   transition(cmd, *pos_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *idx_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, **geom_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -3360,13 +3380,21 @@ Result<void> interpolate_rasterize_backward_gpu(
     cmd->SetComputeRootShaderResourceView(kRootSrv5, dep_buf->gpu_va());
     cmd->SetComputeRootUnorderedAccessView(kRootUav0, gpos_buf->gpu_va());
     cmd->SetComputeRootUnorderedAccessView(kRootUav1, gattr_buf->gpu_va());
+    cmd->SetComputeRootUnorderedAccessView(kRootUav2, impl->grad_accum_0.gpu_va());
+    cmd->SetComputeRootUnorderedAccessView(kRootUav3, impl->grad_accum_1.gpu_va());
     cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
 
-    if (write_pos)
-      uav_barrier(cmd, gpos_buf->resource.Get());
-    if (write_attr)
-      uav_barrier(cmd, gattr_buf->resource.Get());
+    if (cam + 1 < mvps.size())
+      uav_barrier(cmd, nullptr);
   }
+
+  if (auto ok = impl->record_resolve_grad_i64(
+          *gpos_buf,
+          *gattr_buf,
+          write_pos ? static_cast<uint32_t>(nv * 3ULL) : 0u,
+          write_attr ? static_cast<uint32_t>(nv * static_cast<std::size_t>(num_channels)) : 0u);
+      !ok)
+    return ok;
 
   return end_gpu_op(ctx);
 }

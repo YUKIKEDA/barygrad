@@ -25,7 +25,7 @@ groupshared uint gs_tri[10][10];
 groupshared float3 gs_rgb[10][10];
 groupshared float gs_th[8][9];
 groupshared float gs_tv[9][8];
-groupshared float gs_wave_loss[16];
+groupshared float gs_loss[64];
 
 struct EdgeInfo
 {
@@ -292,19 +292,16 @@ void main(
   if (accumulate_loss == 0u)
     return;
 
-  float wave_sum = WaveActiveSum(local_loss);
-  uint lane_count = WaveGetLaneCount();
-  uint num_waves = (64u + lane_count - 1u) / lane_count;
-  if (WaveIsFirstLane())
-    gs_wave_loss[gi / lane_count] = wave_sum;
+  gs_loss[gi] = local_loss;
   GroupMemoryBarrierWithGroupSync();
 
-  if (gi == 0u)
+  [unroll] for (uint stride = 32u; stride > 0u; stride >>= 1u)
   {
-    float block_loss = 0.0f;
-    for (uint w = 0u; w < num_waves; ++w)
-      block_loss += gs_wave_loss[w];
-    if (block_loss != 0.0f)
-      atomicAddFloat(loss_accum_u32, 0, block_loss);
+    if (gi < stride)
+      gs_loss[gi] += gs_loss[gi + stride];
+    GroupMemoryBarrierWithGroupSync();
   }
+
+  if (gi == 0u && gs_loss[0] != 0.0f)
+    atomicAddFloat(loss_accum_u32, 0, gs_loss[0]);
 }

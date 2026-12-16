@@ -174,8 +174,10 @@ bool ray_for_pixel_ndc(
     out float3 ray_org,
     out float3 ray_dir)
 {
-  float4 c0 = mul(float4(ndc.x, ndc.y, 1.0f, 1.0f), ndc_to_world);
-  float4 c1 = mul(float4(ndc.x, ndc.y, -1.0f, 1.0f), ndc_to_world);
+  float4 base = ndc.x * ndc_to_world[0] + ndc.y * ndc_to_world[1] + ndc_to_world[3];
+  float4 dz = ndc_to_world[2];
+  float4 c0 = base + dz;
+  float4 c1 = base - dz;
   if ((abs(c0.w) <= 1e-12f) | (abs(c1.w) <= 1e-12f))
   {
     ray_org = float3(0.0f, 0.0f, 0.0f);
@@ -185,6 +187,15 @@ bool ray_for_pixel_ndc(
   ray_org = c0.xyz / c0.w;
   ray_dir = (c1.xyz / c1.w) - ray_org;
   return true;
+}
+
+bool ray_for_pixel_ndc_fast(
+    float2 ndc,
+    float4x4 ndc_to_world,
+    out float3 ray_org,
+    out float3 ray_dir)
+{
+  return ray_for_pixel_ndc(ndc, ndc_to_world, ray_org, ray_dir);
 }
 
 bool ray_tri_plane_intersect(
@@ -304,6 +315,42 @@ bool ray_tri_plane_intersect_bwd(
   return true;
 }
 
+bool ray_tri_plane_intersect_bwd_uv(
+    float3 p0,
+    float3 p1,
+    float3 p2,
+    float3 ray_dir,
+    float u,
+    float v,
+    float dL_dt,
+    float dL_du,
+    float dL_dv,
+    out float3 out_d_p0,
+    out float3 out_d_p1,
+    out float3 out_d_p2)
+{
+  float3 e1 = p1 - p0;
+  float3 e2 = p2 - p0;
+  float3 c_u = cross(ray_dir, e2);
+  float det = dot(e1, c_u);
+  if (abs(det) <= 1e-12f)
+  {
+    out_d_p0 = float3(0.0f, 0.0f, 0.0f);
+    out_d_p1 = float3(0.0f, 0.0f, 0.0f);
+    out_d_p2 = float3(0.0f, 0.0f, 0.0f);
+    return false;
+  }
+  float inv_det = 1.0f / det;
+  float b0 = 1.0f - u - v;
+  float3 c_v = cross(e1, ray_dir);
+  float3 n = (dL_dt != 0.0f) ? cross(e1, e2) : float3(0.0f, 0.0f, 0.0f);
+  float3 lambda = (dL_dt * n + dL_du * c_u + dL_dv * c_v) * inv_det;
+  out_d_p0 = -b0 * lambda;
+  out_d_p1 = -u * lambda;
+  out_d_p2 = -v * lambda;
+  return true;
+}
+
 // Lock-free CAS-based float atomic addition on RWStructuredBuffer<uint> (bit-cast float).
 void atomicAddFloat(RWStructuredBuffer<uint> buf, uint idx, float value)
 {
@@ -329,6 +376,101 @@ void atomicAddFloat3(RWStructuredBuffer<uint> buf, uint vtx_idx, float3 value)
   atomicAddFloat(buf, base + 0u, value.x);
   atomicAddFloat(buf, base + 1u, value.y);
   atomicAddFloat(buf, base + 2u, value.z);
+}
+
+// Posted SM 6.6 64-bit hardware InterlockedAdd accumulator with 2 fixed-point tiers
+// and CAS fallback only outside [1e-11, 262144]. Zero L2 return waits / CAS retries.
+// Returns 0 when absorbed into i64_buf, or value when a cold float CAS fallback is required.
+float addGradFixed64Rem(
+    RWStructuredBuffer<int64_t> i64_buf,
+    uint num_floats,
+    uint idx,
+    float value)
+{
+  if (value == 0.0f || !isfinite(value))
+    return 0.0f;
+  float abs_v = abs(value);
+  if (abs_v >= 1.0e-11f && abs_v <= 262144.0f)
+  {
+    bool hi_tier = (abs_v > 0.25f);
+    // Avoid float->int64 fptosi instructions; unpack the 24-bit IEEE-754 mantissa via integer shifts.
+    uint u = asuint(value);
+    int s = (int)((u >> 23) & 0xFFu) - 127 + (hi_tier ? -1 : 21);
+    uint mant32 = (u & 0x7FFFFFu) | 0x800000u;
+    uint64_t mag = (s >= 0)
+        ? ((uint64_t)mant32 << (uint)s)
+        : (uint64_t)((mant32 + (1u << ((uint)(-s) - 1u))) >> (uint)(-s));
+    int64_t q = ((u & 0x80000000u) != 0u) ? -(int64_t)mag : (int64_t)mag;
+    if (q != 0)
+      InterlockedAdd(i64_buf[hi_tier ? (num_floats + idx) : idx], q);
+    return 0.0f;
+  }
+  return value;
+}
+
+void atomicAddGradFixed64(
+    RWStructuredBuffer<int64_t> i64_buf,
+    RWStructuredBuffer<uint> f32_buf,
+    uint num_floats,
+    uint idx,
+    float value)
+{
+  float rem = addGradFixed64Rem(i64_buf, num_floats, idx, value);
+  if (rem != 0.0f)
+    atomicAddFloat(f32_buf, idx, rem);
+}
+
+void atomicAddGradFixed64_3(
+    RWStructuredBuffer<int64_t> i64_buf,
+    RWStructuredBuffer<uint> f32_buf,
+    uint num_floats,
+    uint vtx_idx,
+    float3 value)
+{
+  uint base = 3u * vtx_idx;
+  atomicAddGradFixed64(i64_buf, f32_buf, num_floats, base + 0u, value.x);
+  atomicAddGradFixed64(i64_buf, f32_buf, num_floats, base + 1u, value.y);
+  atomicAddGradFixed64(i64_buf, f32_buf, num_floats, base + 2u, value.z);
+}
+
+// Emits a triangle's 3 position gradients with unrolled posted i64 atomics and at most one
+// shared cold float CAS fallback loop, minimizing DXIL instruction footprint.
+void atomicAddGradFixed64_Tri3(
+    RWStructuredBuffer<int64_t> i64_buf,
+    RWStructuredBuffer<uint> f32_buf,
+    uint num_floats,
+    uint i0,
+    uint i1,
+    uint i2,
+    float3 g0,
+    float3 g1,
+    float3 g2)
+{
+  uint idxs[9] = {
+      3u * i0 + 0u, 3u * i0 + 1u, 3u * i0 + 2u,
+      3u * i1 + 0u, 3u * i1 + 1u, 3u * i1 + 2u,
+      3u * i2 + 0u, 3u * i2 + 1u, 3u * i2 + 2u};
+  float vals[9] = {g0.x, g0.y, g0.z, g1.x, g1.y, g1.z, g2.x, g2.y, g2.z};
+  float rems[9];
+  bool any_rem = false;
+  [unroll] for (uint k = 0; k < 9u; ++k)
+  {
+    rems[k] = addGradFixed64Rem(i64_buf, num_floats, idxs[k], vals[k]);
+    any_rem = any_rem || (rems[k] != 0.0f);
+  }
+  if (any_rem)
+  {
+    [loop] for (uint k = 0; k < 9u; ++k)
+    {
+      if (rems[k] != 0.0f)
+        atomicAddFloat(f32_buf, idxs[k], rems[k]);
+    }
+  }
+}
+
+uint countbits4(uint4 mask)
+{
+  return countbits(mask.x) + countbits(mask.y) + countbits(mask.z) + countbits(mask.w);
 }
 
 uint ballot_first_bit(uint4 mask)

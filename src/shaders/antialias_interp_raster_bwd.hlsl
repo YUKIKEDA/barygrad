@@ -23,6 +23,7 @@ StructuredBuffer<float> dL_d_aa : register(t4);
 StructuredBuffer<float> vtx_attr : register(t5);
 
 RWStructuredBuffer<uint> dL_d_positions_u32 : register(u0);
+RWStructuredBuffer<int64_t> pos_accum_i64 : register(u1);
 
 groupshared uint gs_tri[10][10];
 
@@ -192,9 +193,7 @@ void process_pair_bwd(
         0.0f,
         dL_dsx[k] * half_w * (-clips[k].x * inv_cw2) + dL_dsy[k] * half_h * (-clips[k].y * inv_cw2));
     float3 gm = mul(model_view_proj, dL_dclip).xyz;
-    atomicAddFloat(dL_d_positions_u32, 3 * vi + 0, gm.x);
-    atomicAddFloat(dL_d_positions_u32, 3 * vi + 1, gm.y);
-    atomicAddFloat(dL_d_positions_u32, 3 * vi + 2, gm.z);
+    atomicAddGradFixed64_3(pos_accum_i64, dL_d_positions_u32, num_vertices * 3u, vi, gm);
   }
 }
 
@@ -378,55 +377,61 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3
         dL_dsx * half_w * (-cx * inv_cw2) + dL_dsy * half_h * (-cy * inv_cw2));
   }
 
-  // Fast wave-coalesced path + uniform 6-stage ballot-peel partition reduction
-  // in clip-gradient space so transpose MVP multiply runs once per distinct triangle.
+  // Fast wave-coalesced path + adaptive deferred-emit peel reduction (<=3 stages)
+  // in clip-gradient space so transpose MVP multiply + 64-bit hardware InterlockedAdd emit once per leader.
+  uint num_pos_floats = num_vertices * 3u;
+  bool do_emit = false;
   if (WaveActiveAllEqual(tri))
   {
-    float3 c0_sum = WaveActiveSum(dclip[0]);
-    float3 c1_sum = WaveActiveSum(dclip[1]);
-    float3 c2_sum = WaveActiveSum(dclip[2]);
-    if (WaveIsFirstLane())
-    {
-      float3 g0 = mul(model_view_proj, float4(c0_sum.x, c0_sum.y, 0.0f, c0_sum.z)).xyz;
-      float3 g1 = mul(model_view_proj, float4(c1_sum.x, c1_sum.y, 0.0f, c1_sum.z)).xyz;
-      float3 g2 = mul(model_view_proj, float4(c2_sum.x, c2_sum.y, 0.0f, c2_sum.z)).xyz;
-      atomicAddFloat3(dL_d_positions_u32, i0, g0);
-      atomicAddFloat3(dL_d_positions_u32, i1, g1);
-      atomicAddFloat3(dL_d_positions_u32, i2, g2);
-    }
+    dclip[0] = WaveActiveSum(dclip[0]);
+    dclip[1] = WaveActiveSum(dclip[1]);
+    dclip[2] = WaveActiveSum(dclip[2]);
+    do_emit = WaveIsFirstLane();
   }
   else
   {
-    bool pending = true;
-    [unroll] for (int stage = 0; stage < 6; ++stage)
+    uint lane = WaveGetLaneIndex();
+    uint nbr = lane ^ 1u;
+    uint4 act_m = WaveActiveBallot(true);
+    bool nbr_act = (act_m[nbr >> 5] & (1u << (nbr & 31u))) != 0u;
+    uint nbr_tri = WaveReadLaneAt(tri, nbr);
+    uint4 same_m = WaveActiveBallot(nbr_act && (tri == nbr_tri));
+    bool do_peel = (countbits4(same_m) * 2u >= countbits4(act_m));
+
+    do_emit = !do_peel;
+    if (do_peel)
     {
-      uint4 pmask = WaveActiveBallot(pending);
-      bool any_p = (pmask.x | pmask.y | pmask.z | pmask.w) != 0u;
-      uint leader = any_p ? ballot_first_bit(pmask) : WaveGetLaneIndex();
-      uint target_tri = WaveReadLaneAt(tri, leader);
-      bool match = any_p && pending && (tri == target_tri);
-      float3 c0_sum = WaveActiveSum(match ? dclip[0] : float3(0.0f, 0.0f, 0.0f));
-      float3 c1_sum = WaveActiveSum(match ? dclip[1] : float3(0.0f, 0.0f, 0.0f));
-      float3 c2_sum = WaveActiveSum(match ? dclip[2] : float3(0.0f, 0.0f, 0.0f));
-      if (match && (WaveGetLaneIndex() == leader))
+      bool pending = true;
+      [loop] for (int stage = 0; stage < 3; ++stage)
       {
-        float3 g0 = mul(model_view_proj, float4(c0_sum.x, c0_sum.y, 0.0f, c0_sum.z)).xyz;
-        float3 g1 = mul(model_view_proj, float4(c1_sum.x, c1_sum.y, 0.0f, c1_sum.z)).xyz;
-        float3 g2 = mul(model_view_proj, float4(c2_sum.x, c2_sum.y, 0.0f, c2_sum.z)).xyz;
-        atomicAddFloat3(dL_d_positions_u32, i0, g0);
-        atomicAddFloat3(dL_d_positions_u32, i1, g1);
-        atomicAddFloat3(dL_d_positions_u32, i2, g2);
+        uint4 pmask = WaveActiveBallot(pending);
+        if ((pmask.x | pmask.y | pmask.z | pmask.w) == 0u)
+          break;
+        uint leader = ballot_first_bit(pmask);
+        uint target_tri = WaveReadLaneAt(tri, leader);
+        bool match = pending && (tri == target_tri);
+        float3 c0_sum = WaveActiveSum(match ? dclip[0] : float3(0.0f, 0.0f, 0.0f));
+        float3 c1_sum = WaveActiveSum(match ? dclip[1] : float3(0.0f, 0.0f, 0.0f));
+        float3 c2_sum = WaveActiveSum(match ? dclip[2] : float3(0.0f, 0.0f, 0.0f));
+        if (lane == leader)
+        {
+          dclip[0] = c0_sum;
+          dclip[1] = c1_sum;
+          dclip[2] = c2_sum;
+          do_emit = true;
+        }
+        pending = pending && !match;
       }
-      pending = pending && !match;
+      if (pending)
+        do_emit = true;
     }
-    if (pending)
-    {
-      float3 g0 = mul(model_view_proj, float4(dclip[0].x, dclip[0].y, 0.0f, dclip[0].z)).xyz;
-      float3 g1 = mul(model_view_proj, float4(dclip[1].x, dclip[1].y, 0.0f, dclip[1].z)).xyz;
-      float3 g2 = mul(model_view_proj, float4(dclip[2].x, dclip[2].y, 0.0f, dclip[2].z)).xyz;
-      atomicAddFloat3(dL_d_positions_u32, i0, g0);
-      atomicAddFloat3(dL_d_positions_u32, i1, g1);
-      atomicAddFloat3(dL_d_positions_u32, i2, g2);
-    }
+  }
+
+  if (do_emit)
+  {
+    float3 g0 = mul(model_view_proj, float4(dclip[0].x, dclip[0].y, 0.0f, dclip[0].z)).xyz;
+    float3 g1 = mul(model_view_proj, float4(dclip[1].x, dclip[1].y, 0.0f, dclip[1].z)).xyz;
+    float3 g2 = mul(model_view_proj, float4(dclip[2].x, dclip[2].y, 0.0f, dclip[2].z)).xyz;
+    atomicAddGradFixed64_Tri3(pos_accum_i64, dL_d_positions_u32, num_pos_floats, i0, i1, i2, g0, g1, g2);
   }
 }

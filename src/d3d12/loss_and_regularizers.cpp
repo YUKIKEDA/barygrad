@@ -876,6 +876,9 @@ Result<void> tri_normals_backward_gpu(
   if (!cb)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate TriNormalsBwd CBV"});
 
+  if (auto ok = impl->prepare_grad_accum(mesh.num_vertices * 3ULL, 0ULL); !ok)
+    return ok;
+
   transition(cmd, *pos_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *idx_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, **gn_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -887,8 +890,13 @@ Result<void> tri_normals_backward_gpu(
   cmd->SetComputeRootShaderResourceView(kRootSrv1, idx_buf->gpu_va());
   cmd->SetComputeRootShaderResourceView(kRootSrv2, (*gn_buf)->gpu_va());
   cmd->SetComputeRootUnorderedAccessView(kRootUav0, (*gp_buf)->gpu_va());
-  cmd->Dispatch(dispatch_groups_1d_block(mesh.num_triangles, 128u), 1, 1);
-  uav_barrier(cmd, (*gp_buf)->resource.Get());
+  cmd->SetComputeRootUnorderedAccessView(kRootUav1, impl->grad_accum_0.gpu_va());
+  cmd->Dispatch(dispatch_groups_1d_block(mesh.num_triangles, 256u), 1, 1);
+
+  if (auto ok = impl->record_resolve_grad_i64(
+          **gp_buf, **gp_buf, static_cast<uint32_t>(mesh.num_vertices * 3ULL), 0u);
+      !ok)
+    return ok;
 
   return end_gpu_op(ctx);
 }

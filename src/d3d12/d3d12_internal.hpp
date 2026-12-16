@@ -88,6 +88,7 @@ enum class ShaderId : std::size_t
   TriNormalsBwd,
   NormalRegFwdBwd,
   NormalRegGatherBwd,
+  ResolveGradI64,
   UniformAdamReduce,
   UniformAdamStepState,
   UniformAdamApply,
@@ -603,6 +604,9 @@ struct Context::Impl
   detail::ComPtr<ID3D12RootSignature> root_sig;
   std::array<detail::ComPtr<ID3D12PipelineState>, static_cast<std::size_t>(detail::ShaderId::Count)> psos;
   detail::ScratchPool scratch;
+  detail::GpuBuffer grad_accum_0;
+  detail::GpuBuffer grad_accum_1;
+  bool grad_accum_dirty = false;
   std::shared_ptr<void> elastic_workspace;
 
   ~Impl()
@@ -639,6 +643,7 @@ struct Context::Impl
     hr = queue->Signal(fence.Get(), fence_value);
     if (FAILED(hr))
     {
+      grad_accum_dirty = true;
       const HRESULT removed = device->GetDeviceRemovedReason();
       if (removed != S_OK)
         return std::unexpected(detail::make_hr_error("CommandQueue::Signal failed (device removed / TDR)", removed));
@@ -648,6 +653,7 @@ struct Context::Impl
     const UINT64 initial_completed = fence->GetCompletedValue();
     if (initial_completed == UINT64_MAX)
     {
+      grad_accum_dirty = true;
       const HRESULT removed = device->GetDeviceRemovedReason();
       return std::unexpected(detail::make_hr_error("D3D12 device removed before fence completion (possible TDR)", removed));
     }
@@ -656,10 +662,14 @@ struct Context::Impl
     {
       hr = fence->SetEventOnCompletion(fence_value, fence_event);
       if (FAILED(hr))
+      {
+        grad_accum_dirty = true;
         return std::unexpected(detail::make_hr_error("Fence::SetEventOnCompletion failed", hr));
+      }
       WaitForSingleObject(fence_event, INFINITE);
       if (fence->GetCompletedValue() == UINT64_MAX)
       {
+        grad_accum_dirty = true;
         const HRESULT removed = device->GetDeviceRemovedReason();
         return std::unexpected(detail::make_hr_error("D3D12 device removed during GPU execution (possible TDR)", removed));
       }
@@ -667,7 +677,10 @@ struct Context::Impl
 
     const HRESULT removed = device->GetDeviceRemovedReason();
     if (FAILED(removed))
+    {
+      grad_accum_dirty = true;
       return std::unexpected(detail::make_hr_error("D3D12 device removed after execution", removed));
+    }
 
     return {};
   }
@@ -705,6 +718,7 @@ struct Context::Impl
       cmd_list->Close();
       in_batch = false;
       batch_work_units = 0;
+      grad_accum_dirty = true;
     }
   }
 
@@ -795,6 +809,96 @@ struct Context::Impl
       float bg_depth)
   {
     return fill_u32_mode(dst, num_pixels * 4ULL, 0u, std::bit_cast<uint32_t>(bg_depth), 2u);
+  }
+
+  [[nodiscard]] Result<void> prepare_grad_accum(UINT64 count0, UINT64 count1)
+  {
+    auto ensure_slot = [&](detail::GpuBuffer &buf, UINT64 count) -> Result<void>
+    {
+      const UINT64 needed = (count == 0ULL) ? 16ULL : (count * 2ULL * sizeof(int64_t));
+      bool need_zero = grad_accum_dirty;
+      if (!buf.resource || buf.size_bytes < needed)
+      {
+        const UINT64 alloc_sz = detail::ScratchPool::grow_size(needed);
+        auto nb = detail::create_default_uav_buffer(device.Get(), alloc_sz);
+        if (!nb)
+          return std::unexpected(nb.error());
+        if (buf.resource)
+          scratch.retired_buffers.push_back(std::move(buf));
+        buf = std::move(*nb);
+        need_zero = true;
+      }
+      if (need_zero)
+      {
+        if (auto ok = fill_u32(buf, buf.size_bytes / 4ULL, 0u); !ok)
+          return ok;
+      }
+      else
+      {
+        detail::transition_uav(cmd_list.Get(), buf);
+      }
+      return {};
+    };
+
+    if (auto ok = ensure_slot(grad_accum_0, count0); !ok)
+      return ok;
+    if (auto ok = ensure_slot(grad_accum_1, count1); !ok)
+      return ok;
+    grad_accum_dirty = true;
+    return {};
+  }
+
+  [[nodiscard]] Result<void> record_resolve_grad_i64(
+      D3D12_GPU_VIRTUAL_ADDRESS cb_va,
+      detail::GpuBuffer &dst0,
+      detail::GpuBuffer &dst1,
+      uint32_t count0,
+      uint32_t count1)
+  {
+    if (count0 == 0u && count1 == 0u)
+    {
+      grad_accum_dirty = false;
+      return {};
+    }
+    auto *cmd = cmd_list.Get();
+    detail::uav_barrier(cmd, nullptr);
+    detail::transition_uav(cmd, dst0);
+    if (&dst1 != &dst0)
+      detail::transition_uav(cmd, dst1);
+    cmd->SetPipelineState(pso(detail::ShaderId::ResolveGradI64));
+    cmd->SetComputeRootConstantBufferView(detail::kRootCbv0, cb_va);
+    cmd->SetComputeRootUnorderedAccessView(detail::kRootUav0, dst0.gpu_va());
+    cmd->SetComputeRootUnorderedAccessView(detail::kRootUav1, dst1.gpu_va());
+    cmd->SetComputeRootUnorderedAccessView(detail::kRootUav2, grad_accum_0.gpu_va());
+    cmd->SetComputeRootUnorderedAccessView(detail::kRootUav3, grad_accum_1.gpu_va());
+    cmd->Dispatch(detail::dispatch_groups_1d(std::max<std::size_t>(count0, count1)), 1, 1);
+    detail::uav_barrier(cmd, nullptr);
+    grad_accum_dirty = false;
+    return {};
+  }
+
+  [[nodiscard]] Result<void> record_resolve_grad_i64(
+      detail::GpuBuffer &dst0,
+      detail::GpuBuffer &dst1,
+      uint32_t count0,
+      uint32_t count1)
+  {
+    if (count0 == 0u && count1 == 0u)
+    {
+      grad_accum_dirty = false;
+      return {};
+    }
+    struct ResolveCb
+    {
+      uint32_t count0;
+      uint32_t count1;
+      uint32_t pad[2];
+    };
+    const ResolveCb cb_data{count0, count1, {0u, 0u}};
+    auto *cb = scratch.acquire_cbv(device.Get(), &cb_data, sizeof(cb_data));
+    if (cb == nullptr)
+      return std::unexpected(Error{ErrorCode::DeviceError, "Failed to acquire ResolveGradI64 constant buffer"});
+    return record_resolve_grad_i64(cb->gpu_va(), dst0, dst1, count0, count1);
   }
 
   [[nodiscard]] ID3D12PipelineState *pso(detail::ShaderId id) const noexcept
@@ -996,6 +1100,14 @@ struct alignas(16) ExtractGeomChannelCb
   uint32_t pad[3];
 };
 static_assert(sizeof(ExtractGeomChannelCb) == 32);
+
+struct alignas(16) ResolveGradI64Cb
+{
+  uint32_t count0;
+  uint32_t count1;
+  uint32_t pad[2];
+};
+static_assert(sizeof(ResolveGradI64Cb) == 16);
 
 struct alignas(16) ProjectVertsGeneralCb
 {
