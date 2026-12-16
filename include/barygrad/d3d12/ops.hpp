@@ -545,6 +545,20 @@ namespace barygrad::d3d12
         float foreground_value = 1.0f,
         float background_value = 0.0f);
 
+    /// @brief GPU 常駐ジオメトリバッファから再ラスタライズなしでスカラー深度バッファを抽出する。
+    [[nodiscard]] Result<void> extract_depth_gpu(
+        Context &ctx,
+        Resolution res,
+        const DeviceBuffer &geom,
+        DeviceBuffer &out_depth);
+
+    /// @brief GPU 常駐ジオメトリバッファから再ラスタライズなしで 1 始まり三角形 ID バッファを抽出する。
+    [[nodiscard]] Result<void> extract_tri_id_gpu(
+        Context &ctx,
+        Resolution res,
+        const DeviceBuffer &geom,
+        DeviceBuffer &out_tri_id);
+
     /// @brief GPU 常駐バッファ上のパラメータを Adam で 1 ステップ更新する。
     [[nodiscard]] Result<void> adam_step_gpu(
         Context &ctx,

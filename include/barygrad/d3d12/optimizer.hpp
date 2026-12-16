@@ -2,14 +2,18 @@
 /// @file optimizer.hpp
 /// @brief 単一 D3D12 コマンドリスト上で N イテレーションのメッシュ最適化を実行する `barygrad::d3d12::Optimizer`。
 /// @details イテレーション間の CPU-GPU 同期や PCIe リードバックを排除し、
-/// 事前投影 -> ラスタライズ -> 融合 AA/Loss -> 融合逆伝播 -> Adam 更新を GPU 内で完結させる。
+/// 事前投影 -> ラスタライズ -> 融合 AA/Loss -> 正則化 -> 勾配フィルタ -> パラメータ更新を GPU 内で完結させる。
 
 #pragma once
 
+#include "barygrad/d3d12/buffer.hpp"
 #include "barygrad/d3d12/context.hpp"
 #include "barygrad/optim.hpp"
 #include "barygrad/types.hpp"
 
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -21,13 +25,117 @@ namespace barygrad::d3d12
     /// @brief D3D12 GPU タイムスタンプクエリで計測した 1 パスあたりの実行時間。
     struct PassTiming
     {
-        std::string name;    ///< コンピュートパス名（例: `"RasterizeGeomInterp"`）。
-        double gpu_ms = 0.0; ///< 1 イテレーションあたりの平均 GPU 実行時間 [ms]。
+        std::string name;         ///< コンピュートパス名（例: `"RasterizeGeomInterp"`）。
+        double gpu_ms = 0.0;      ///< 1 イテレーションあたりの平均 GPU 実行時間 [ms]。
+        double total_gpu_ms = 0.0;///< 計測対象全イテレーションの合計 GPU 実行時間 [ms]。
+        double min_gpu_ms = 0.0;  ///< 最小イテレーション GPU 実行時間 [ms]。
+        double max_gpu_ms = 0.0;  ///< 最大イテレーション GPU 実行時間 [ms]。
     };
 
-    /// @brief GPU 完結型の微分可能レンダリング頂点オプティマイザ（バイアス補正付き Adam）。
-    /// @details 1 回の @ref run 呼び出しで指定回数分の順伝播・損失計算・逆伝播・Adam 頂点更新を
-    /// 単一の D3D12 コマンドリストに記録して実行する。
+    /// @brief 1 イテレーション分の損失項内訳（スカラー値）。
+    struct LossBreakdown
+    {
+        float total = 0.0f;
+        float image = 0.0f;
+        float depth = 0.0f;
+        float silhouette = 0.0f;
+        float laplacian = 0.0f;
+        float normal = 0.0f;
+    };
+
+    /// @brief 指定イテレーションで読み戻された最適化スナップショット。
+    struct IterationSnapshot
+    {
+        int iteration = 0;            ///< 0 始まりのイテレーション番号。
+        float loss = 0.0f;            ///< 当該イテレーションの総損失。
+        Resolution resolution{};      ///< レンダリング解像度。
+        int attr_channels = 0;        ///< 頂点属性チャンネル数。
+        std::size_t num_vertices = 0; ///< メッシュ頂点数。
+        std::vector<float> positions; ///< パラメータ更新後の頂点座標（`3 * num_vertices`）。
+        std::vector<float> depth;     ///< 順伝播深度マップ（`H * W`）。
+        std::vector<float> image;     ///< 順伝播レンダリング画像（`H * W * C`）。
+        std::vector<float> silhouette;///< 順伝播シルエットマップ（`H * W`）。
+    };
+
+    /// @brief 進捗スナップショット受信コールバック（`false` を返すと次イテレーション以降を中断）。
+    using ProgressCallback = std::function<bool(const IterationSnapshot &)>;
+
+    /// @brief `Optimizer::run` の途中経過記録・スナップショット・段階別 GPU 計測オプション。
+    struct RunOptions
+    {
+        float learning_rate = -1.0f;          ///< 学習率（0 以下の場合は設定済み `lr` を使用）。
+        bool record_loss_history = false;     ///< 毎イテレーションの総損失を GPU へ記録して取得する。
+        bool record_loss_breakdown = false;   ///< 毎イテレーションの損失項内訳を記録して取得する。
+        bool measure_stage_timings = false;   ///< 各処理段階の GPU タイムスタンプ計測を有効化する。
+        int snapshot_interval = 0;            ///< スナップショット読み戻し間隔（`> 0` で毎 N 回、`1` で毎回）。
+        bool snapshot_include_last = false;   ///< 最終イテレーションを強制的にスナップショットに含める。
+        std::vector<int> snapshot_iterations{};///< スナップショットを取得する明示的な 0 始まり反復番号群。
+        bool capture_positions = false;       ///< スナップショットに更新後頂点座標を含める。
+        bool capture_depth = false;           ///< スナップショットに深度画像を含める。
+        bool capture_image = false;           ///< スナップショットにカラー属性画像を含める。
+        bool capture_silhouette = false;      ///< スナップショットにシルエット画像を含める。
+    };
+
+    /// @brief `Optimizer::run(num_iterations, options, ...)` の実行結果。
+    struct RunResult
+    {
+        float final_loss = 0.0f;
+        int iterations_completed = 0;
+        double total_gpu_ms = 0.0;
+        std::vector<float> loss_history{};
+        std::vector<LossBreakdown> loss_breakdown_history{};
+        std::vector<IterationSnapshot> snapshots{};
+        std::vector<PassTiming> stage_timings{};
+    };
+
+    /// @brief `Optimizer` の処理パイプライン構成・各段階設定をまとめて表す構造体。
+    struct OptimizerPipelineConfig
+    {
+        bool enable_render_loss = true;
+        bool enable_regularizers = true;
+        bool enable_gradient_filter = true;
+        bool enable_parameter_update = true;
+        AntialiasMode antialias_mode = AntialiasMode::AnalyticalBlend;
+        CompositeLossOptions loss{};
+        LaplacianRegularizerOptions laplacian{0.0f, false};
+        NormalRegularizerOptions normal{0.0f, 1e-12f};
+        ElasticFilterOptions elastic_filter{};
+        OptimizerKind optimizer_kind = OptimizerKind::Adam;
+        AdamOptions adam{};
+        UniformAdamOptions uniform_adam{};
+    };
+
+    /// @brief `Optimizer` が GPU メモリ上に保持するバッファ群への公開参照。
+    struct OptimizerGpuBuffers
+    {
+        DeviceBuffer *positions = nullptr;           ///< 頂点座標（`3 * num_vertices * float`）。
+        const DeviceBuffer *indices = nullptr;       ///< 三角形インデックス（`3 * num_triangles * uint32_t`）。
+        DeviceBuffer *vertex_attributes = nullptr;   ///< 頂点属性（`num_vertices * attr_channels * float`）。
+        DeviceBuffer *position_gradients = nullptr;  ///< 頂点勾配（`3 * num_vertices * uint32_t`, atomic float bits）。
+        const DeviceBuffer *geometry = nullptr;      ///< 順伝播ジオメトリバッファ（`H * W * GeometryPixel`）。
+        const DeviceBuffer *image = nullptr;         ///< 順伝播最終画像バッファ（`H * W * attr_channels * float`）。
+        const DeviceBuffer *silhouette = nullptr;    ///< 順伝播シルエットバッファ（`H * W * float`）。
+        DeviceBuffer *loss_accumulator = nullptr;    ///< 損失アキュムレータ（`[0]=loss_bits, [1]=fg_count`）。
+        Resolution resolution{};
+        int attr_channels = 0;
+        std::size_t num_vertices = 0;
+        std::size_t num_triangles = 0;
+    };
+
+    /// @brief 差し替え可能な `Optimizer` 内の GPU ステージスロット。
+    enum class GpuStageSlot : uint8_t
+    {
+        PostBackward = 0,    ///< 描画逆伝播・正則化の直後、勾配フィルタの直前。
+        GradientFilter = 1,  ///< 勾配前処理フィルタ段階（設定時は組み込み弾性フィルタを置換）。
+        ParameterUpdate = 2, ///< パラメータ更新段階（設定時は組み込み Adam / UniformAdam を置換）。
+    };
+
+    /// @brief GPU コマンドリスト記録中に実行されるステージ差し替えコールバック。
+    using GpuStageCallback = std::function<Result<void>(Context &ctx, OptimizerGpuBuffers &buffers, int iteration)>;
+
+    /// @brief GPU 完結型の微分可能レンダリング頂点オプティマイザ（バイアス補正付き Adam / UniformAdam）。
+    /// @details 1 回の @ref run 呼び出しで指定回数分の順伝播・損失計算・正則化・逆伝播・勾配フィルタ・
+    /// パラメータ更新を単一の D3D12 コマンドリストへ記録して実行する。
     class Optimizer
     {
     public:
@@ -49,6 +157,21 @@ namespace barygrad::d3d12
 
         Optimizer(const Optimizer &) = delete;
         Optimizer &operator=(const Optimizer &) = delete;
+
+        /// @brief パイプライン全体の段階有効フラグ・各段階構成を一括設定する。
+        [[nodiscard]] Result<void> set_pipeline_config(const OptimizerPipelineConfig &config);
+
+        /// @brief 現在のパイプライン構成スナップショットを取得する。
+        [[nodiscard]] OptimizerPipelineConfig pipeline_config() const noexcept;
+
+        /// @brief 指定スロットに GPU ステージ差し替えコールバックを登録する（`ctx` は自動バッチ状態）。
+        void set_gpu_stage_callback(GpuStageSlot slot, GpuStageCallback callback);
+
+        /// @brief 指定スロットの GPU ステージ差し替えコールバックを解除する。
+        void clear_gpu_stage_callback(GpuStageSlot slot) noexcept;
+
+        /// @brief すべての GPU ステージ差し替えコールバックを解除する。
+        void clear_all_gpu_stage_callbacks() noexcept;
 
         /// @brief Adam のハイパーパラメータ（`lr`, `beta1`, `beta2`, `eps`）を設定する。
         /// @param[in] opts Adam ハイパーパラメータ。
@@ -119,6 +242,20 @@ namespace barygrad::d3d12
             std::span<const Viewport> viewports,
             const RasterizeOptions &opts = {});
 
+        /// @brief 既存の正則化前計算やモーメントを保持したまま単一カメラ行列を更新する。
+        [[nodiscard]] Result<void> set_camera(const Mat4 &mvp);
+
+        /// @brief 既存の正則化前計算やモーメントを保持したまま複数カメラ・ビューポートを更新する。
+        [[nodiscard]] Result<void> set_cameras(
+            std::span<const Mat4> mvps,
+            std::span<const Viewport> viewports);
+
+        /// @brief 頂点座標 GPU バッファをホスト配列で上書き更新する。
+        [[nodiscard]] Result<void> write_positions(std::span<const float> positions);
+
+        /// @brief 別の GPU バッファから頂点座標をデバイス間コピーする。
+        [[nodiscard]] Result<void> copy_positions_from_gpu(const DeviceBuffer &src_positions);
+
         /// @brief 教師データとなるターゲット画像を GPU へ転送する。
         /// @param[in] target_image ターゲット画像データ（要素数は `H * W * attr_channels`）。
         /// @return 成功時は空の値、サイズ不一致や転送失敗時は `barygrad::Error`。
@@ -126,26 +263,60 @@ namespace barygrad::d3d12
 
         /// @brief 教師データとなるターゲット深度マップおよび損失重みを設定する。
         /// @param[in] target_depth ターゲット NDC 深度配列（要素数は `H * W`）。
-        /// @param[in] depth_weight 深度 MSE 損失の重み係数（`0.0f` で深度損失を無効化）。
+        /// @param[in] depth_weight 深度損失の重み係数（`0.0f` で深度損失を無効化）。
         /// @return 成功時は空の値、サイズ不一致や転送失敗時は `barygrad::Error`。
         [[nodiscard]] Result<void> set_target_depth(std::span<const float> target_depth, float depth_weight = 1.0f);
 
-        /// @brief 指定イテレーション数だけ GPU 上で Adam 頂点更新を実行する。
+        /// @brief 内部 GPU 常駐バッファ群への公開参照セットを返す。
+        [[nodiscard]] OptimizerGpuBuffers gpu_buffers() noexcept;
+        [[nodiscard]] DeviceBuffer &positions_buffer() noexcept;
+        [[nodiscard]] const DeviceBuffer &positions_buffer() const noexcept;
+        [[nodiscard]] const DeviceBuffer &indices_buffer() const noexcept;
+        [[nodiscard]] DeviceBuffer &attributes_buffer() noexcept;
+        [[nodiscard]] const DeviceBuffer &attributes_buffer() const noexcept;
+        [[nodiscard]] DeviceBuffer &gradients_buffer() noexcept;
+        [[nodiscard]] const DeviceBuffer &gradients_buffer() const noexcept;
+        [[nodiscard]] const DeviceBuffer &geometry_buffer() const noexcept;
+        [[nodiscard]] const DeviceBuffer &image_buffer() const noexcept;
+        [[nodiscard]] const DeviceBuffer &silhouette_buffer() const noexcept;
+
+        /// @brief 指定イテレーション数だけ GPU 上で頂点更新を実行する。
         /// @param[in] num_iterations 実行する反復回数。
-        /// @param[in] learning_rate 学習率（0 以下の場合は @ref AdamOptions::lr を使用）。
+        /// @param[in] learning_rate 学習率（0 以下の場合は設定済み `lr` を使用）。
         /// @return 最終イテレーションの損失値、または失敗時は `barygrad::Error`。
         [[nodiscard]] Result<float> run(int num_iterations, float learning_rate = -1.0f);
 
+        /// @brief 損失履歴・スナップショット・段階別 GPU 計測・進捗コールバック付きで最適化する。
+        [[nodiscard]] Result<RunResult> run(
+            int num_iterations,
+            const RunOptions &options,
+            ProgressCallback on_progress = {});
+
+        /// @brief バインディング・汎用呼び出し向けの明示名オーバーロード。
+        [[nodiscard]] Result<RunResult> run_with_options(
+            int num_iterations,
+            const RunOptions &options = {},
+            ProgressCallback on_progress = {});
+
         /// @brief D3D12 GPU タイムスタンプクエリを用いて各コンピュートパスの実行時間内訳を計測する。
         /// @param[in] num_iterations 計測・平均化する反復回数（1 以上）。
-        /// @param[in] learning_rate 学習率（0 以下の場合は @ref AdamOptions::lr を使用）。
-        /// @return 各パスの平均 GPU 実行時間リスト、または失敗時は `barygrad::Error`。
+        /// @param[in] learning_rate 学習率（0 以下の場合は設定済み `lr` を使用）。
+        /// @return 各パスの平均・合計・最小・最大 GPU 実行時間リスト、または失敗時は `barygrad::Error`。
         [[nodiscard]] Result<std::vector<PassTiming>> profile(int num_iterations = 10, float learning_rate = -1.0f);
 
         /// @brief 最適化後の頂点座標を GPU からホストメモリへ読み戻す。
         /// @param[out] out_positions 読み戻し先スパン（要素数は `3 * num_vertices`）。
         /// @return 成功時は空の値、失敗時は `barygrad::Error`。
         [[nodiscard]] Result<void> read_positions(std::span<float> out_positions) const;
+
+        /// @brief 現在の頂点座標・カメラ設定で描画したスカラー深度マップをホストメモリへ読み戻す。
+        [[nodiscard]] Result<void> read_depth(std::span<float> out_depth) const;
+
+        /// @brief 現在の頂点座標・カメラ設定で描画した属性画像（AA 適用済み）をホストメモリへ読み戻す。
+        [[nodiscard]] Result<void> read_image(std::span<float> out_image) const;
+
+        /// @brief 現在の頂点座標・カメラ設定で描画したシルエットマップをホストメモリへ読み戻す。
+        [[nodiscard]] Result<void> read_silhouette(std::span<float> out_silhouette) const;
 
     private:
         struct Impl;

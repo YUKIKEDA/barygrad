@@ -3047,6 +3047,76 @@ Result<void> extract_silhouette_gpu(
   return end_gpu_op(ctx);
 }
 
+namespace
+{
+
+[[nodiscard]] Result<void> extract_geom_channel_gpu_impl(
+    Context &ctx,
+    Resolution res,
+    const DeviceBuffer &geom,
+    DeviceBuffer &out_buf,
+    uint32_t mode,
+    std::string_view out_name)
+{
+  if (auto ok = require_valid(ctx); !ok)
+    return ok;
+  auto pix_res = ::barygrad::detail::validate_resolution_channels(res, 1);
+  if (!pix_res)
+    return std::unexpected(pix_res.error());
+
+  const std::size_t n_pixels = *pix_res;
+  auto geom_buf = validate_dev_buf(ctx, &geom, n_pixels * sizeof(GeometryPixel), "geom");
+  auto dst_buf = validate_dev_buf(ctx, &out_buf, n_pixels * sizeof(uint32_t), out_name);
+  if (!geom_buf)
+    return std::unexpected(geom_buf.error());
+  if (!dst_buf)
+    return std::unexpected(dst_buf.error());
+
+  if (auto ok = begin_gpu_op(ctx, n_pixels); !ok)
+    return ok;
+
+  auto *impl = ctx.impl();
+  auto *dev = impl->device.Get();
+  auto *cmd = impl->cmd_list.Get();
+
+  ExtractGeomChannelCb cb_data{static_cast<uint32_t>(n_pixels), mode, {0u, 0u}};
+  auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
+  if (!cb)
+    return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate extract_geom_channel CBV"});
+
+  transition(cmd, **geom_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition_uav(cmd, **dst_buf);
+
+  cmd->SetPipelineState(impl->pso(ShaderId::ExtractGeomChannel));
+  cmd->SetComputeRootConstantBufferView(kRootCbv0, cb->gpu_va());
+  cmd->SetComputeRootShaderResourceView(kRootSrv0, (*geom_buf)->gpu_va());
+  cmd->SetComputeRootUnorderedAccessView(kRootUav0, (*dst_buf)->gpu_va());
+  cmd->Dispatch(dispatch_groups_1d(n_pixels), 1, 1);
+  uav_barrier(cmd, (*dst_buf)->resource.Get());
+
+  return end_gpu_op(ctx);
+}
+
+} // namespace
+
+Result<void> extract_depth_gpu(
+    Context &ctx,
+    Resolution res,
+    const DeviceBuffer &geom,
+    DeviceBuffer &out_depth)
+{
+  return extract_geom_channel_gpu_impl(ctx, res, geom, out_depth, 0u, "out_depth");
+}
+
+Result<void> extract_tri_id_gpu(
+    Context &ctx,
+    Resolution res,
+    const DeviceBuffer &geom,
+    DeviceBuffer &out_tri_id)
+{
+  return extract_geom_channel_gpu_impl(ctx, res, geom, out_tri_id, 1u, "out_tri_id");
+}
+
 Result<void> adam_step_gpu(
     Context &ctx,
     DeviceBuffer &params,

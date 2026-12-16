@@ -30,6 +30,7 @@ function(barygrad_compile_shaders TARGET_NAME OUT_HEADER_DIR)
     antialias_loss_fwd
     antialias_bwd
     edgegrad_bwd
+    extract_geom_channel
     extract_silhouette
     texture_fwd
     texture_bwd

@@ -3,11 +3,13 @@
 #ifdef _WIN32
 
 #include "barygrad/cpu/ops.hpp"
+#include "barygrad/d3d12/ops.hpp"
 #include "core/math_internal.hpp"
 #include "core/validation_internal.hpp"
 #include "d3d12/d3d12_internal.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -196,18 +198,6 @@ struct alignas(16) RasterBwdCb
 };
 static_assert(sizeof(RasterBwdCb) == 176);
 
-struct alignas(16) ClipWBwdCb
-{
-  uint32_t num_vertices;
-  uint32_t w_offset;
-  uint32_t pad_w[2];
-  float w_grad_x;
-  float w_grad_y;
-  float w_grad_z;
-  float pad2;
-};
-static_assert(sizeof(ClipWBwdCb) == 32);
-
 struct alignas(16) AntialiasLossFwdCb
 {
   uint32_t res_x;
@@ -217,16 +207,6 @@ struct alignas(16) AntialiasLossFwdCb
   uint32_t num_vertices;
   uint32_t num_triangles;
   uint32_t pad[2];
-};
-
-struct alignas(16) LossMseCb
-{
-  uint32_t res_x;
-  uint32_t res_y;
-  uint32_t num_channels;
-  float depth_weight;
-  uint32_t accumulate_loss;
-  uint32_t pad[3];
 };
 
 struct alignas(16) VertexUpdateCb
@@ -250,13 +230,199 @@ struct alignas(16) ExtractSilCb
 };
 static_assert(sizeof(ExtractSilCb) == 16);
 
-[[nodiscard]] float effective_z_init(const RasterizeOptions &opts) noexcept
+[[nodiscard]] inline GpuBuffer &raw_gpu(DeviceBuffer &buf) noexcept
+{
+  return buf.impl()->gpu;
+}
+
+[[nodiscard]] inline const GpuBuffer &raw_gpu(const DeviceBuffer &buf) noexcept
+{
+  return buf.impl()->gpu;
+}
+
+[[nodiscard]] inline float effective_z_init(const RasterizeOptions &opts) noexcept
 {
   const float default_z = (opts.depth_compare == DepthCompare::Greater)
                               ? -std::numeric_limits<float>::infinity()
                               : std::numeric_limits<float>::infinity();
   return opts.z_buffer_init.value_or(default_z);
 }
+
+inline void copy_to_readback_slice(
+    ID3D12GraphicsCommandList *cmd,
+    GpuBuffer &dst_readback,
+    UINT64 dst_offset,
+    GpuBuffer &src_default,
+    UINT64 src_offset,
+    UINT64 size_bytes)
+{
+  if (size_bytes == 0)
+    return;
+  transition(cmd, src_default, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  cmd->CopyBufferRegion(dst_readback.resource.Get(), dst_offset, src_default.resource.Get(), src_offset, size_bytes);
+}
+
+[[nodiscard]] inline Result<void> readback_copy_slice(
+    const GpuBuffer &readback,
+    UINT64 src_offset,
+    void *dst,
+    UINT64 size_bytes)
+{
+  if (size_bytes == 0)
+    return {};
+  void *mapped = nullptr;
+  D3D12_RANGE range{static_cast<SIZE_T>(src_offset), static_cast<SIZE_T>(src_offset + size_bytes)};
+  const HRESULT hr = readback.resource->Map(0, &range, &mapped);
+  if (FAILED(hr))
+    return std::unexpected(make_hr_error("Readback buffer Map failed", hr));
+  std::memcpy(dst, static_cast<const uint8_t *>(mapped) + src_offset, static_cast<std::size_t>(size_bytes));
+  D3D12_RANGE empty_write{0, 0};
+  readback.resource->Unmap(0, &empty_write);
+  return {};
+}
+
+[[nodiscard]] inline float u32_bits_to_f32(uint32_t bits) noexcept
+{
+  float v = 0.0f;
+  std::memcpy(&v, &bits, sizeof(float));
+  return v;
+}
+
+struct ActivePassPlan
+{
+  bool fast_path = false;
+  bool render_loss = true;
+  bool img_fwd_bwd = false;
+  bool sil_fwd_bwd = false;
+  bool raster_bwd = false;
+  bool laplacian = false;
+  bool normal = false;
+  bool custom_post_bwd = false;
+  bool custom_filter = false;
+  bool elastic_builtin = false;
+  bool custom_update = false;
+  bool builtin_update = false;
+  bool aa_passthrough = false;
+  bool uniform_adam = false;
+  std::vector<std::string> names;
+};
+
+[[nodiscard]] ActivePassPlan build_pass_plan(
+    bool fast_path,
+    bool enable_render_loss,
+    bool use_img_loss,
+    bool use_depth_loss,
+    bool use_sil_loss,
+    bool use_lap,
+    bool use_norm,
+    bool use_elastic,
+    AntialiasMode aa_mode,
+    OptimizerKind opt_kind,
+    const std::array<GpuStageCallback, 3> &stage_cbs,
+    bool enable_regularizers,
+    bool enable_gradient_filter,
+    bool enable_parameter_update,
+    std::size_t num_vertices)
+{
+  ActivePassPlan plan{};
+  plan.fast_path = fast_path;
+  plan.aa_passthrough = (aa_mode == AntialiasMode::EdgeGradPassthrough);
+  plan.uniform_adam = (opt_kind == OptimizerKind::UniformAdam);
+
+  if (fast_path)
+  {
+    plan.render_loss = true;
+    plan.img_fwd_bwd = true;
+    plan.raster_bwd = true;
+    plan.builtin_update = true;
+    plan.names = {
+        "ProjectVertices",
+        "RasterizeDepthIdProj",
+        "RasterizeGeomInterp",
+        "AntialiasLossFwd",
+        "AntialiasInterpRasterBwd",
+        "VertexUpdate",
+    };
+    return plan;
+  }
+
+  plan.render_loss = enable_render_loss;
+  plan.img_fwd_bwd = enable_render_loss && use_img_loss;
+  plan.sil_fwd_bwd = enable_render_loss && use_sil_loss;
+  plan.raster_bwd = enable_render_loss && (use_img_loss || use_depth_loss);
+  plan.laplacian = enable_regularizers && use_lap;
+  plan.normal = enable_regularizers && use_norm;
+  plan.custom_post_bwd = static_cast<bool>(stage_cbs[static_cast<std::size_t>(GpuStageSlot::PostBackward)]);
+  plan.custom_filter = static_cast<bool>(stage_cbs[static_cast<std::size_t>(GpuStageSlot::GradientFilter)]);
+  plan.elastic_builtin = !plan.custom_filter && enable_gradient_filter && use_elastic && (num_vertices > 0);
+  plan.custom_update = static_cast<bool>(stage_cbs[static_cast<std::size_t>(GpuStageSlot::ParameterUpdate)]);
+  plan.builtin_update = !plan.custom_update && enable_parameter_update;
+
+  if (plan.render_loss)
+  {
+    plan.names.push_back("RasterizeDepthId");
+    plan.names.push_back("RasterizeGeom");
+    if (plan.img_fwd_bwd)
+    {
+      plan.names.push_back("InterpolateFwd");
+      plan.names.push_back(plan.aa_passthrough ? "AntialiasPassthroughCopy" : "AntialiasFwd");
+    }
+    if (plan.sil_fwd_bwd)
+      plan.names.push_back("ExtractSilhouette");
+    plan.names.push_back("LossGeneral");
+    if (plan.img_fwd_bwd)
+    {
+      plan.names.push_back(plan.aa_passthrough ? "EdgeGradBwd" : "AntialiasBwd");
+      plan.names.push_back("InterpolateBwd");
+    }
+    if (plan.sil_fwd_bwd)
+      plan.names.push_back(plan.aa_passthrough ? "EdgeGradBwdSil" : "AntialiasBwdSil");
+    if (plan.raster_bwd)
+      plan.names.push_back("RasterizeBwd");
+  }
+  if (plan.laplacian)
+    plan.names.push_back("LaplacianRegularizer");
+  if (plan.normal)
+    plan.names.push_back("NormalRegularizer");
+  if (plan.custom_post_bwd)
+    plan.names.push_back("CustomPostBackward");
+  if (plan.custom_filter)
+    plan.names.push_back("CustomGradientFilter");
+  else if (plan.elastic_builtin)
+    plan.names.push_back("ElasticFilter");
+  if (plan.custom_update)
+    plan.names.push_back("CustomParameterUpdate");
+  else if (plan.builtin_update)
+    plan.names.push_back(plan.uniform_adam ? "UniformAdam" : "VertexUpdate");
+
+  return plan;
+}
+
+class StageCallbackBatchGuard
+{
+public:
+  explicit StageCallbackBatchGuard(Context::Impl *cimpl) noexcept : cimpl_(cimpl)
+  {
+    prev_in_batch_ = cimpl_->in_batch;
+    prev_suppress_ = cimpl_->suppress_batch_tdr_flush;
+    cimpl_->in_batch = true;
+    cimpl_->suppress_batch_tdr_flush = true;
+  }
+
+  ~StageCallbackBatchGuard() noexcept
+  {
+    cimpl_->in_batch = prev_in_batch_;
+    cimpl_->suppress_batch_tdr_flush = prev_suppress_;
+  }
+
+  StageCallbackBatchGuard(const StageCallbackBatchGuard &) = delete;
+  StageCallbackBatchGuard &operator=(const StageCallbackBatchGuard &) = delete;
+
+private:
+  Context::Impl *cimpl_;
+  bool prev_in_batch_ = false;
+  bool prev_suppress_ = false;
+};
 
 } // namespace
 
@@ -272,6 +438,11 @@ struct Optimizer::Impl
   std::vector<Viewport> viewports;
   std::vector<HlslMat4> ndc_to_worlds;
   RasterizeOptions opts{};
+
+  bool enable_render_loss = true;
+  bool enable_regularizers = true;
+  bool enable_gradient_filter = true;
+  bool enable_parameter_update = true;
   AntialiasMode aa_mode = AntialiasMode::AnalyticalBlend;
   CompositeLossOptions loss_opts{};
   LaplacianRegularizerOptions laplacian_opts{0.0f, false};
@@ -280,6 +451,8 @@ struct Optimizer::Impl
   UniformAdamOptions uadam_opts{};
   ElasticFilterOptions elastic_opts{};
   AdamOptions adam_opts{};
+  std::array<GpuStageCallback, 3> stage_callbacks{};
+
   uint64_t adam_step = 0;
   float lap_initial_area = 0.0f;
   bool scene_ready = false;
@@ -288,19 +461,19 @@ struct Optimizer::Impl
   bool target_sil_ready = false;
   bool custom_elastic_radii_ready = false;
 
-  // Persistent GPU buffers (DEFAULT heap)
-  GpuBuffer d_pos;
-  GpuBuffer d_proj; // ProjectedVertex cache (32 bytes/vertex, L2-resident)
-  GpuBuffer d_idx;
-  GpuBuffer d_attr;
+  // Persistent GPU buffers (DEFAULT heap, DeviceBuffer where publicly exposable)
+  DeviceBuffer dev_pos;
+  GpuBuffer d_proj; // ProjectedVertex cache (32 bytes/vertex)
+  DeviceBuffer dev_idx;
+  DeviceBuffer dev_attr;
   GpuBuffer d_depth_id;
-  GpuBuffer d_geom;
-  GpuBuffer d_img;
-  GpuBuffer d_aa;
+  DeviceBuffer dev_geom;
+  DeviceBuffer dev_img;
+  DeviceBuffer dev_aa;
   GpuBuffer d_target_img;
   GpuBuffer d_target_depth;
-  GpuBuffer d_sil_1ch;
-  GpuBuffer d_sil_aa_1ch;
+  DeviceBuffer dev_sil_1ch;
+  DeviceBuffer dev_sil_aa_1ch;
   GpuBuffer d_target_sil;
   GpuBuffer d_dL_d_aa;
   GpuBuffer d_dL_d_img;
@@ -310,7 +483,7 @@ struct Optimizer::Impl
   GpuBuffer d_dL_d_uv;
   GpuBuffer d_dL_d_attr;
   GpuBuffer d_dL_d_clip_w;
-  GpuBuffer d_dL_d_pos;
+  DeviceBuffer dev_dL_d_pos;
   GpuBuffer d_adam_m;
   GpuBuffer d_adam_v;
   GpuBuffer d_uadam_g2;
@@ -323,11 +496,27 @@ struct Optimizer::Impl
   GpuBuffer d_norm_mask;
   GpuBuffer d_elastic_radii;
   GpuBuffer d_dL_d_pos_filtered;
-  GpuBuffer d_loss_accum; // 8 bytes: [0]=loss_f32_bits, [1]=fg_count_u32
+  DeviceBuffer dev_loss_accum; // 8 uint32 words (32 bytes)
+  GpuBuffer d_lap_loss_accum;  // 4 bytes (used when record_loss_breakdown is enabled)
+  GpuBuffer d_norm_loss_accum; // 4 bytes (used when record_loss_breakdown is enabled)
+  DeviceBuffer dev_snap_depth; // H * W * float (used for snapshot / read_depth)
   std::unique_ptr<GpuElasticFilter> elastic_filter;
 
-  [[nodiscard]] bool is_fast_path() const noexcept
+  [[nodiscard]] bool has_any_stage_callback() const noexcept
   {
+    return static_cast<bool>(stage_callbacks[0]) ||
+           static_cast<bool>(stage_callbacks[1]) ||
+           static_cast<bool>(stage_callbacks[2]);
+  }
+
+  [[nodiscard]] bool is_fast_path(const RunOptions *run_opts = nullptr) const noexcept
+  {
+    if (!enable_render_loss || !enable_regularizers || !enable_gradient_filter || !enable_parameter_update)
+      return false;
+    if (has_any_stage_callback())
+      return false;
+    if (run_opts != nullptr && (run_opts->record_loss_breakdown || run_opts->capture_image))
+      return false;
     const bool img_default =
         loss_opts.image.enabled &&
         loss_opts.image.kind == LossKind::L2 &&
@@ -347,9 +536,31 @@ struct Optimizer::Impl
            (opt_kind == OptimizerKind::Adam);
   }
 
-  [[nodiscard]] Result<void> validate_run_config(float learning_rate) const
+  [[nodiscard]] OptimizerGpuBuffers build_gpu_buffers_view() noexcept
   {
-    if (ctx->is_recording_batch())
+    OptimizerGpuBuffers view{};
+    view.positions = &dev_pos;
+    view.indices = &dev_idx;
+    view.vertex_attributes = &dev_attr;
+    view.position_gradients = &dev_dL_d_pos;
+    view.geometry = &dev_geom;
+    view.image = &dev_aa;
+    view.silhouette =
+        (enable_render_loss && loss_opts.silhouette.enabled && loss_opts.silhouette.weight > 0.0f &&
+         aa_mode == AntialiasMode::AnalyticalBlend)
+            ? &dev_sil_aa_1ch
+            : &dev_sil_1ch;
+    view.loss_accumulator = &dev_loss_accum;
+    view.resolution = res;
+    view.attr_channels = attr_channels;
+    view.num_vertices = num_vertices;
+    view.num_triangles = num_triangles;
+    return view;
+  }
+
+  [[nodiscard]] Result<void> validate_run_config(int num_iterations, const RunOptions &run_opts) const
+  {
+    if (ctx->is_recording_batch() || ctx->impl()->suppress_batch_tdr_flush)
       return std::unexpected(Error{ErrorCode::InvalidArgument, "Cannot call Optimizer method during an active batch"});
     if (!scene_ready)
       return std::unexpected(Error{ErrorCode::InvalidArgument, "Call set_scene before Optimizer::run/profile"});
@@ -382,24 +593,36 @@ struct Optimizer::Impl
       if ((num_vertices * 3ULL) % uadam_opts.vector_dim != 0)
         return std::unexpected(Error{ErrorCode::InvalidArgument, "3 * num_vertices must be divisible by vector_dim"});
     }
-    if (loss_opts.image.enabled && loss_opts.image.weight > 0.0f && !target_img_ready)
-      return std::unexpected(Error{ErrorCode::InvalidArgument, "Call set_target_image when image loss is enabled"});
-    if (loss_opts.depth.enabled && loss_opts.depth.weight > 0.0f && !target_depth_ready)
-      return std::unexpected(Error{ErrorCode::InvalidArgument, "Call set_target_depth when depth loss is enabled"});
-    if (loss_opts.silhouette.enabled && loss_opts.silhouette.weight > 0.0f && !target_sil_ready)
-      return std::unexpected(Error{ErrorCode::InvalidArgument, "Call set_target_silhouette when silhouette loss is enabled"});
-    if (!std::isfinite(learning_rate))
+    if (enable_render_loss)
+    {
+      if (loss_opts.image.enabled && loss_opts.image.weight > 0.0f && !target_img_ready)
+        return std::unexpected(Error{ErrorCode::InvalidArgument, "Call set_target_image when image loss is enabled"});
+      if (loss_opts.depth.enabled && loss_opts.depth.weight > 0.0f && !target_depth_ready)
+        return std::unexpected(Error{ErrorCode::InvalidArgument, "Call set_target_depth when depth loss is enabled"});
+      if (loss_opts.silhouette.enabled && loss_opts.silhouette.weight > 0.0f && !target_sil_ready)
+        return std::unexpected(Error{ErrorCode::InvalidArgument, "Call set_target_silhouette when silhouette loss is enabled"});
+    }
+    if (!std::isfinite(run_opts.learning_rate))
       return std::unexpected(Error{ErrorCode::InvalidArgument, "learning_rate must be finite"});
+    if (run_opts.snapshot_interval < 0)
+      return std::unexpected(Error{ErrorCode::InvalidArgument, "snapshot_interval must be >= 0"});
+    for (int it : run_opts.snapshot_iterations)
+    {
+      if (it < 0 || (num_iterations > 0 && it >= num_iterations))
+        return std::unexpected(Error{ErrorCode::InvalidArgument, "snapshot_iterations entry out of range"});
+    }
     return {};
   }
 
-  Result<float> execute_iterations(
+  Result<RunResult> execute_iterations(
       int num_iterations,
-      float learning_rate,
-      ID3D12QueryHeap *ts_heap,
-      GpuBuffer *rb_ts,
-      UINT queries_per_iter = 0)
+      const RunOptions &run_opts,
+      ProgressCallback on_progress)
   {
+    RunResult out{};
+    if (num_iterations <= 0)
+      return out;
+
     auto *cimpl = ctx->impl();
     auto *dev = cimpl->device.Get();
 
@@ -408,27 +631,75 @@ struct Optimizer::Impl
     const UINT gx = div_ceil(w, 8);
     const UINT gy = div_ceil(h, 8);
     const UINT64 n_pixels = res.num_pixels();
+    const UINT64 pos_bytes = static_cast<UINT64>(num_vertices) * 3ULL * sizeof(float);
+    const UINT64 depth_bytes = n_pixels * sizeof(float);
     const UINT64 img_bytes = n_pixels * static_cast<UINT64>(attr_channels) * sizeof(float);
-    const bool fast_path = is_fast_path();
-    const bool covers_full = viewports_cover_canvas(viewports, res);
-    const float effective_lr = (learning_rate > 0.0f)
-                                   ? learning_rate
-                                   : ((opt_kind == OptimizerKind::Adam) ? adam_opts.lr : uadam_opts.lr);
+    const UINT64 sil_bytes = n_pixels * sizeof(float);
 
-    const bool use_img_loss = loss_opts.image.enabled && (loss_opts.image.weight > 0.0f);
-    const bool use_depth_loss = loss_opts.depth.enabled && (loss_opts.depth.weight > 0.0f);
-    const bool use_sil_loss = loss_opts.silhouette.enabled && (loss_opts.silhouette.weight > 0.0f);
-    const bool use_lap = (laplacian_opts.weight > 0.0f);
-    const bool use_norm = (normal_opts.weight > 0.0f);
-    const bool use_elastic = elastic_opts.enabled;
+    const bool fast_path = is_fast_path(&run_opts);
+    const bool covers_full = viewports_cover_canvas(viewports, res);
+    const float effective_lr =
+        (run_opts.learning_rate > 0.0f)
+            ? run_opts.learning_rate
+            : ((opt_kind == OptimizerKind::Adam) ? adam_opts.lr : uadam_opts.lr);
+
+    const bool use_img_loss = enable_render_loss && loss_opts.image.enabled && (loss_opts.image.weight > 0.0f);
+    const bool use_depth_loss = enable_render_loss && loss_opts.depth.enabled && (loss_opts.depth.weight > 0.0f);
+    const bool use_sil_loss = enable_render_loss && loss_opts.silhouette.enabled && (loss_opts.silhouette.weight > 0.0f);
+    const bool use_lap = enable_regularizers && (laplacian_opts.weight > 0.0f);
+    const bool use_norm = enable_regularizers && (normal_opts.weight > 0.0f);
+    const bool has_custom_filter = static_cast<bool>(stage_callbacks[static_cast<std::size_t>(GpuStageSlot::GradientFilter)]);
+    const bool use_elastic = !has_custom_filter && enable_gradient_filter && elastic_opts.enabled;
+    const bool has_custom_update = static_cast<bool>(stage_callbacks[static_cast<std::size_t>(GpuStageSlot::ParameterUpdate)]);
+    const bool clear_grad_each_iter = has_custom_update || !enable_parameter_update;
     const ElasticFilterMethod elastic_method =
         use_elastic
             ? resolve_elastic_gpu_method(elastic_opts, num_vertices, num_vertices)
             : ElasticFilterMethod::BruteForce;
     const bool any_fg_denom =
-        (use_img_loss && loss_opts.image.denominator == LossDenominator::ForegroundPixels) ||
-        (use_depth_loss && loss_opts.depth.denominator == LossDenominator::ForegroundPixels) ||
-        (use_sil_loss && loss_opts.silhouette.denominator == LossDenominator::ForegroundPixels);
+        enable_render_loss &&
+        ((use_img_loss && loss_opts.image.denominator == LossDenominator::ForegroundPixels) ||
+         (use_depth_loss && loss_opts.depth.denominator == LossDenominator::ForegroundPixels) ||
+         (use_sil_loss && loss_opts.silhouette.denominator == LossDenominator::ForegroundPixels));
+
+    const ActivePassPlan pass_plan = build_pass_plan(
+        fast_path, enable_render_loss,
+        use_img_loss, use_depth_loss, use_sil_loss,
+        use_lap, use_norm, use_elastic,
+        aa_mode, opt_kind, stage_callbacks,
+        enable_regularizers, enable_gradient_filter, enable_parameter_update,
+        num_vertices);
+
+    // Build snapshot mask across iterations [0..num_iterations-1]
+    std::vector<uint8_t> snap_mask(static_cast<std::size_t>(num_iterations), 0u);
+    if (run_opts.snapshot_interval > 0)
+    {
+      for (int i = run_opts.snapshot_interval - 1; i < num_iterations; i += run_opts.snapshot_interval)
+        snap_mask[static_cast<std::size_t>(i)] = 1u;
+    }
+    if (run_opts.snapshot_include_last)
+      snap_mask[static_cast<std::size_t>(num_iterations - 1)] = 1u;
+    for (int it : run_opts.snapshot_iterations)
+      snap_mask[static_cast<std::size_t>(it)] = 1u;
+
+    bool any_snapshots = false;
+    for (uint8_t m : snap_mask)
+    {
+      if (m != 0u)
+      {
+        any_snapshots = true;
+        break;
+      }
+    }
+    const bool want_capture_payload =
+        run_opts.capture_positions || run_opts.capture_depth ||
+        run_opts.capture_image || run_opts.capture_silhouette;
+    const bool snap_img_explicit_extract = any_snapshots && run_opts.capture_image && !use_img_loss;
+    const bool snap_sil_explicit_extract = any_snapshots && run_opts.capture_silhouette && !(enable_render_loss && use_sil_loss);
+    const bool snap_depth_explicit = any_snapshots && run_opts.capture_depth;
+    const bool snap_need_extra_raster =
+        any_snapshots && !enable_render_loss &&
+        (run_opts.capture_depth || run_opts.capture_image || run_opts.capture_silhouette);
 
     uint64_t elastic_work = 0ULL;
     if (use_elastic)
@@ -457,16 +728,53 @@ struct Optimizer::Impl
       max_chunk = 1;
     const int chunk_cap = std::min(num_iterations, max_chunk);
 
-    // Pre-allocate CBVs outside the chunk loop
+    // Pre-allocate CBVs & readback buffers
     constexpr UINT64 kCbStride = 256;
     auto cb_upd = create_upload_buffer(dev, nullptr, static_cast<UINT64>(chunk_cap) * kCbStride);
-    auto rb_loss = create_readback_buffer(dev, sizeof(uint32_t));
-    if (!cb_upd || !rb_loss)
+    auto rb_loss_hist = create_readback_buffer(dev, static_cast<UINT64>(chunk_cap) * sizeof(uint32_t));
+    if (!cb_upd || !rb_loss_hist)
       return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer CBVs"});
+
+    GpuBuffer rb_breakdown;
+    constexpr UINT64 kBreakdownStride = 32; // [0]=render_total, [1]=fg, [2]=img, [3]=depth, [4]=sil, [5]=lap, [6]=norm
+    if (run_opts.record_loss_breakdown)
+    {
+      auto r_bd = create_readback_buffer(dev, static_cast<UINT64>(chunk_cap) * kBreakdownStride);
+      if (!r_bd)
+        return std::unexpected(r_bd.error());
+      rb_breakdown = std::move(*r_bd);
+    }
+
+    // Timestamp query heap & readback (chunk-sized to bound memory even for huge iteration counts)
+    ComPtr<ID3D12QueryHeap> ts_heap;
+    GpuBuffer rb_ts;
+    double tick_to_ms = 0.0;
+    const UINT queries_per_iter = pass_plan.names.empty() ? 0u : static_cast<UINT>(pass_plan.names.size() + 1);
+    if (run_opts.measure_stage_timings && queries_per_iter > 0u)
+    {
+      UINT64 freq = 0;
+      HRESULT hr = cimpl->queue->GetTimestampFrequency(&freq);
+      if (FAILED(hr) || freq == 0)
+        return std::unexpected(make_hr_error("GetTimestampFrequency failed", hr));
+      tick_to_ms = 1000.0 / static_cast<double>(freq);
+
+      const UINT heap_queries = queries_per_iter * static_cast<UINT>(chunk_cap);
+      D3D12_QUERY_HEAP_DESC qh_desc{};
+      qh_desc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+      qh_desc.Count = heap_queries;
+      hr = dev->CreateQueryHeap(&qh_desc, IID_PPV_ARGS(&ts_heap));
+      if (FAILED(hr))
+        return std::unexpected(make_hr_error("CreateQueryHeap(TIMESTAMP) failed", hr));
+
+      auto r_ts = create_readback_buffer(dev, static_cast<UINT64>(heap_queries) * sizeof(uint64_t));
+      if (!r_ts)
+        return std::unexpected(r_ts.error());
+      rb_ts = std::move(*r_ts);
+    }
 
     // Fast path CBVs
     GpuBuffer cb_proj, cb_depth_fast, cb_geom_interp, cb_aa_fast, cb_aa_loss_skip, cb_aa_loss_final;
-    // General path CBVs
+    // General path & snapshot helper CBVs
     std::vector<GpuBuffer> cb_depths, cb_depths_p1, cb_geoms, cb_interps, cb_aas, cb_edgegrads, cb_rbwds;
     std::vector<GpuBuffer> cb_sil_aas, cb_sil_edgegrads;
     GpuBuffer cb_ext_sil, cb_fg_cnt, cb_loss_skip, cb_loss_final;
@@ -474,6 +782,16 @@ struct Optimizer::Impl
     GpuBuffer cb_norm_skip, cb_norm_final;
     GpuBuffer cb_el_areas, cb_el_radii, cb_el_filter;
     GpuBuffer cb_uadam;
+    GpuBuffer cb_ext_depth;
+
+    if (snap_depth_explicit)
+    {
+      ExtractGeomChannelCb dcb{static_cast<uint32_t>(n_pixels), 0u, {0u, 0u}};
+      auto r_ed = create_cbv_buffer(dev, &dcb, sizeof(dcb));
+      if (!r_ed)
+        return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate snapshot depth CBV"});
+      cb_ext_depth = std::move(*r_ed);
+    }
 
     if (fast_path)
     {
@@ -538,24 +856,75 @@ struct Optimizer::Impl
       cb_aa_fast = std::move(*r4);
       cb_aa_loss_skip = std::move(*r5);
       cb_aa_loss_final = std::move(*r6);
+
+      if (any_snapshots && run_opts.capture_silhouette)
+      {
+        ExtractSilCb ext_cb{static_cast<uint32_t>(n_pixels), 1.0f, 0.0f, 0u};
+        auto r_es = create_cbv_buffer(dev, &ext_cb, sizeof(ext_cb));
+        if (!r_es)
+          return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate snapshot silhouette CBV"});
+        cb_ext_sil = std::move(*r_es);
+
+        const std::size_t n_cams = mvps.size();
+        cb_sil_aas.resize(n_cams);
+        const uint32_t rflags = encode_raster_flags(opts);
+        for (std::size_t cam = 0; cam < n_cams; ++cam)
+        {
+          InterpAaCb sil_acb{};
+          sil_acb.mvp = to_hlsl_mat4(mvps[cam]);
+          sil_acb.res_x = w;
+          sil_acb.res_y = h;
+          sil_acb.num_channels = 1u;
+          sil_acb.flags = 0u;
+          sil_acb.num_vertices = static_cast<uint32_t>(num_vertices);
+          sil_acb.num_triangles = static_cast<uint32_t>(num_triangles);
+          sil_acb.raster_flags = rflags;
+          sil_acb.w_offset = static_cast<uint32_t>(cam * num_vertices);
+          sil_acb.vp_x = static_cast<uint32_t>(viewports[cam].x);
+          sil_acb.vp_y = static_cast<uint32_t>(viewports[cam].y);
+          sil_acb.vp_w = static_cast<uint32_t>(viewports[cam].width);
+          sil_acb.vp_h = static_cast<uint32_t>(viewports[cam].height);
+          sil_acb.sample_offset_x = opts.sample_offset_x;
+          sil_acb.sample_offset_y = opts.sample_offset_y;
+          auto r_sa = create_cbv_buffer(dev, &sil_acb, sizeof(sil_acb));
+          if (!r_sa)
+            return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate snapshot sil AA CBV"});
+          cb_sil_aas[cam] = std::move(*r_sa);
+        }
+      }
     }
     else
     {
       const uint32_t rflags = encode_raster_flags(opts);
       const float bg_depth = opts.effective_background_depth();
       const std::size_t n_cams = mvps.size();
-      cb_depths.resize(n_cams);
-      if (opts.clip_near_plane)
-        cb_depths_p1.resize(n_cams);
-      cb_geoms.resize(n_cams);
-      cb_interps.resize(n_cams);
-      cb_aas.resize(n_cams);
-      cb_edgegrads.resize(n_cams);
-      cb_rbwds.resize(n_cams);
-      if (use_sil_loss)
+      const bool need_raster_cbs = enable_render_loss || snap_need_extra_raster;
+      const bool need_img_cbs = use_img_loss || snap_img_explicit_extract;
+      const bool need_sil_cbs = use_sil_loss || snap_sil_explicit_extract;
+
+      if (need_raster_cbs)
       {
-        cb_sil_aas.resize(n_cams);
-        cb_sil_edgegrads.resize(n_cams);
+        cb_depths.resize(n_cams);
+        if (opts.clip_near_plane)
+          cb_depths_p1.resize(n_cams);
+        cb_geoms.resize(n_cams);
+      }
+      if (need_img_cbs || need_sil_cbs || use_depth_loss)
+      {
+        if (need_img_cbs)
+        {
+          cb_interps.resize(n_cams);
+          cb_aas.resize(n_cams);
+          cb_edgegrads.resize(n_cams);
+        }
+        if (use_img_loss || use_depth_loss)
+          cb_rbwds.resize(n_cams);
+        if (need_sil_cbs)
+        {
+          cb_sil_aas.resize(n_cams);
+          if (use_sil_loss)
+            cb_sil_edgegrads.resize(n_cams);
+        }
       }
 
       for (std::size_t cam = 0; cam < n_cams; ++cam)
@@ -563,60 +932,64 @@ struct Optimizer::Impl
         const Mat4 &mvp = mvps[cam];
         const Viewport &vp = viewports[cam];
 
-        RasterDepthCb dcb{};
-        dcb.mvp = to_hlsl_mat4(mvp);
-        dcb.ndc_to_world = ndc_to_worlds[cam];
-        dcb.res_x = w;
-        dcb.res_y = h;
-        dcb.num_vertices = static_cast<uint32_t>(num_vertices);
-        dcb.num_triangles = static_cast<uint32_t>(num_triangles);
-        dcb.vp_x = static_cast<uint32_t>(vp.x);
-        dcb.vp_y = static_cast<uint32_t>(vp.y);
-        dcb.vp_w = static_cast<uint32_t>(vp.width);
-        dcb.vp_h = static_cast<uint32_t>(vp.height);
-        dcb.cull_mode = static_cast<uint32_t>(opts.cull_mode);
-        dcb.raster_flags = rflags;
-        dcb.edge_epsilon = opts.edge_epsilon;
-        dcb.min_depth = opts.min_depth;
-        dcb.max_depth = opts.max_depth;
-        dcb.near_w_epsilon = opts.near_w_epsilon;
-        dcb.sample_offset_x = opts.sample_offset_x;
-        dcb.sample_offset_y = opts.sample_offset_y;
-        dcb.m11 = mvp[11];
-        dcb.sub_pass = 0u;
+        if (need_raster_cbs)
+        {
+          RasterDepthCb dcb{};
+          dcb.mvp = to_hlsl_mat4(mvp);
+          dcb.ndc_to_world = ndc_to_worlds[cam];
+          dcb.res_x = w;
+          dcb.res_y = h;
+          dcb.num_vertices = static_cast<uint32_t>(num_vertices);
+          dcb.num_triangles = static_cast<uint32_t>(num_triangles);
+          dcb.vp_x = static_cast<uint32_t>(vp.x);
+          dcb.vp_y = static_cast<uint32_t>(vp.y);
+          dcb.vp_w = static_cast<uint32_t>(vp.width);
+          dcb.vp_h = static_cast<uint32_t>(vp.height);
+          dcb.cull_mode = static_cast<uint32_t>(opts.cull_mode);
+          dcb.raster_flags = rflags;
+          dcb.edge_epsilon = opts.edge_epsilon;
+          dcb.min_depth = opts.min_depth;
+          dcb.max_depth = opts.max_depth;
+          dcb.near_w_epsilon = opts.near_w_epsilon;
+          dcb.sample_offset_x = opts.sample_offset_x;
+          dcb.sample_offset_y = opts.sample_offset_y;
+          dcb.m11 = mvp[11];
+          dcb.sub_pass = 0u;
 
-        RasterGeomCb gcb{};
-        gcb.mvp = to_hlsl_mat4(mvp);
-        gcb.ndc_to_world = ndc_to_worlds[cam];
-        gcb.res_x = w;
-        gcb.res_y = h;
-        gcb.num_vertices = static_cast<uint32_t>(num_vertices);
-        gcb.num_triangles = static_cast<uint32_t>(num_triangles);
-        gcb.vp_x = static_cast<uint32_t>(vp.x);
-        gcb.vp_y = static_cast<uint32_t>(vp.y);
-        gcb.vp_w = static_cast<uint32_t>(vp.width);
-        gcb.vp_h = static_cast<uint32_t>(vp.height);
-        gcb.raster_flags = rflags;
-        gcb.clear_depth = bg_depth;
-        gcb.near_w_epsilon = opts.near_w_epsilon;
-        gcb.m11 = mvp[11];
-        gcb.sample_offset_x = opts.sample_offset_x;
-        gcb.sample_offset_y = opts.sample_offset_y;
-        gcb.edge_epsilon = opts.edge_epsilon;
+          RasterGeomCb gcb{};
+          gcb.mvp = to_hlsl_mat4(mvp);
+          gcb.ndc_to_world = ndc_to_worlds[cam];
+          gcb.res_x = w;
+          gcb.res_y = h;
+          gcb.num_vertices = static_cast<uint32_t>(num_vertices);
+          gcb.num_triangles = static_cast<uint32_t>(num_triangles);
+          gcb.vp_x = static_cast<uint32_t>(vp.x);
+          gcb.vp_y = static_cast<uint32_t>(vp.y);
+          gcb.vp_w = static_cast<uint32_t>(vp.width);
+          gcb.vp_h = static_cast<uint32_t>(vp.height);
+          gcb.raster_flags = rflags;
+          gcb.clear_depth = bg_depth;
+          gcb.near_w_epsilon = opts.near_w_epsilon;
+          gcb.m11 = mvp[11];
+          gcb.sample_offset_x = opts.sample_offset_x;
+          gcb.sample_offset_y = opts.sample_offset_y;
+          gcb.edge_epsilon = opts.edge_epsilon;
 
-        InterpFwdCb icb{};
-        icb.mvp = to_hlsl_mat4(mvp);
-        icb.res_x = w;
-        icb.res_y = h;
-        icb.num_channels = static_cast<uint32_t>(attr_channels);
-        icb.background_value = 0.0f;
-        icb.num_vertices = static_cast<uint32_t>(num_vertices);
-        icb.num_triangles = static_cast<uint32_t>(num_triangles);
-        icb.raster_flags = rflags;
-        icb.vp_x = static_cast<uint32_t>(vp.x);
-        icb.vp_y = static_cast<uint32_t>(vp.y);
-        icb.vp_w = static_cast<uint32_t>(vp.width);
-        icb.vp_h = static_cast<uint32_t>(vp.height);
+          auto r_d = create_cbv_buffer(dev, &dcb, sizeof(dcb));
+          if (opts.clip_near_plane)
+          {
+            dcb.sub_pass = 1u;
+            auto r_d1 = create_cbv_buffer(dev, &dcb, sizeof(dcb));
+            if (!r_d1)
+              return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer per-camera CBVs"});
+            cb_depths_p1[cam] = std::move(*r_d1);
+          }
+          auto r_g = create_cbv_buffer(dev, &gcb, sizeof(gcb));
+          if (!r_d || !r_g)
+            return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer per-camera CBVs"});
+          cb_depths[cam] = std::move(*r_d);
+          cb_geoms[cam] = std::move(*r_g);
+        }
 
         InterpAaCb acb{};
         acb.mvp = to_hlsl_mat4(mvp);
@@ -649,91 +1022,115 @@ struct Optimizer::Impl
         egcb.vp_w = static_cast<uint32_t>(vp.width);
         egcb.vp_h = static_cast<uint32_t>(vp.height);
 
-        RasterBwdCb rcb{};
-        rcb.mvp = to_hlsl_mat4(mvp);
-        rcb.ndc_to_world = ndc_to_worlds[cam];
-        rcb.res_x = w;
-        rcb.res_y = h;
-        rcb.num_vertices = static_cast<uint32_t>(num_vertices);
-        rcb.num_triangles = static_cast<uint32_t>(num_triangles);
-        rcb.vp_x = static_cast<uint32_t>(vp.x);
-        rcb.vp_y = static_cast<uint32_t>(vp.y);
-        rcb.vp_w = static_cast<uint32_t>(vp.width);
-        rcb.vp_h = static_cast<uint32_t>(vp.height);
-        rcb.flags = (use_img_loss ? 1u : 0u) | (use_depth_loss ? 2u : 0u);
-        rcb.raster_flags = rflags;
-        rcb.sample_offset_x = opts.sample_offset_x;
-        rcb.sample_offset_y = opts.sample_offset_y;
-
-        auto r_d = create_cbv_buffer(dev, &dcb, sizeof(dcb));
-        if (opts.clip_near_plane)
+        if (need_img_cbs)
         {
-          dcb.sub_pass = 1u;
-          auto r_d1 = create_cbv_buffer(dev, &dcb, sizeof(dcb));
-          if (!r_d1)
-            return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer per-camera CBVs"});
-          cb_depths_p1[cam] = std::move(*r_d1);
-        }
-        auto r_g = create_cbv_buffer(dev, &gcb, sizeof(gcb));
-        auto r_i = create_cbv_buffer(dev, &icb, sizeof(icb));
-        auto r_a = create_cbv_buffer(dev, &acb, sizeof(acb));
-        auto r_e = create_cbv_buffer(dev, &egcb, sizeof(egcb));
-        auto r_r = create_cbv_buffer(dev, &rcb, sizeof(rcb));
-        if (!r_d || !r_g || !r_i || !r_a || !r_e || !r_r)
-          return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer per-camera CBVs"});
-        cb_depths[cam] = std::move(*r_d);
-        cb_geoms[cam] = std::move(*r_g);
-        cb_interps[cam] = std::move(*r_i);
-        cb_aas[cam] = std::move(*r_a);
-        cb_edgegrads[cam] = std::move(*r_e);
-        cb_rbwds[cam] = std::move(*r_r);
+          InterpFwdCb icb{};
+          icb.mvp = to_hlsl_mat4(mvp);
+          icb.res_x = w;
+          icb.res_y = h;
+          icb.num_channels = static_cast<uint32_t>(attr_channels);
+          icb.background_value = 0.0f;
+          icb.num_vertices = static_cast<uint32_t>(num_vertices);
+          icb.num_triangles = static_cast<uint32_t>(num_triangles);
+          icb.raster_flags = rflags;
+          icb.vp_x = static_cast<uint32_t>(vp.x);
+          icb.vp_y = static_cast<uint32_t>(vp.y);
+          icb.vp_w = static_cast<uint32_t>(vp.width);
+          icb.vp_h = static_cast<uint32_t>(vp.height);
 
-        if (use_sil_loss)
+          auto r_i = create_cbv_buffer(dev, &icb, sizeof(icb));
+          auto r_a = create_cbv_buffer(dev, &acb, sizeof(acb));
+          auto r_e = create_cbv_buffer(dev, &egcb, sizeof(egcb));
+          if (!r_i || !r_a || !r_e)
+            return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer image CBVs"});
+          cb_interps[cam] = std::move(*r_i);
+          cb_aas[cam] = std::move(*r_a);
+          cb_edgegrads[cam] = std::move(*r_e);
+        }
+
+        if (use_img_loss || use_depth_loss)
+        {
+          RasterBwdCb rcb{};
+          rcb.mvp = to_hlsl_mat4(mvp);
+          rcb.ndc_to_world = ndc_to_worlds[cam];
+          rcb.res_x = w;
+          rcb.res_y = h;
+          rcb.num_vertices = static_cast<uint32_t>(num_vertices);
+          rcb.num_triangles = static_cast<uint32_t>(num_triangles);
+          rcb.vp_x = static_cast<uint32_t>(vp.x);
+          rcb.vp_y = static_cast<uint32_t>(vp.y);
+          rcb.vp_w = static_cast<uint32_t>(vp.width);
+          rcb.vp_h = static_cast<uint32_t>(vp.height);
+          rcb.flags = (use_img_loss ? 1u : 0u) | (use_depth_loss ? 2u : 0u);
+          rcb.raster_flags = rflags;
+          rcb.sample_offset_x = opts.sample_offset_x;
+          rcb.sample_offset_y = opts.sample_offset_y;
+          auto r_r = create_cbv_buffer(dev, &rcb, sizeof(rcb));
+          if (!r_r)
+            return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer RasterBwd CBV"});
+          cb_rbwds[cam] = std::move(*r_r);
+        }
+
+        if (need_sil_cbs)
         {
           InterpAaCb sil_acb = acb;
           sil_acb.num_channels = 1u;
-          EdgeGradBwdCb sil_egcb = egcb;
-          sil_egcb.num_channels = 1u;
           auto r_sa = create_cbv_buffer(dev, &sil_acb, sizeof(sil_acb));
-          auto r_se = create_cbv_buffer(dev, &sil_egcb, sizeof(sil_egcb));
-          if (!r_sa || !r_se)
-            return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer silhouette CBVs"});
+          if (!r_sa)
+            return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer silhouette CBV"});
           cb_sil_aas[cam] = std::move(*r_sa);
-          cb_sil_edgegrads[cam] = std::move(*r_se);
+          if (use_sil_loss)
+          {
+            EdgeGradBwdCb sil_egcb = egcb;
+            sil_egcb.num_channels = 1u;
+            auto r_se = create_cbv_buffer(dev, &sil_egcb, sizeof(sil_egcb));
+            if (!r_se)
+              return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer silhouette edge CBV"});
+            cb_sil_edgegrads[cam] = std::move(*r_se);
+          }
         }
       }
 
-      ExtractSilCb ext_cb{static_cast<uint32_t>(n_pixels), 1.0f, 0.0f, 0u};
-      CountForegroundCb fg_cb{static_cast<uint32_t>(n_pixels), {0u, 0u, 0u}};
-      auto r_es = create_cbv_buffer(dev, &ext_cb, sizeof(ext_cb));
-      auto r_fg = create_cbv_buffer(dev, &fg_cb, sizeof(fg_cb));
+      if (need_sil_cbs)
+      {
+        ExtractSilCb ext_cb{static_cast<uint32_t>(n_pixels), 1.0f, 0.0f, 0u};
+        auto r_es = create_cbv_buffer(dev, &ext_cb, sizeof(ext_cb));
+        if (!r_es)
+          return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer ExtractSil CBV"});
+        cb_ext_sil = std::move(*r_es);
+      }
 
-      LossGeneralCb lg_skip{};
-      lg_skip.res_x = w;
-      lg_skip.res_y = h;
-      lg_skip.img_channels = use_img_loss ? static_cast<uint32_t>(attr_channels) : 0u;
-      lg_skip.accumulate_loss = 0u;
-      lg_skip.img_flags = encode_loss_term_flags(loss_opts.image, false);
-      lg_skip.depth_flags = encode_loss_term_flags(loss_opts.depth, false);
-      lg_skip.sil_flags = encode_loss_term_flags(loss_opts.silhouette, false);
-      lg_skip.write_mask =
-          (use_img_loss ? 1u : 0u) |
-          (use_depth_loss ? 2u : 0u) |
-          (use_sil_loss ? 4u : 0u);
-      lg_skip.img_weight = loss_opts.image.weight;
-      lg_skip.depth_weight = loss_opts.depth.weight;
-      lg_skip.sil_weight = loss_opts.silhouette.weight;
-      LossGeneralCb lg_final = lg_skip;
-      lg_final.accumulate_loss = 1u;
+      if (enable_render_loss)
+      {
+        CountForegroundCb fg_cb{static_cast<uint32_t>(n_pixels), {0u, 0u, 0u}};
+        auto r_fg = create_cbv_buffer(dev, &fg_cb, sizeof(fg_cb));
 
-      auto r_ls = create_cbv_buffer(dev, &lg_skip, sizeof(lg_skip));
-      auto r_lf = create_cbv_buffer(dev, &lg_final, sizeof(lg_final));
-      if (!r_es || !r_fg || !r_ls || !r_lf)
-        return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer loss CBVs"});
-      cb_ext_sil = std::move(*r_es);
-      cb_fg_cnt = std::move(*r_fg);
-      cb_loss_skip = std::move(*r_ls);
-      cb_loss_final = std::move(*r_lf);
+        LossGeneralCb lg_skip{};
+        lg_skip.res_x = w;
+        lg_skip.res_y = h;
+        lg_skip.img_channels = use_img_loss ? static_cast<uint32_t>(attr_channels) : 0u;
+        lg_skip.accumulate_loss = 0u;
+        lg_skip.img_flags = encode_loss_term_flags(loss_opts.image, false);
+        lg_skip.depth_flags = encode_loss_term_flags(loss_opts.depth, false);
+        lg_skip.sil_flags = encode_loss_term_flags(loss_opts.silhouette, false);
+        lg_skip.write_mask =
+            (use_img_loss ? 1u : 0u) |
+            (use_depth_loss ? 2u : 0u) |
+            (use_sil_loss ? 4u : 0u);
+        lg_skip.img_weight = loss_opts.image.weight;
+        lg_skip.depth_weight = loss_opts.depth.weight;
+        lg_skip.sil_weight = loss_opts.silhouette.weight;
+        LossGeneralCb lg_final = lg_skip;
+        lg_final.accumulate_loss = run_opts.record_loss_breakdown ? 3u : 1u;
+
+        auto r_ls = create_cbv_buffer(dev, &lg_skip, sizeof(lg_skip));
+        auto r_lf = create_cbv_buffer(dev, &lg_final, sizeof(lg_final));
+        if (!r_fg || !r_ls || !r_lf)
+          return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer loss CBVs"});
+        cb_fg_cnt = std::move(*r_fg);
+        cb_loss_skip = std::move(*r_ls);
+        cb_loss_final = std::move(*r_lf);
+      }
 
       if (use_lap)
       {
@@ -771,6 +1168,7 @@ struct Optimizer::Impl
         cb_norm_skip = std::move(*rns);
         cb_norm_final = std::move(*rnf);
       }
+
       if (use_elastic && num_vertices > 0)
       {
         VertexAreasCb va_cb{static_cast<uint32_t>(num_vertices), static_cast<uint32_t>(num_triangles), {0u, 0u}};
@@ -817,7 +1215,7 @@ struct Optimizer::Impl
       }
     }
 
-    if (opt_kind == OptimizerKind::UniformAdam)
+    if (pass_plan.builtin_update && opt_kind == OptimizerKind::UniformAdam)
     {
       UniformAdamCb ucb{};
       ucb.num_elements = static_cast<uint32_t>((num_vertices * 3ULL) / uadam_opts.vector_dim);
@@ -840,13 +1238,125 @@ struct Optimizer::Impl
     const float bg_depth = opts.effective_background_depth();
     std::vector<uint8_t> upd_cb_blob(static_cast<std::size_t>(chunk_cap) * kCbStride, 0u);
 
-    for (int base_iter = 0; base_iter < num_iterations; base_iter += max_chunk)
-    {
-      const int chunk_len = std::min(max_chunk, num_iterations - base_iter);
-      const UINT64 upd_bytes = static_cast<UINT64>(chunk_len) * kCbStride;
+    if (run_opts.record_loss_history)
+      out.loss_history.reserve(static_cast<std::size_t>(num_iterations));
+    if (run_opts.record_loss_breakdown)
+      out.loss_breakdown_history.reserve(static_cast<std::size_t>(num_iterations));
 
-      if (opt_kind == OptimizerKind::Adam)
+    const std::size_t num_passes = pass_plan.names.size();
+    std::vector<double> timing_sum_ms(num_passes, 0.0);
+    std::vector<double> timing_min_ms(num_passes, std::numeric_limits<double>::infinity());
+    std::vector<double> timing_max_ms(num_passes, 0.0);
+
+    // Chunk-reusable snapshot staging buffers
+    GpuBuffer rb_snap_pos, rb_snap_depth, rb_snap_img, rb_snap_sil;
+    std::size_t rb_snap_pos_cap = 0;
+    std::size_t rb_snap_depth_cap = 0;
+    std::size_t rb_snap_img_cap = 0;
+    std::size_t rb_snap_sil_cap = 0;
+
+    auto ensure_rb_cap = [&](GpuBuffer &rb, std::size_t &cap, std::size_t need_slots, UINT64 elem_bytes) -> Result<void>
+    {
+      if (need_slots == 0 || elem_bytes == 0 || need_slots <= cap)
+        return {};
+      auto r = create_readback_buffer(dev, static_cast<UINT64>(need_slots) * elem_bytes);
+      if (!r)
+        return std::unexpected(r.error());
+      rb = std::move(*r);
+      cap = need_slots;
+      return {};
+    };
+
+    const UINT64 snap_bytes_per_capture =
+        (run_opts.capture_positions ? pos_bytes : 0ULL) +
+        (run_opts.capture_depth ? depth_bytes : 0ULL) +
+        (run_opts.capture_image ? img_bytes : 0ULL) +
+        (run_opts.capture_silhouette ? sil_bytes : 0ULL);
+
+    GpuBuffer &d_pos = raw_gpu(dev_pos);
+    GpuBuffer &d_idx = raw_gpu(dev_idx);
+    GpuBuffer &d_attr = raw_gpu(dev_attr);
+    GpuBuffer &d_geom = raw_gpu(dev_geom);
+    GpuBuffer &d_img = raw_gpu(dev_img);
+    GpuBuffer &d_aa = raw_gpu(dev_aa);
+    GpuBuffer &d_sil_1ch = raw_gpu(dev_sil_1ch);
+    GpuBuffer &d_sil_aa_1ch = raw_gpu(dev_sil_aa_1ch);
+    GpuBuffer &d_dL_d_pos = raw_gpu(dev_dL_d_pos);
+    GpuBuffer &d_loss_accum = raw_gpu(dev_loss_accum);
+    GpuBuffer &d_snap_depth = raw_gpu(dev_snap_depth);
+
+    int base_iter = 0;
+    while (base_iter < num_iterations)
+    {
+      int chunk_len = std::min(max_chunk, num_iterations - base_iter);
+      // When an on_progress callback is supplied, stop at the next snapshot so the callback
+      // runs promptly after that iteration completes on GPU and can request early stopping.
+      if (on_progress && any_snapshots)
       {
+        for (int k = 0; k < chunk_len; ++k)
+        {
+          if (snap_mask[static_cast<std::size_t>(base_iter + k)] != 0u)
+          {
+            chunk_len = k + 1;
+            break;
+          }
+        }
+      }
+      // Also cap staging memory per chunk (~64 MB) if heavy payload captures are active.
+      if (want_capture_payload && snap_bytes_per_capture > 0ULL)
+      {
+        constexpr UINT64 kMaxSnapStagingBytes = 64ULL * 1024ULL * 1024ULL;
+        std::size_t snaps_in_range = 0;
+        UINT64 bytes_accum = 0;
+        for (int k = 0; k < chunk_len; ++k)
+        {
+          if (snap_mask[static_cast<std::size_t>(base_iter + k)] != 0u)
+          {
+            if (snaps_in_range > 0 && (bytes_accum + snap_bytes_per_capture) > kMaxSnapStagingBytes)
+            {
+              chunk_len = k;
+              break;
+            }
+            ++snaps_in_range;
+            bytes_accum += snap_bytes_per_capture;
+          }
+        }
+      }
+
+      std::vector<int> chunk_snap_iters;
+      for (int k = 0; k < chunk_len; ++k)
+      {
+        if (snap_mask[static_cast<std::size_t>(base_iter + k)] != 0u)
+          chunk_snap_iters.push_back(base_iter + k);
+      }
+      const std::size_t chunk_snaps = chunk_snap_iters.size();
+      if (chunk_snaps > 0)
+      {
+        if (run_opts.capture_positions)
+        {
+          if (auto ok = ensure_rb_cap(rb_snap_pos, rb_snap_pos_cap, chunk_snaps, pos_bytes); !ok)
+            return std::unexpected(ok.error());
+        }
+        if (run_opts.capture_depth)
+        {
+          if (auto ok = ensure_rb_cap(rb_snap_depth, rb_snap_depth_cap, chunk_snaps, depth_bytes); !ok)
+            return std::unexpected(ok.error());
+        }
+        if (run_opts.capture_image)
+        {
+          if (auto ok = ensure_rb_cap(rb_snap_img, rb_snap_img_cap, chunk_snaps, img_bytes); !ok)
+            return std::unexpected(ok.error());
+        }
+        if (run_opts.capture_silhouette)
+        {
+          if (auto ok = ensure_rb_cap(rb_snap_sil, rb_snap_sil_cap, chunk_snaps, sil_bytes); !ok)
+            return std::unexpected(ok.error());
+        }
+      }
+
+      if (pass_plan.builtin_update && opt_kind == OptimizerKind::Adam)
+      {
+        const UINT64 upd_bytes = static_cast<UINT64>(chunk_len) * kCbStride;
         for (int local_iter = 0; local_iter < chunk_len; ++local_iter)
         {
           VertexUpdateCb upd{};
@@ -856,7 +1366,7 @@ struct Optimizer::Impl
           upd.eps = adam_opts.eps;
           upd.beta1 = adam_opts.beta1;
           upd.beta2 = adam_opts.beta2;
-          const double t = static_cast<double>(adam_step + static_cast<uint64_t>(base_iter + local_iter) + 1u);
+          const double t = static_cast<double>(adam_step + static_cast<uint64_t>(local_iter) + 1u);
           upd.inv_bc1 = static_cast<float>(1.0 / (1.0 - std::pow(static_cast<double>(upd.beta1), t)));
           upd.inv_bc2 = static_cast<float>(1.0 / (1.0 - std::pow(static_cast<double>(upd.beta2), t)));
           std::memcpy(upd_cb_blob.data() + static_cast<std::size_t>(local_iter) * kCbStride, &upd, sizeof(upd));
@@ -870,19 +1380,23 @@ struct Optimizer::Impl
         return std::unexpected(ok.error());
       auto *cmd = cimpl->cmd_list.Get();
 
-      const UINT chunk_start_q = static_cast<UINT>(base_iter) * queries_per_iter;
-      UINT q_cursor = chunk_start_q;
+      UINT q_cursor = 0u;
       auto mark_ts = [&]()
       {
         if (ts_heap != nullptr)
-          cmd->EndQuery(ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, q_cursor++);
+          cmd->EndQuery(ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, q_cursor++);
       };
 
+      std::size_t snap_cursor = 0;
       for (int local_iter = 0; local_iter < chunk_len; ++local_iter)
       {
         const int global_iter = base_iter + local_iter;
         const bool is_overall_first = (global_iter == 0);
         const bool is_last_iter = (global_iter + 1 == num_iterations);
+        const bool is_snap_iter = (snap_mask[static_cast<std::size_t>(global_iter)] != 0u);
+        const bool need_loss =
+            is_last_iter || is_snap_iter || run_opts.record_loss_history || run_opts.record_loss_breakdown;
+
         if (is_overall_first)
         {
           if (fast_path)
@@ -890,13 +1404,35 @@ struct Optimizer::Impl
             if (auto ok = cimpl->fill_u32(d_depth_id, n_pixels * 2ULL, 0x00000000u, 0xFFFFFFFFu, true); !ok)
               return std::unexpected(ok.error());
           }
+          if (!clear_grad_each_iter)
+          {
+            if (auto ok = cimpl->fill_u32(d_dL_d_pos, num_vertices * 3ULL, 0u); !ok)
+              return std::unexpected(ok.error());
+          }
+        }
+        if (clear_grad_each_iter)
+        {
           if (auto ok = cimpl->fill_u32(d_dL_d_pos, num_vertices * 3ULL, 0u); !ok)
             return std::unexpected(ok.error());
         }
-        if (is_last_iter || (!fast_path && any_fg_denom))
+        if (need_loss || (!fast_path && any_fg_denom))
         {
-          if (auto ok = cimpl->fill_u32(d_loss_accum, 2ULL, 0u); !ok)
+          const UINT64 accum_words = run_opts.record_loss_breakdown ? 8ULL : 2ULL;
+          if (auto ok = cimpl->fill_u32(d_loss_accum, accum_words, 0u); !ok)
             return std::unexpected(ok.error());
+          if (need_loss && run_opts.record_loss_breakdown)
+          {
+            if (use_lap)
+            {
+              if (auto ok = cimpl->fill_u32(d_lap_loss_accum, 1ULL, 0u); !ok)
+                return std::unexpected(ok.error());
+            }
+            if (use_norm)
+            {
+              if (auto ok = cimpl->fill_u32(d_norm_loss_accum, 1ULL, 0u); !ok)
+                return std::unexpected(ok.error());
+            }
+          }
         }
 
         if (fast_path)
@@ -925,7 +1461,7 @@ struct Optimizer::Impl
           cmd->Dispatch(dispatch_groups_1d(num_triangles), 1, 1);
           mark_ts();
 
-          // 3. RasterizeGeomInterp (with in-place self-clearing depth_id_buf)
+          // 3. RasterizeGeomInterp
           uav_barrier(cmd, d_depth_id.resource.Get());
           transition(cmd, d_attr, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
           transition_uav(cmd, d_geom);
@@ -949,7 +1485,7 @@ struct Optimizer::Impl
           transition_uav(cmd, d_loss_accum);
           cmd->SetPipelineState(cimpl->pso(ShaderId::AntialiasLossFwd));
           cmd->SetComputeRootConstantBufferView(
-              kRootCbv0, is_last_iter ? cb_aa_loss_final.gpu_va() : cb_aa_loss_skip.gpu_va());
+              kRootCbv0, need_loss ? cb_aa_loss_final.gpu_va() : cb_aa_loss_skip.gpu_va());
           cmd->SetComputeRootShaderResourceView(kRootSrv0, d_proj.gpu_va());
           cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
           cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom.gpu_va());
@@ -974,209 +1510,248 @@ struct Optimizer::Impl
           cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_dL_d_pos.gpu_va());
           cmd->Dispatch(gx, gy, 1);
           mark_ts();
+
+          // 6. VertexUpdate
+          uav_barrier(cmd, d_dL_d_pos.resource.Get());
+          transition_uav(cmd, d_pos);
+          transition_uav(cmd, d_adam_m);
+          transition_uav(cmd, d_adam_v);
+          cmd->SetPipelineState(cimpl->pso(ShaderId::VertexUpdate));
+          cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_upd->gpu_va() + static_cast<UINT64>(local_iter) * kCbStride);
+          cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_pos.gpu_va());
+          cmd->SetComputeRootUnorderedAccessView(kRootUav1, d_dL_d_pos.gpu_va());
+          cmd->SetComputeRootUnorderedAccessView(kRootUav2, d_adam_m.gpu_va());
+          cmd->SetComputeRootUnorderedAccessView(kRootUav3, d_adam_v.gpu_va());
+          cmd->Dispatch(dispatch_groups_1d(num_vertices * 3), 1, 1);
+          uav_barrier(cmd, d_pos.resource.Get());
+          mark_ts();
         }
         else
         {
-          if (auto ok = cimpl->fill_u32(d_depth_id, n_pixels * 2ULL, 0x00000000u, z_init_enc, true); !ok)
-            return std::unexpected(ok.error());
-          if (!covers_full)
-          {
-            if (auto ok = cimpl->fill_geom_bg(d_geom, n_pixels, bg_depth); !ok)
-              return std::unexpected(ok.error());
-            if (auto ok = cimpl->fill_u32(d_img, n_pixels * static_cast<UINT64>(attr_channels), 0u); !ok)
-              return std::unexpected(ok.error());
-            if (auto ok = cimpl->fill_u32(d_dL_d_uv, n_pixels * 2ULL, 0u); !ok)
-              return std::unexpected(ok.error());
-          }
+          if (!pass_plan.names.empty())
+            mark_ts();
 
-          mark_ts();
-
-          // 1. RasterizeDepthId (all viewports)
-          transition(cmd, d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-          transition(cmd, d_idx, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-          transition_uav(cmd, d_depth_id);
-          cmd->SetPipelineState(cimpl->pso(select_raster_depth_shader(opts)));
-          for (std::size_t cam = 0; cam < mvps.size(); ++cam)
+          if (enable_render_loss)
           {
-            cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_depths[cam].gpu_va());
-            cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
-            cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
-            cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_depth_id.gpu_va());
-            cmd->Dispatch(dispatch_groups_1d(num_triangles), 1, 1);
-            if (opts.clip_near_plane)
+            if (auto ok = cimpl->fill_u32(d_depth_id, n_pixels * 2ULL, 0x00000000u, z_init_enc, true); !ok)
+              return std::unexpected(ok.error());
+            if (!covers_full)
             {
-              cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_depths_p1[cam].gpu_va());
+              if (auto ok = cimpl->fill_geom_bg(d_geom, n_pixels, bg_depth); !ok)
+                return std::unexpected(ok.error());
+              if (auto ok = cimpl->fill_u32(d_img, n_pixels * static_cast<UINT64>(attr_channels), 0u); !ok)
+                return std::unexpected(ok.error());
+              if (auto ok = cimpl->fill_u32(d_dL_d_uv, n_pixels * 2ULL, 0u); !ok)
+                return std::unexpected(ok.error());
+            }
+
+            // 1. RasterizeDepthId
+            transition(cmd, d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            transition(cmd, d_idx, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            transition_uav(cmd, d_depth_id);
+            cmd->SetPipelineState(cimpl->pso(select_raster_depth_shader(opts)));
+            for (std::size_t cam = 0; cam < mvps.size(); ++cam)
+            {
+              cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_depths[cam].gpu_va());
+              cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
+              cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
+              cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_depth_id.gpu_va());
               cmd->Dispatch(dispatch_groups_1d(num_triangles), 1, 1);
+              if (opts.clip_near_plane)
+              {
+                cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_depths_p1[cam].gpu_va());
+                cmd->Dispatch(dispatch_groups_1d(num_triangles), 1, 1);
+              }
             }
-          }
-          mark_ts();
+            mark_ts();
 
-          // 2. RasterizeGeom (all viewports)
-          transition(cmd, d_depth_id, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-          transition_uav(cmd, d_geom);
-          cmd->SetPipelineState(cimpl->pso(select_raster_geom_shader(opts)));
-          for (std::size_t cam = 0; cam < mvps.size(); ++cam)
-          {
-            const Viewport &vp = viewports[cam];
-            cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_geoms[cam].gpu_va());
-            cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
-            cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
-            cmd->SetComputeRootShaderResourceView(kRootSrv2, d_depth_id.gpu_va());
-            cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_geom.gpu_va());
-            cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
-          }
-          mark_ts();
-
-          // 3. InterpolateFwd (all viewports)
-          if (use_img_loss)
-          {
-            transition(cmd, d_geom, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            transition(cmd, d_attr, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            transition_uav(cmd, d_img);
-            cmd->SetPipelineState(cimpl->pso(ShaderId::InterpolateFwd));
+            // 2. RasterizeGeom
+            transition(cmd, d_depth_id, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            transition_uav(cmd, d_geom);
+            cmd->SetPipelineState(cimpl->pso(select_raster_geom_shader(opts)));
             for (std::size_t cam = 0; cam < mvps.size(); ++cam)
             {
               const Viewport &vp = viewports[cam];
-              cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_interps[cam].gpu_va());
+              cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_geoms[cam].gpu_va());
               cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
               cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
-              cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom.gpu_va());
-              cmd->SetComputeRootShaderResourceView(kRootSrv3, d_attr.gpu_va());
-              cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_img.gpu_va());
+              cmd->SetComputeRootShaderResourceView(kRootSrv2, d_depth_id.gpu_va());
+              cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_geom.gpu_va());
               cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
             }
             mark_ts();
 
-            // 4. AntialiasFwd (or passthrough copy for EdgeGradPassthrough)
-            if (aa_mode == AntialiasMode::EdgeGradPassthrough)
+            // 3 & 4. InterpolateFwd + AntialiasFwd
+            if (use_img_loss)
             {
-              copy_default_to_default(cmd, d_aa, d_img, img_bytes);
-            }
-            else
-            {
-              if (!covers_full)
+              transition(cmd, d_geom, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+              transition(cmd, d_attr, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+              transition_uav(cmd, d_img);
+              cmd->SetPipelineState(cimpl->pso(ShaderId::InterpolateFwd));
+              for (std::size_t cam = 0; cam < mvps.size(); ++cam)
+              {
+                const Viewport &vp = viewports[cam];
+                cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_interps[cam].gpu_va());
+                cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
+                cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
+                cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom.gpu_va());
+                cmd->SetComputeRootShaderResourceView(kRootSrv3, d_attr.gpu_va());
+                cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_img.gpu_va());
+                cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
+              }
+              mark_ts();
+
+              if (aa_mode == AntialiasMode::EdgeGradPassthrough)
+              {
                 copy_default_to_default(cmd, d_aa, d_img, img_bytes);
-              transition(cmd, d_img, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-              transition_uav(cmd, d_aa);
-              cmd->SetPipelineState(cimpl->pso(ShaderId::AntialiasFwd));
-              for (std::size_t cam = 0; cam < mvps.size(); ++cam)
-              {
-                const Viewport &vp = viewports[cam];
-                cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_aas[cam].gpu_va());
-                cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
-                cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
-                cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom.gpu_va());
-                cmd->SetComputeRootShaderResourceView(kRootSrv3, d_img.gpu_va());
-                cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_aa.gpu_va());
-                cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
               }
+              else
+              {
+                if (!covers_full)
+                  copy_default_to_default(cmd, d_aa, d_img, img_bytes);
+                transition(cmd, d_img, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                transition_uav(cmd, d_aa);
+                cmd->SetPipelineState(cimpl->pso(ShaderId::AntialiasFwd));
+                for (std::size_t cam = 0; cam < mvps.size(); ++cam)
+                {
+                  const Viewport &vp = viewports[cam];
+                  cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_aas[cam].gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv3, d_img.gpu_va());
+                  cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_aa.gpu_va());
+                  cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
+                }
+              }
+              mark_ts();
             }
-            mark_ts();
-          }
 
-          // 5. ExtractSilhouette (+ optional 1ch AntialiasFwd)
-          if (use_sil_loss)
-          {
-            transition(cmd, d_geom, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            transition_uav(cmd, d_sil_1ch);
-            cmd->SetPipelineState(cimpl->pso(ShaderId::ExtractSilhouette));
-            cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_ext_sil.gpu_va());
-            cmd->SetComputeRootShaderResourceView(kRootSrv0, d_geom.gpu_va());
-            cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_sil_1ch.gpu_va());
-            cmd->Dispatch(dispatch_groups_1d(n_pixels), 1, 1);
-
-            if (aa_mode == AntialiasMode::AnalyticalBlend)
+            // 5. ExtractSilhouette (+ optional 1ch AntialiasFwd)
+            if (use_sil_loss)
             {
-              if (!covers_full)
-                copy_default_to_default(cmd, d_sil_aa_1ch, d_sil_1ch, n_pixels * sizeof(float));
-              transition(cmd, d_sil_1ch, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-              transition_uav(cmd, d_sil_aa_1ch);
-              cmd->SetPipelineState(cimpl->pso(ShaderId::AntialiasFwd));
-              for (std::size_t cam = 0; cam < mvps.size(); ++cam)
-              {
-                const Viewport &vp = viewports[cam];
-                cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_sil_aas[cam].gpu_va());
-                cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
-                cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
-                cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom.gpu_va());
-                cmd->SetComputeRootShaderResourceView(kRootSrv3, d_sil_1ch.gpu_va());
-                cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_sil_aa_1ch.gpu_va());
-                cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
-              }
-            }
-            mark_ts();
-          }
+              transition(cmd, d_geom, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+              transition_uav(cmd, d_sil_1ch);
+              cmd->SetPipelineState(cimpl->pso(ShaderId::ExtractSilhouette));
+              cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_ext_sil.gpu_va());
+              cmd->SetComputeRootShaderResourceView(kRootSrv0, d_geom.gpu_va());
+              cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_sil_1ch.gpu_va());
+              cmd->Dispatch(dispatch_groups_1d(n_pixels), 1, 1);
 
-          // 6. LossGeneral (+ optional CountForeground)
-          if (any_fg_denom)
-          {
+              if (aa_mode == AntialiasMode::AnalyticalBlend)
+              {
+                if (!covers_full)
+                  copy_default_to_default(cmd, d_sil_aa_1ch, d_sil_1ch, sil_bytes);
+                transition(cmd, d_sil_1ch, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                transition_uav(cmd, d_sil_aa_1ch);
+                cmd->SetPipelineState(cimpl->pso(ShaderId::AntialiasFwd));
+                for (std::size_t cam = 0; cam < mvps.size(); ++cam)
+                {
+                  const Viewport &vp = viewports[cam];
+                  cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_sil_aas[cam].gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv3, d_sil_1ch.gpu_va());
+                  cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_sil_aa_1ch.gpu_va());
+                  cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
+                }
+              }
+              mark_ts();
+            }
+
+            // 6. LossGeneral (+ optional CountForeground)
+            if (any_fg_denom)
+            {
+              transition(cmd, d_geom, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+              transition_uav(cmd, d_loss_accum);
+              cmd->SetPipelineState(cimpl->pso(ShaderId::CountForeground));
+              cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_fg_cnt.gpu_va());
+              cmd->SetComputeRootShaderResourceView(kRootSrv0, d_geom.gpu_va());
+              cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_loss_accum.gpu_va());
+              cmd->Dispatch(dispatch_groups_1d(n_pixels), 1, 1);
+              uav_barrier(cmd, d_loss_accum.resource.Get());
+            }
+            GpuBuffer &sil_pred_buf = (aa_mode == AntialiasMode::AnalyticalBlend) ? d_sil_aa_1ch : d_sil_1ch;
+            transition(cmd, d_img, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            transition(cmd, d_aa, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            transition(cmd, d_target_img, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             transition(cmd, d_geom, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            transition(cmd, d_target_depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            transition(cmd, sil_pred_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            transition(cmd, d_target_sil, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            transition_uav(cmd, d_dL_d_aa);
+            transition_uav(cmd, d_dL_d_depth);
+            transition_uav(cmd, d_dL_d_sil);
             transition_uav(cmd, d_loss_accum);
-            cmd->SetPipelineState(cimpl->pso(ShaderId::CountForeground));
-            cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_fg_cnt.gpu_va());
-            cmd->SetComputeRootShaderResourceView(kRootSrv0, d_geom.gpu_va());
-            cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_loss_accum.gpu_va());
-            cmd->Dispatch(dispatch_groups_1d(n_pixels), 1, 1);
-            uav_barrier(cmd, d_loss_accum.resource.Get());
-          }
-          GpuBuffer &sil_pred_buf = (aa_mode == AntialiasMode::AnalyticalBlend) ? d_sil_aa_1ch : d_sil_1ch;
-          transition(cmd, d_img, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-          transition(cmd, d_aa, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-          transition(cmd, d_target_img, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-          transition(cmd, d_geom, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-          transition(cmd, d_target_depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-          transition(cmd, sil_pred_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-          transition(cmd, d_target_sil, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-          transition_uav(cmd, d_dL_d_aa);
-          transition_uav(cmd, d_dL_d_depth);
-          transition_uav(cmd, d_dL_d_sil);
-          transition_uav(cmd, d_loss_accum);
-          cmd->SetPipelineState(cimpl->pso(ShaderId::LossGeneral));
-          cmd->SetComputeRootConstantBufferView(
-              kRootCbv0, is_last_iter ? cb_loss_final.gpu_va() : cb_loss_skip.gpu_va());
-          cmd->SetComputeRootShaderResourceView(kRootSrv0, d_aa.gpu_va());
-          cmd->SetComputeRootShaderResourceView(kRootSrv1, d_target_img.gpu_va());
-          cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom.gpu_va());
-          cmd->SetComputeRootShaderResourceView(kRootSrv3, d_target_depth.gpu_va());
-          cmd->SetComputeRootShaderResourceView(kRootSrv4, sil_pred_buf.gpu_va());
-          cmd->SetComputeRootShaderResourceView(kRootSrv5, d_target_sil.gpu_va());
-          cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_dL_d_aa.gpu_va());
-          cmd->SetComputeRootUnorderedAccessView(kRootUav1, d_dL_d_depth.gpu_va());
-          cmd->SetComputeRootUnorderedAccessView(kRootUav2, d_dL_d_sil.gpu_va());
-          cmd->SetComputeRootUnorderedAccessView(kRootUav3, d_loss_accum.gpu_va());
-          cmd->Dispatch(gx, gy, 1);
-          mark_ts();
+            cmd->SetPipelineState(cimpl->pso(ShaderId::LossGeneral));
+            cmd->SetComputeRootConstantBufferView(
+                kRootCbv0, need_loss ? cb_loss_final.gpu_va() : cb_loss_skip.gpu_va());
+            cmd->SetComputeRootShaderResourceView(kRootSrv0, d_aa.gpu_va());
+            cmd->SetComputeRootShaderResourceView(kRootSrv1, d_target_img.gpu_va());
+            cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom.gpu_va());
+            cmd->SetComputeRootShaderResourceView(kRootSrv3, d_target_depth.gpu_va());
+            cmd->SetComputeRootShaderResourceView(kRootSrv4, sil_pred_buf.gpu_va());
+            cmd->SetComputeRootShaderResourceView(kRootSrv5, d_target_sil.gpu_va());
+            cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_dL_d_aa.gpu_va());
+            cmd->SetComputeRootUnorderedAccessView(kRootUav1, d_dL_d_depth.gpu_va());
+            cmd->SetComputeRootUnorderedAccessView(kRootUav2, d_dL_d_sil.gpu_va());
+            cmd->SetComputeRootUnorderedAccessView(kRootUav3, d_loss_accum.gpu_va());
+            cmd->Dispatch(gx, gy, 1);
+            mark_ts();
 
-          // 7. Image backward (AntialiasBwd/EdgeGradBwd + InterpolateBwd)
-          transition_uav(cmd, d_dL_d_pos);
-          if (use_img_loss)
-          {
-            if (aa_mode == AntialiasMode::EdgeGradPassthrough)
+            // 7. Image backward
+            transition_uav(cmd, d_dL_d_pos);
+            if (use_img_loss)
             {
-              copy_default_to_default(cmd, d_dL_d_img, d_dL_d_aa, img_bytes);
-              transition(cmd, d_dL_d_aa, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-              cmd->SetPipelineState(cimpl->pso(ShaderId::EdgeGradBwd));
-              for (std::size_t cam = 0; cam < mvps.size(); ++cam)
+              if (aa_mode == AntialiasMode::EdgeGradPassthrough)
               {
-                const Viewport &vp = viewports[cam];
-                cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_edgegrads[cam].gpu_va());
-                cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
-                cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
-                cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom.gpu_va());
-                cmd->SetComputeRootShaderResourceView(kRootSrv3, d_img.gpu_va());
-                cmd->SetComputeRootShaderResourceView(kRootSrv4, d_dL_d_aa.gpu_va());
-                cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_dL_d_pos.gpu_va());
-                cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
-                uav_barrier(cmd, d_dL_d_pos.resource.Get());
-              }
-            }
-            else
-            {
-              if (!covers_full)
                 copy_default_to_default(cmd, d_dL_d_img, d_dL_d_aa, img_bytes);
-              transition(cmd, d_dL_d_aa, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-              transition_uav(cmd, d_dL_d_img);
-              cmd->SetPipelineState(cimpl->pso(ShaderId::AntialiasBwd));
+                transition(cmd, d_dL_d_aa, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                cmd->SetPipelineState(cimpl->pso(ShaderId::EdgeGradBwd));
+                for (std::size_t cam = 0; cam < mvps.size(); ++cam)
+                {
+                  const Viewport &vp = viewports[cam];
+                  cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_edgegrads[cam].gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv3, d_img.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv4, d_dL_d_aa.gpu_va());
+                  cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_dL_d_pos.gpu_va());
+                  cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
+                  uav_barrier(cmd, d_dL_d_pos.resource.Get());
+                }
+              }
+              else
+              {
+                if (!covers_full)
+                  copy_default_to_default(cmd, d_dL_d_img, d_dL_d_aa, img_bytes);
+                transition(cmd, d_dL_d_aa, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                transition_uav(cmd, d_dL_d_img);
+                cmd->SetPipelineState(cimpl->pso(ShaderId::AntialiasBwd));
+                for (std::size_t cam = 0; cam < mvps.size(); ++cam)
+                {
+                  const Viewport &vp = viewports[cam];
+                  cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_aas[cam].gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv3, d_img.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv4, d_dL_d_aa.gpu_va());
+                  cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_dL_d_img.gpu_va());
+                  cmd->SetComputeRootUnorderedAccessView(kRootUav1, d_dL_d_pos.gpu_va());
+                  cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
+                  uav_barrier(cmd, d_dL_d_pos.resource.Get());
+                }
+              }
+              mark_ts();
+
+              transition(cmd, d_dL_d_img, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+              transition_uav(cmd, d_dL_d_attr);
+              transition_uav(cmd, d_dL_d_uv);
+              transition_uav(cmd, d_dL_d_clip_w);
+              cmd->SetPipelineState(cimpl->pso(ShaderId::InterpolateBwd));
               for (std::size_t cam = 0; cam < mvps.size(); ++cam)
               {
                 const Viewport &vp = viewports[cam];
@@ -1184,123 +1759,103 @@ struct Optimizer::Impl
                 cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
                 cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
                 cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom.gpu_va());
-                cmd->SetComputeRootShaderResourceView(kRootSrv3, d_img.gpu_va());
-                cmd->SetComputeRootShaderResourceView(kRootSrv4, d_dL_d_aa.gpu_va());
-                cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_dL_d_img.gpu_va());
-                cmd->SetComputeRootUnorderedAccessView(kRootUav1, d_dL_d_pos.gpu_va());
+                cmd->SetComputeRootShaderResourceView(kRootSrv3, d_attr.gpu_va());
+                cmd->SetComputeRootShaderResourceView(kRootSrv4, d_dL_d_img.gpu_va());
+                cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_dL_d_attr.gpu_va());
+                cmd->SetComputeRootUnorderedAccessView(kRootUav1, d_dL_d_uv.gpu_va());
+                cmd->SetComputeRootUnorderedAccessView(kRootUav2, d_dL_d_clip_w.gpu_va());
                 cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
-                uav_barrier(cmd, d_dL_d_pos.resource.Get());
               }
+              mark_ts();
             }
-            mark_ts();
 
-            transition(cmd, d_dL_d_img, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            transition_uav(cmd, d_dL_d_attr);
-            transition_uav(cmd, d_dL_d_uv);
-            transition_uav(cmd, d_dL_d_clip_w);
-            cmd->SetPipelineState(cimpl->pso(ShaderId::InterpolateBwd));
-            for (std::size_t cam = 0; cam < mvps.size(); ++cam)
+            // 8. Silhouette backward
+            if (use_sil_loss)
             {
-              const Viewport &vp = viewports[cam];
-              cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_aas[cam].gpu_va());
-              cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
-              cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
-              cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom.gpu_va());
-              cmd->SetComputeRootShaderResourceView(kRootSrv3, d_attr.gpu_va());
-              cmd->SetComputeRootShaderResourceView(kRootSrv4, d_dL_d_img.gpu_va());
-              cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_dL_d_attr.gpu_va());
-              cmd->SetComputeRootUnorderedAccessView(kRootUav1, d_dL_d_uv.gpu_va());
-              cmd->SetComputeRootUnorderedAccessView(kRootUav2, d_dL_d_clip_w.gpu_va());
-              cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
+              transition(cmd, d_sil_1ch, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+              transition(cmd, d_dL_d_sil, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+              if (aa_mode == AntialiasMode::EdgeGradPassthrough)
+              {
+                cmd->SetPipelineState(cimpl->pso(ShaderId::EdgeGradBwd));
+                for (std::size_t cam = 0; cam < mvps.size(); ++cam)
+                {
+                  const Viewport &vp = viewports[cam];
+                  cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_sil_edgegrads[cam].gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv3, d_sil_1ch.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv4, d_dL_d_sil.gpu_va());
+                  cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_dL_d_pos.gpu_va());
+                  cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
+                  uav_barrier(cmd, d_dL_d_pos.resource.Get());
+                }
+              }
+              else
+              {
+                transition_uav(cmd, d_dL_d_sil_img);
+                cmd->SetPipelineState(cimpl->pso(ShaderId::AntialiasBwd));
+                for (std::size_t cam = 0; cam < mvps.size(); ++cam)
+                {
+                  const Viewport &vp = viewports[cam];
+                  cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_sil_aas[cam].gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv3, d_sil_1ch.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv4, d_dL_d_sil.gpu_va());
+                  cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_dL_d_sil_img.gpu_va());
+                  cmd->SetComputeRootUnorderedAccessView(kRootUav1, d_dL_d_pos.gpu_va());
+                  cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
+                  uav_barrier(cmd, d_dL_d_pos.resource.Get());
+                }
+              }
+              mark_ts();
             }
-            mark_ts();
-          }
 
-          // 8. Silhouette backward
-          if (use_sil_loss)
-          {
-            transition(cmd, d_sil_1ch, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            transition(cmd, d_dL_d_sil, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            if (aa_mode == AntialiasMode::EdgeGradPassthrough)
+            // 9. RasterizeBwd
+            if (use_img_loss || use_depth_loss)
             {
-              cmd->SetPipelineState(cimpl->pso(ShaderId::EdgeGradBwd));
+              uav_barrier(cmd, d_dL_d_pos.resource.Get());
+              transition(cmd, d_dL_d_uv, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+              transition(cmd, d_dL_d_depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+              cmd->SetPipelineState(cimpl->pso(ShaderId::RasterizeBwd));
               for (std::size_t cam = 0; cam < mvps.size(); ++cam)
               {
                 const Viewport &vp = viewports[cam];
-                cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_sil_edgegrads[cam].gpu_va());
+                cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_rbwds[cam].gpu_va());
                 cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
                 cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
                 cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom.gpu_va());
-                cmd->SetComputeRootShaderResourceView(kRootSrv3, d_sil_1ch.gpu_va());
-                cmd->SetComputeRootShaderResourceView(kRootSrv4, d_dL_d_sil.gpu_va());
+                cmd->SetComputeRootShaderResourceView(kRootSrv3, d_dL_d_uv.gpu_va());
+                cmd->SetComputeRootShaderResourceView(kRootSrv4, d_dL_d_depth.gpu_va());
                 cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_dL_d_pos.gpu_va());
                 cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
                 uav_barrier(cmd, d_dL_d_pos.resource.Get());
               }
+              mark_ts();
             }
-            else
-            {
-              transition_uav(cmd, d_dL_d_sil_img);
-              cmd->SetPipelineState(cimpl->pso(ShaderId::AntialiasBwd));
-              for (std::size_t cam = 0; cam < mvps.size(); ++cam)
-              {
-                const Viewport &vp = viewports[cam];
-                cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_sil_aas[cam].gpu_va());
-                cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
-                cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
-                cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom.gpu_va());
-                cmd->SetComputeRootShaderResourceView(kRootSrv3, d_sil_1ch.gpu_va());
-                cmd->SetComputeRootShaderResourceView(kRootSrv4, d_dL_d_sil.gpu_va());
-                cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_dL_d_sil_img.gpu_va());
-                cmd->SetComputeRootUnorderedAccessView(kRootUav1, d_dL_d_pos.gpu_va());
-                cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
-                uav_barrier(cmd, d_dL_d_pos.resource.Get());
-              }
-            }
-            mark_ts();
-          }
-
-          // 9. RasterizeBwd
-          if (use_img_loss || use_depth_loss)
-          {
-            uav_barrier(cmd, d_dL_d_pos.resource.Get());
-            transition(cmd, d_dL_d_uv, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            transition(cmd, d_dL_d_depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            cmd->SetPipelineState(cimpl->pso(ShaderId::RasterizeBwd));
-            for (std::size_t cam = 0; cam < mvps.size(); ++cam)
-            {
-              const Viewport &vp = viewports[cam];
-              cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_rbwds[cam].gpu_va());
-              cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
-              cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
-              cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom.gpu_va());
-              cmd->SetComputeRootShaderResourceView(kRootSrv3, d_dL_d_uv.gpu_va());
-              cmd->SetComputeRootShaderResourceView(kRootSrv4, d_dL_d_depth.gpu_va());
-              cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_dL_d_pos.gpu_va());
-              cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
-              uav_barrier(cmd, d_dL_d_pos.resource.Get());
-            }
-            mark_ts();
-          }
+          } // enable_render_loss
 
           // 10. LaplacianRegularizer
-          if (use_lap)
+          if (pass_plan.laplacian)
           {
+            GpuBuffer &lap_accum = run_opts.record_loss_breakdown ? d_lap_loss_accum : d_loss_accum;
             transition(cmd, d_lap_offsets, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             transition(cmd, d_lap_nbrs, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             transition(cmd, d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             transition(cmd, d_lap_init, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             transition_uav(cmd, d_lap_diff);
-            transition_uav(cmd, d_loss_accum);
+            transition_uav(cmd, lap_accum);
             cmd->SetPipelineState(cimpl->pso(ShaderId::LaplacianMul));
             cmd->SetComputeRootConstantBufferView(
-                kRootCbv0, is_last_iter ? cb_lap1_final.gpu_va() : cb_lap1_skip.gpu_va());
+                kRootCbv0, need_loss ? cb_lap1_final.gpu_va() : cb_lap1_skip.gpu_va());
             cmd->SetComputeRootShaderResourceView(kRootSrv0, d_lap_offsets.gpu_va());
             cmd->SetComputeRootShaderResourceView(kRootSrv1, d_lap_nbrs.gpu_va());
             cmd->SetComputeRootShaderResourceView(kRootSrv2, d_pos.gpu_va());
             cmd->SetComputeRootShaderResourceView(kRootSrv3, d_lap_init.gpu_va());
             cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_lap_diff.gpu_va());
-            cmd->SetComputeRootUnorderedAccessView(kRootUav1, d_loss_accum.gpu_va());
+            cmd->SetComputeRootUnorderedAccessView(kRootUav1, lap_accum.gpu_va());
             cmd->Dispatch(dispatch_groups_1d(num_vertices), 1, 1);
 
             transition(cmd, d_lap_diff, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -1311,37 +1866,75 @@ struct Optimizer::Impl
             cmd->SetComputeRootShaderResourceView(kRootSrv2, d_lap_diff.gpu_va());
             cmd->SetComputeRootShaderResourceView(kRootSrv3, d_lap_init.gpu_va());
             cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_dL_d_pos.gpu_va());
-            cmd->SetComputeRootUnorderedAccessView(kRootUav1, d_loss_accum.gpu_va());
+            cmd->SetComputeRootUnorderedAccessView(kRootUav1, lap_accum.gpu_va());
             cmd->Dispatch(dispatch_groups_1d(num_vertices), 1, 1);
             uav_barrier(cmd, d_dL_d_pos.resource.Get());
             mark_ts();
           }
 
           // 11. NormalRegularizer
-          if (use_norm)
+          if (pass_plan.normal)
           {
+            GpuBuffer &norm_accum = run_opts.record_loss_breakdown ? d_norm_loss_accum : d_loss_accum;
             transition(cmd, d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             transition(cmd, d_idx, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             transition(cmd, d_norm_u0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             transition(cmd, d_norm_mask, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             transition_uav(cmd, d_dL_d_pos);
-            transition_uav(cmd, d_loss_accum);
+            transition_uav(cmd, norm_accum);
             cmd->SetPipelineState(cimpl->pso(ShaderId::NormalRegFwdBwd));
             cmd->SetComputeRootConstantBufferView(
-                kRootCbv0, is_last_iter ? cb_norm_final.gpu_va() : cb_norm_skip.gpu_va());
+                kRootCbv0, need_loss ? cb_norm_final.gpu_va() : cb_norm_skip.gpu_va());
             cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
             cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
             cmd->SetComputeRootShaderResourceView(kRootSrv2, d_norm_u0.gpu_va());
             cmd->SetComputeRootShaderResourceView(kRootSrv3, d_norm_mask.gpu_va());
             cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_dL_d_pos.gpu_va());
-            cmd->SetComputeRootUnorderedAccessView(kRootUav1, d_loss_accum.gpu_va());
+            cmd->SetComputeRootUnorderedAccessView(kRootUav1, norm_accum.gpu_va());
             cmd->Dispatch(dispatch_groups_1d(num_triangles), 1, 1);
             uav_barrier(cmd, d_dL_d_pos.resource.Get());
             mark_ts();
           }
 
-          // 12. ElasticFilter
-          if (use_elastic && num_vertices > 0)
+          // Helper for custom GPU stage callbacks
+          auto invoke_stage = [&](GpuStageSlot slot) -> Result<void>
+          {
+            const auto &cb = stage_callbacks[static_cast<std::size_t>(slot)];
+            if (!cb)
+              return {};
+            OptimizerGpuBuffers bufs = build_gpu_buffers_view();
+            StageCallbackBatchGuard guard(cimpl);
+            auto res_cb = cb(*ctx, bufs, global_iter);
+            if (!res_cb)
+              return res_cb;
+            cmd->SetComputeRootSignature(cimpl->root_sig.Get());
+            uav_barrier(cmd, d_dL_d_pos.resource.Get());
+            uav_barrier(cmd, d_pos.resource.Get());
+            return {};
+          };
+
+          // 12. CustomPostBackward
+          if (pass_plan.custom_post_bwd)
+          {
+            if (auto ok = invoke_stage(GpuStageSlot::PostBackward); !ok)
+            {
+              cmd->Close();
+              return std::unexpected(ok.error());
+            }
+            mark_ts();
+          }
+
+          // 13. GradientFilter (Custom or Built-in ElasticFilter)
+          if (pass_plan.custom_filter)
+          {
+            if (auto ok = invoke_stage(GpuStageSlot::GradientFilter); !ok)
+            {
+              cmd->Close();
+              return std::unexpected(ok.error());
+            }
+            mark_ts();
+          }
+          else if (pass_plan.elastic_builtin)
           {
             if (elastic_opts.radius_mode == ElasticRadiusMode::PerVertex && !custom_elastic_radii_ready)
             {
@@ -1391,6 +1984,7 @@ struct Optimizer::Impl
                       0, num_vertices, true, false);
                   !ok)
               {
+                cmd->Close();
                 return std::unexpected(ok.error());
               }
             }
@@ -1399,90 +1993,403 @@ struct Optimizer::Impl
             uav_barrier(cmd, d_dL_d_pos.resource.Get());
             mark_ts();
           }
+
+          // 14. ParameterUpdate (Custom or Built-in Adam / UniformAdam)
+          if (pass_plan.custom_update)
+          {
+            if (auto ok = invoke_stage(GpuStageSlot::ParameterUpdate); !ok)
+            {
+              cmd->Close();
+              return std::unexpected(ok.error());
+            }
+            mark_ts();
+          }
+          else if (pass_plan.builtin_update)
+          {
+            uav_barrier(cmd, d_dL_d_pos.resource.Get());
+            if (opt_kind == OptimizerKind::Adam)
+            {
+              transition_uav(cmd, d_pos);
+              transition_uav(cmd, d_adam_m);
+              transition_uav(cmd, d_adam_v);
+              cmd->SetPipelineState(cimpl->pso(ShaderId::VertexUpdate));
+              cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_upd->gpu_va() + static_cast<UINT64>(local_iter) * kCbStride);
+              cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_pos.gpu_va());
+              cmd->SetComputeRootUnorderedAccessView(kRootUav1, d_dL_d_pos.gpu_va());
+              cmd->SetComputeRootUnorderedAccessView(kRootUav2, d_adam_m.gpu_va());
+              cmd->SetComputeRootUnorderedAccessView(kRootUav3, d_adam_v.gpu_va());
+              cmd->Dispatch(dispatch_groups_1d(num_vertices * 3), 1, 1);
+              uav_barrier(cmd, d_pos.resource.Get());
+            }
+            else
+            {
+              const std::size_t num_elems = (num_vertices * 3ULL) / uadam_opts.vector_dim;
+              transition(cmd, d_dL_d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+              transition(cmd, d_uadam_g2, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+              transition_uav(cmd, d_uadam_state);
+              cmd->SetPipelineState(cimpl->pso(ShaderId::UniformAdamReduce));
+              cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_uadam.gpu_va());
+              cmd->SetComputeRootShaderResourceView(kRootSrv0, d_dL_d_pos.gpu_va());
+              cmd->SetComputeRootShaderResourceView(kRootSrv1, d_uadam_g2.gpu_va());
+              cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_uadam_state.gpu_va());
+              cmd->Dispatch(dispatch_groups_1d(num_elems), 1, 1);
+              uav_barrier(cmd, d_uadam_state.resource.Get());
+
+              cmd->SetPipelineState(cimpl->pso(ShaderId::UniformAdamStepState));
+              cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_uadam.gpu_va());
+              cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_uadam_state.gpu_va());
+              cmd->Dispatch(1, 1, 1);
+              uav_barrier(cmd, d_uadam_state.resource.Get());
+
+              transition(cmd, d_uadam_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+              transition_uav(cmd, d_pos);
+              transition_uav(cmd, d_dL_d_pos);
+              transition_uav(cmd, d_adam_m);
+              transition_uav(cmd, d_uadam_g2);
+              cmd->SetPipelineState(cimpl->pso(ShaderId::UniformAdamApply));
+              cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_uadam.gpu_va());
+              cmd->SetComputeRootShaderResourceView(kRootSrv0, d_uadam_state.gpu_va());
+              cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_pos.gpu_va());
+              cmd->SetComputeRootUnorderedAccessView(kRootUav1, d_dL_d_pos.gpu_va());
+              cmd->SetComputeRootUnorderedAccessView(kRootUav2, d_adam_m.gpu_va());
+              cmd->SetComputeRootUnorderedAccessView(kRootUav3, d_uadam_g2.gpu_va());
+              cmd->Dispatch(dispatch_groups_1d(num_elems), 1, 1);
+              uav_barrier(cmd, d_pos.resource.Get());
+              uav_barrier(cmd, d_dL_d_pos.resource.Get());
+            }
+            mark_ts();
+          }
         }
 
-        // Vertex Update (Adam or UniformAdam)
-        uav_barrier(cmd, d_dL_d_pos.resource.Get());
-        if (opt_kind == OptimizerKind::Adam)
+        // Loss & breakdown readback copies (after all pass timestamps for this iter)
+        if (need_loss)
         {
-          transition_uav(cmd, d_pos);
-          transition_uav(cmd, d_adam_m);
-          transition_uav(cmd, d_adam_v);
-          cmd->SetPipelineState(cimpl->pso(ShaderId::VertexUpdate));
-          cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_upd->gpu_va() + static_cast<UINT64>(local_iter) * kCbStride);
-          cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_pos.gpu_va());
-          cmd->SetComputeRootUnorderedAccessView(kRootUav1, d_dL_d_pos.gpu_va());
-          cmd->SetComputeRootUnorderedAccessView(kRootUav2, d_adam_m.gpu_va());
-          cmd->SetComputeRootUnorderedAccessView(kRootUav3, d_adam_v.gpu_va());
-          cmd->Dispatch(dispatch_groups_1d(num_vertices * 3), 1, 1);
-          uav_barrier(cmd, d_pos.resource.Get());
+          if (run_opts.record_loss_breakdown)
+          {
+            const UINT64 bd_off = static_cast<UINT64>(local_iter) * kBreakdownStride;
+            copy_to_readback_slice(cmd, rb_breakdown, bd_off, d_loss_accum, 0ULL, 20ULL);
+            if (use_lap)
+              copy_to_readback_slice(cmd, rb_breakdown, bd_off + 20ULL, d_lap_loss_accum, 0ULL, sizeof(float));
+            if (use_norm)
+              copy_to_readback_slice(cmd, rb_breakdown, bd_off + 24ULL, d_norm_loss_accum, 0ULL, sizeof(float));
+          }
+          else
+          {
+            copy_to_readback_slice(
+                cmd, *rb_loss_hist, static_cast<UINT64>(local_iter) * sizeof(uint32_t),
+                d_loss_accum, 0ULL, sizeof(uint32_t));
+          }
         }
-        else
+
+        // Snapshot extractions & readback copies (outside timed pass brackets)
+        if (is_snap_iter)
         {
-          const std::size_t num_elems = (num_vertices * 3ULL) / uadam_opts.vector_dim;
-          transition(cmd, d_dL_d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-          transition(cmd, d_uadam_g2, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-          transition_uav(cmd, d_uadam_state);
-          cmd->SetPipelineState(cimpl->pso(ShaderId::UniformAdamReduce));
-          cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_uadam.gpu_va());
-          cmd->SetComputeRootShaderResourceView(kRootSrv0, d_dL_d_pos.gpu_va());
-          cmd->SetComputeRootShaderResourceView(kRootSrv1, d_uadam_g2.gpu_va());
-          cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_uadam_state.gpu_va());
-          cmd->Dispatch(dispatch_groups_1d(num_elems), 1, 1);
-          uav_barrier(cmd, d_uadam_state.resource.Get());
+          const UINT64 s_idx = static_cast<UINT64>(snap_cursor++);
 
-          cmd->SetPipelineState(cimpl->pso(ShaderId::UniformAdamStepState));
-          cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_uadam.gpu_va());
-          cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_uadam_state.gpu_va());
-          cmd->Dispatch(1, 1, 1);
-          uav_barrier(cmd, d_uadam_state.resource.Get());
+          if (snap_need_extra_raster)
+          {
+            if (auto ok = cimpl->fill_u32(d_depth_id, n_pixels * 2ULL, 0x00000000u, z_init_enc, true); !ok)
+              return std::unexpected(ok.error());
+            if (!covers_full)
+            {
+              if (auto ok = cimpl->fill_geom_bg(d_geom, n_pixels, bg_depth); !ok)
+                return std::unexpected(ok.error());
+              if (auto ok = cimpl->fill_u32(d_img, n_pixels * static_cast<UINT64>(attr_channels), 0u); !ok)
+                return std::unexpected(ok.error());
+            }
+            transition(cmd, d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            transition(cmd, d_idx, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            transition_uav(cmd, d_depth_id);
+            cmd->SetPipelineState(cimpl->pso(select_raster_depth_shader(opts)));
+            for (std::size_t cam = 0; cam < mvps.size(); ++cam)
+            {
+              cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_depths[cam].gpu_va());
+              cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
+              cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
+              cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_depth_id.gpu_va());
+              cmd->Dispatch(dispatch_groups_1d(num_triangles), 1, 1);
+              if (opts.clip_near_plane)
+              {
+                cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_depths_p1[cam].gpu_va());
+                cmd->Dispatch(dispatch_groups_1d(num_triangles), 1, 1);
+              }
+            }
+            transition(cmd, d_depth_id, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            transition_uav(cmd, d_geom);
+            cmd->SetPipelineState(cimpl->pso(select_raster_geom_shader(opts)));
+            for (std::size_t cam = 0; cam < mvps.size(); ++cam)
+            {
+              const Viewport &vp = viewports[cam];
+              cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_geoms[cam].gpu_va());
+              cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
+              cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
+              cmd->SetComputeRootShaderResourceView(kRootSrv2, d_depth_id.gpu_va());
+              cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_geom.gpu_va());
+              cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
+            }
+          }
 
-          transition(cmd, d_uadam_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-          transition_uav(cmd, d_pos);
-          transition_uav(cmd, d_dL_d_pos);
-          transition_uav(cmd, d_adam_m);
-          transition_uav(cmd, d_uadam_g2);
-          cmd->SetPipelineState(cimpl->pso(ShaderId::UniformAdamApply));
-          cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_uadam.gpu_va());
-          cmd->SetComputeRootShaderResourceView(kRootSrv0, d_uadam_state.gpu_va());
-          cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_pos.gpu_va());
-          cmd->SetComputeRootUnorderedAccessView(kRootUav1, d_dL_d_pos.gpu_va());
-          cmd->SetComputeRootUnorderedAccessView(kRootUav2, d_adam_m.gpu_va());
-          cmd->SetComputeRootUnorderedAccessView(kRootUav3, d_uadam_g2.gpu_va());
-          cmd->Dispatch(dispatch_groups_1d(num_elems), 1, 1);
-          uav_barrier(cmd, d_pos.resource.Get());
-          uav_barrier(cmd, d_dL_d_pos.resource.Get());
+          if (run_opts.capture_positions)
+          {
+            copy_to_readback_slice(cmd, rb_snap_pos, s_idx * pos_bytes, d_pos, 0ULL, pos_bytes);
+          }
+
+          if (run_opts.capture_depth)
+          {
+            transition(cmd, d_geom, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            transition_uav(cmd, d_snap_depth);
+            cmd->SetPipelineState(cimpl->pso(ShaderId::ExtractGeomChannel));
+            cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_ext_depth.gpu_va());
+            cmd->SetComputeRootShaderResourceView(kRootSrv0, d_geom.gpu_va());
+            cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_snap_depth.gpu_va());
+            cmd->Dispatch(dispatch_groups_1d(n_pixels), 1, 1);
+            uav_barrier(cmd, d_snap_depth.resource.Get());
+            copy_to_readback_slice(cmd, rb_snap_depth, s_idx * depth_bytes, d_snap_depth, 0ULL, depth_bytes);
+          }
+
+          if (run_opts.capture_image)
+          {
+            if (snap_img_explicit_extract)
+            {
+              transition(cmd, d_geom, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+              transition(cmd, d_attr, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+              transition_uav(cmd, d_img);
+              cmd->SetPipelineState(cimpl->pso(ShaderId::InterpolateFwd));
+              for (std::size_t cam = 0; cam < mvps.size(); ++cam)
+              {
+                const Viewport &vp = viewports[cam];
+                cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_interps[cam].gpu_va());
+                cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
+                cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
+                cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom.gpu_va());
+                cmd->SetComputeRootShaderResourceView(kRootSrv3, d_attr.gpu_va());
+                cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_img.gpu_va());
+                cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
+              }
+              if (aa_mode == AntialiasMode::EdgeGradPassthrough)
+              {
+                copy_default_to_default(cmd, d_aa, d_img, img_bytes);
+              }
+              else
+              {
+                if (!covers_full)
+                  copy_default_to_default(cmd, d_aa, d_img, img_bytes);
+                transition(cmd, d_img, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                transition_uav(cmd, d_aa);
+                cmd->SetPipelineState(cimpl->pso(ShaderId::AntialiasFwd));
+                for (std::size_t cam = 0; cam < mvps.size(); ++cam)
+                {
+                  const Viewport &vp = viewports[cam];
+                  cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_aas[cam].gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv3, d_img.gpu_va());
+                  cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_aa.gpu_va());
+                  cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
+                }
+              }
+            }
+            copy_to_readback_slice(cmd, rb_snap_img, s_idx * img_bytes, d_aa, 0ULL, img_bytes);
+          }
+
+          if (run_opts.capture_silhouette)
+          {
+            GpuBuffer *sil_src = nullptr;
+            if (enable_render_loss && use_sil_loss && !fast_path)
+            {
+              sil_src = (aa_mode == AntialiasMode::AnalyticalBlend) ? &d_sil_aa_1ch : &d_sil_1ch;
+            }
+            else
+            {
+              transition(cmd, d_geom, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+              transition_uav(cmd, d_sil_1ch);
+              cmd->SetPipelineState(cimpl->pso(ShaderId::ExtractSilhouette));
+              cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_ext_sil.gpu_va());
+              cmd->SetComputeRootShaderResourceView(kRootSrv0, d_geom.gpu_va());
+              cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_sil_1ch.gpu_va());
+              cmd->Dispatch(dispatch_groups_1d(n_pixels), 1, 1);
+              sil_src = &d_sil_1ch;
+              if (aa_mode == AntialiasMode::AnalyticalBlend)
+              {
+                if (!covers_full)
+                  copy_default_to_default(cmd, d_sil_aa_1ch, d_sil_1ch, sil_bytes);
+                transition(cmd, d_sil_1ch, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                transition_uav(cmd, d_sil_aa_1ch);
+                cmd->SetPipelineState(cimpl->pso(ShaderId::AntialiasFwd));
+                for (std::size_t cam = 0; cam < mvps.size(); ++cam)
+                {
+                  const Viewport &vp = viewports[cam];
+                  cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_sil_aas[cam].gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv3, d_sil_1ch.gpu_va());
+                  cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_sil_aa_1ch.gpu_va());
+                  cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
+                }
+                sil_src = &d_sil_aa_1ch;
+              }
+            }
+            copy_to_readback_slice(cmd, rb_snap_sil, s_idx * sil_bytes, *sil_src, 0ULL, sil_bytes);
+          }
         }
-        mark_ts();
-      }
+      } // local_iter loop
 
-      if (ts_heap != nullptr && rb_ts != nullptr && q_cursor > chunk_start_q)
+      if (ts_heap != nullptr && q_cursor > 0u)
       {
         cmd->ResolveQueryData(
-            ts_heap,
+            ts_heap.Get(),
             D3D12_QUERY_TYPE_TIMESTAMP,
-            chunk_start_q,
-            q_cursor - chunk_start_q,
-            rb_ts->resource.Get(),
-            static_cast<UINT64>(chunk_start_q) * sizeof(uint64_t));
+            0u,
+            q_cursor,
+            rb_ts.resource.Get(),
+            0ULL);
       }
 
-      const bool is_last_chunk = (base_iter + chunk_len >= num_iterations);
-      if (is_last_chunk)
-        copy_to_readback(cmd, *rb_loss, d_loss_accum, sizeof(uint32_t));
       if (auto ok = cimpl->submit_and_wait(); !ok)
         return std::unexpected(ok.error());
+
+      if (pass_plan.builtin_update && opt_kind == OptimizerKind::Adam)
+        adam_step += static_cast<uint64_t>(chunk_len);
+      out.iterations_completed += chunk_len;
+
+      // Read back per-iteration loss & breakdown
+      std::vector<float> chunk_losses(static_cast<std::size_t>(chunk_len), 0.0f);
+      if (run_opts.record_loss_breakdown)
+      {
+        std::vector<uint32_t> raw_bd(static_cast<std::size_t>(chunk_len) * 8ULL, 0u);
+        if (auto ok = readback_copy_slice(rb_breakdown, 0ULL, raw_bd.data(), static_cast<UINT64>(chunk_len) * kBreakdownStride); !ok)
+          return std::unexpected(ok.error());
+        for (int local_iter = 0; local_iter < chunk_len; ++local_iter)
+        {
+          const uint32_t *wptr = raw_bd.data() + static_cast<std::size_t>(local_iter) * 8ULL;
+          LossBreakdown bd{};
+          bd.image = u32_bits_to_f32(wptr[2]);
+          bd.depth = u32_bits_to_f32(wptr[3]);
+          bd.silhouette = u32_bits_to_f32(wptr[4]);
+          bd.laplacian = use_lap ? u32_bits_to_f32(wptr[5]) : 0.0f;
+          bd.normal = use_norm ? u32_bits_to_f32(wptr[6]) : 0.0f;
+          bd.total = u32_bits_to_f32(wptr[0]) + bd.laplacian + bd.normal;
+          chunk_losses[static_cast<std::size_t>(local_iter)] = bd.total;
+          out.loss_breakdown_history.push_back(bd);
+          if (run_opts.record_loss_history)
+            out.loss_history.push_back(bd.total);
+        }
+      }
+      else
+      {
+        const bool any_chunk_loss =
+            run_opts.record_loss_history ||
+            any_snapshots ||
+            (base_iter + chunk_len >= num_iterations);
+        if (any_chunk_loss)
+        {
+          std::vector<uint32_t> raw_l(static_cast<std::size_t>(chunk_len), 0u);
+          if (auto ok = readback_copy_slice(*rb_loss_hist, 0ULL, raw_l.data(), static_cast<UINT64>(chunk_len) * sizeof(uint32_t)); !ok)
+            return std::unexpected(ok.error());
+          for (int local_iter = 0; local_iter < chunk_len; ++local_iter)
+          {
+            chunk_losses[static_cast<std::size_t>(local_iter)] = u32_bits_to_f32(raw_l[static_cast<std::size_t>(local_iter)]);
+            if (run_opts.record_loss_history)
+              out.loss_history.push_back(chunk_losses[static_cast<std::size_t>(local_iter)]);
+          }
+        }
+      }
+      out.final_loss = chunk_losses[static_cast<std::size_t>(chunk_len - 1)];
+
+      // Accumulate chunk timestamp durations
+      if (ts_heap != nullptr && q_cursor > 0u)
+      {
+        std::vector<uint64_t> ticks(q_cursor, 0ULL);
+        if (auto ok = readback_copy_slice(rb_ts, 0ULL, ticks.data(), static_cast<UINT64>(q_cursor) * sizeof(uint64_t)); !ok)
+          return std::unexpected(ok.error());
+        for (int local_iter = 0; local_iter < chunk_len; ++local_iter)
+        {
+          const std::size_t qbase = static_cast<std::size_t>(local_iter) * queries_per_iter;
+          for (std::size_t p = 0; p < num_passes; ++p)
+          {
+            const uint64_t t0 = ticks[qbase + p];
+            const uint64_t t1 = ticks[qbase + p + 1];
+            const double ms = (t1 >= t0) ? static_cast<double>(t1 - t0) * tick_to_ms : 0.0;
+            timing_sum_ms[p] += ms;
+            if (ms < timing_min_ms[p])
+              timing_min_ms[p] = ms;
+            if (ms > timing_max_ms[p])
+              timing_max_ms[p] = ms;
+            out.total_gpu_ms += ms;
+          }
+        }
+      }
+
+      // Build snapshots and invoke on_progress
+      bool stop_early = false;
+      for (std::size_t s = 0; s < chunk_snaps; ++s)
+      {
+        const int g_iter = chunk_snap_iters[s];
+        const int l_iter = g_iter - base_iter;
+
+        IterationSnapshot snap{};
+        snap.iteration = g_iter;
+        snap.loss = chunk_losses[static_cast<std::size_t>(l_iter)];
+        snap.resolution = res;
+        snap.attr_channels = attr_channels;
+        snap.num_vertices = num_vertices;
+
+        if (run_opts.capture_positions)
+        {
+          snap.positions.resize(num_vertices * 3ULL);
+          if (auto ok = readback_copy_slice(rb_snap_pos, static_cast<UINT64>(s) * pos_bytes, snap.positions.data(), pos_bytes); !ok)
+            return std::unexpected(ok.error());
+        }
+        if (run_opts.capture_depth)
+        {
+          snap.depth.resize(static_cast<std::size_t>(n_pixels));
+          if (auto ok = readback_copy_slice(rb_snap_depth, static_cast<UINT64>(s) * depth_bytes, snap.depth.data(), depth_bytes); !ok)
+            return std::unexpected(ok.error());
+        }
+        if (run_opts.capture_image)
+        {
+          snap.image.resize(static_cast<std::size_t>(n_pixels) * static_cast<std::size_t>(attr_channels));
+          if (auto ok = readback_copy_slice(rb_snap_img, static_cast<UINT64>(s) * img_bytes, snap.image.data(), img_bytes); !ok)
+            return std::unexpected(ok.error());
+        }
+        if (run_opts.capture_silhouette)
+        {
+          snap.silhouette.resize(static_cast<std::size_t>(n_pixels));
+          if (auto ok = readback_copy_slice(rb_snap_sil, static_cast<UINT64>(s) * sil_bytes, snap.silhouette.data(), sil_bytes); !ok)
+            return std::unexpected(ok.error());
+        }
+
+        if (on_progress && !on_progress(snap))
+          stop_early = true;
+        out.snapshots.push_back(std::move(snap));
+        if (stop_early)
+          break;
+      }
+
+      base_iter += chunk_len;
+      if (stop_early)
+        break;
+    } // while base_iter < num_iterations
+
+    if (run_opts.measure_stage_timings && out.iterations_completed > 0 && num_passes > 0)
+    {
+      out.stage_timings.reserve(num_passes);
+      const double denom = static_cast<double>(out.iterations_completed);
+      for (std::size_t p = 0; p < num_passes; ++p)
+      {
+        const double min_ms = std::isfinite(timing_min_ms[p]) ? timing_min_ms[p] : 0.0;
+        out.stage_timings.push_back(PassTiming{
+            pass_plan.names[p],
+            timing_sum_ms[p] / denom,
+            timing_sum_ms[p],
+            min_ms,
+            timing_max_ms[p]});
+      }
     }
 
-    if (opt_kind == OptimizerKind::Adam)
-      adam_step += static_cast<uint64_t>(num_iterations);
-
-    uint32_t loss_u32 = 0;
-    if (auto ok = readback_copy(*rb_loss, &loss_u32, sizeof(uint32_t)); !ok)
-      return std::unexpected(ok.error());
-    float final_loss = 0.0f;
-    std::memcpy(&final_loss, &loss_u32, sizeof(float));
-    return final_loss;
+    return out;
   }
 };
 
@@ -1490,6 +2397,87 @@ Optimizer::Optimizer(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl
 Optimizer::~Optimizer() = default;
 Optimizer::Optimizer(Optimizer &&) noexcept = default;
 Optimizer &Optimizer::operator=(Optimizer &&) noexcept = default;
+
+Result<void> Optimizer::set_pipeline_config(const OptimizerPipelineConfig &config)
+{
+  if (auto ok = ::barygrad::detail::validate_antialias_mode(config.antialias_mode); !ok)
+    return ok;
+  if (auto ok = ::barygrad::detail::validate_composite_loss_options(config.loss); !ok)
+    return ok;
+  if (auto ok = ::barygrad::detail::validate_laplacian_options(config.laplacian); !ok)
+    return ok;
+  if (impl_->scene_ready && config.enable_regularizers &&
+      config.laplacian.weight > 0.0f && config.laplacian.normalize_by_initial_area &&
+      impl_->lap_initial_area <= 1e-20f)
+  {
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "Initial mesh surface area is zero for normalize_by_initial_area"});
+  }
+  if (auto ok = ::barygrad::detail::validate_normal_options(config.normal); !ok)
+    return ok;
+  if (config.elastic_filter.enabled)
+  {
+    if (auto ok = ::barygrad::detail::validate_elastic_filter_options(config.elastic_filter); !ok)
+      return ok;
+  }
+  if (auto ok = ::barygrad::detail::validate_optimizer_kind(config.optimizer_kind); !ok)
+    return ok;
+  if (auto ok = ::barygrad::detail::validate_adam_options(config.adam); !ok)
+    return ok;
+  if (auto ok = ::barygrad::detail::validate_uniform_adam_options(config.uniform_adam); !ok)
+    return ok;
+
+  impl_->enable_render_loss = config.enable_render_loss;
+  impl_->enable_regularizers = config.enable_regularizers;
+  impl_->enable_gradient_filter = config.enable_gradient_filter;
+  impl_->enable_parameter_update = config.enable_parameter_update;
+  impl_->aa_mode = config.antialias_mode;
+  impl_->loss_opts = config.loss;
+  impl_->laplacian_opts = config.laplacian;
+  impl_->normal_opts = config.normal;
+  impl_->elastic_opts = config.elastic_filter;
+  impl_->opt_kind = config.optimizer_kind;
+  impl_->adam_opts = config.adam;
+  impl_->uadam_opts = config.uniform_adam;
+  return {};
+}
+
+OptimizerPipelineConfig Optimizer::pipeline_config() const noexcept
+{
+  OptimizerPipelineConfig cfg{};
+  cfg.enable_render_loss = impl_->enable_render_loss;
+  cfg.enable_regularizers = impl_->enable_regularizers;
+  cfg.enable_gradient_filter = impl_->enable_gradient_filter;
+  cfg.enable_parameter_update = impl_->enable_parameter_update;
+  cfg.antialias_mode = impl_->aa_mode;
+  cfg.loss = impl_->loss_opts;
+  cfg.laplacian = impl_->laplacian_opts;
+  cfg.normal = impl_->normal_opts;
+  cfg.elastic_filter = impl_->elastic_opts;
+  cfg.optimizer_kind = impl_->opt_kind;
+  cfg.adam = impl_->adam_opts;
+  cfg.uniform_adam = impl_->uadam_opts;
+  return cfg;
+}
+
+void Optimizer::set_gpu_stage_callback(GpuStageSlot slot, GpuStageCallback callback)
+{
+  const auto idx = static_cast<std::size_t>(slot);
+  if (idx < impl_->stage_callbacks.size())
+    impl_->stage_callbacks[idx] = std::move(callback);
+}
+
+void Optimizer::clear_gpu_stage_callback(GpuStageSlot slot) noexcept
+{
+  const auto idx = static_cast<std::size_t>(slot);
+  if (idx < impl_->stage_callbacks.size())
+    impl_->stage_callbacks[idx] = {};
+}
+
+void Optimizer::clear_all_gpu_stage_callbacks() noexcept
+{
+  for (auto &cb : impl_->stage_callbacks)
+    cb = {};
+}
 
 void Optimizer::set_adam_options(const AdamOptions &opts) noexcept
 {
@@ -1511,7 +2499,7 @@ Result<void> Optimizer::set_target_silhouette(
     float silhouette_weight,
     LossKind kind)
 {
-  if (impl_->ctx->is_recording_batch())
+  if (impl_->ctx->is_recording_batch() || impl_->ctx->impl()->suppress_batch_tdr_flush)
     return std::unexpected(Error{ErrorCode::InvalidArgument, "Cannot call Optimizer::set_target_silhouette during an active batch"});
   if (!std::isfinite(silhouette_weight) || silhouette_weight < 0.0f)
     return std::unexpected(Error{ErrorCode::InvalidArgument, "silhouette_weight must be finite and non-negative"});
@@ -1584,7 +2572,7 @@ void Optimizer::set_elastic_filter_options(const ElasticFilterOptions &opts) noe
 
 Result<void> Optimizer::set_elastic_filter_radii(std::span<const float> vertex_radii)
 {
-  if (impl_->ctx->is_recording_batch())
+  if (impl_->ctx->is_recording_batch() || impl_->ctx->impl()->suppress_batch_tdr_flush)
     return std::unexpected(Error{ErrorCode::InvalidArgument, "Cannot call Optimizer::set_elastic_filter_radii during an active batch"});
   if (!impl_->scene_ready)
     return std::unexpected(Error{ErrorCode::InvalidArgument, "Call set_scene before Optimizer::set_elastic_filter_radii"});
@@ -1594,10 +2582,10 @@ Result<void> Optimizer::set_elastic_filter_radii(std::span<const float> vertex_r
     return {};
   }
   if (vertex_radii.size() < impl_->num_vertices)
-    return std::unexpected(Error{ErrorCode::DimensionMismatch, "vertex_radii span smaller than vertex count"});
-  for (std::size_t v = 0; v < impl_->num_vertices; ++v)
+    return std::unexpected(Error{ErrorCode::DimensionMismatch, "vertex_radii span too small"});
+  for (std::size_t i = 0; i < impl_->num_vertices; ++i)
   {
-    if (!std::isfinite(vertex_radii[v]) || vertex_radii[v] <= 0.0f)
+    if (!std::isfinite(vertex_radii[i]) || vertex_radii[i] <= 0.0f)
       return std::unexpected(Error{ErrorCode::InvalidArgument, "All vertex_radii entries must be finite and positive"});
   }
   auto *cimpl = impl_->ctx->impl();
@@ -1616,7 +2604,7 @@ Result<void> Optimizer::set_elastic_filter_radii(std::span<const float> vertex_r
 
 Result<uint64_t> Optimizer::read_step_count() const
 {
-  if (impl_->ctx->is_recording_batch())
+  if (impl_->ctx->is_recording_batch() || impl_->ctx->impl()->suppress_batch_tdr_flush)
     return std::unexpected(Error{ErrorCode::InvalidArgument, "Cannot call Optimizer::read_step_count during an active batch"});
   if (impl_->opt_kind == OptimizerKind::Adam)
     return impl_->adam_step;
@@ -1639,7 +2627,7 @@ Result<uint64_t> Optimizer::read_step_count() const
 
 Result<uint64_t> Optimizer::read_skipped_steps() const
 {
-  if (impl_->ctx->is_recording_batch())
+  if (impl_->ctx->is_recording_batch() || impl_->ctx->impl()->suppress_batch_tdr_flush)
     return std::unexpected(Error{ErrorCode::InvalidArgument, "Cannot call Optimizer::read_skipped_steps during an active batch"});
   if (impl_->opt_kind == OptimizerKind::Adam || !impl_->scene_ready)
     return 0ULL;
@@ -1665,7 +2653,7 @@ Result<void> Optimizer::reset_state()
     impl_->elastic_filter->invalidate_topology();
   if (!impl_->scene_ready)
     return {};
-  if (impl_->ctx->is_recording_batch())
+  if (impl_->ctx->is_recording_batch() || impl_->ctx->impl()->suppress_batch_tdr_flush)
     return std::unexpected(Error{ErrorCode::InvalidArgument, "Cannot call Optimizer::reset_state during an active batch"});
 
   auto *cimpl = impl_->ctx->impl();
@@ -1705,8 +2693,16 @@ Result<Optimizer> Optimizer::create(Context &ctx, Resolution res, int attr_chann
   const UINT64 geom_bytes = n_pixels * sizeof(GeometryPixel);
   const UINT64 uv_bytes = n_pixels * 2 * sizeof(float);
 
-  auto alloc_ok = [&](auto &dst, auto res_buf) -> bool
+  auto alloc_gpu = [&](GpuBuffer &dst, auto res_buf) -> bool
   {
+    if (!res_buf)
+      return false;
+    dst = std::move(*res_buf);
+    return true;
+  };
+  auto alloc_dev = [&](DeviceBuffer &dst, UINT64 size_bytes) -> bool
+  {
+    auto res_buf = make_uninitialized_device_buffer(dev, static_cast<std::size_t>(size_bytes));
     if (!res_buf)
       return false;
     dst = std::move(*res_buf);
@@ -1714,24 +2710,27 @@ Result<Optimizer> Optimizer::create(Context &ctx, Resolution res, int attr_chann
   };
 
   const bool ok =
-      alloc_ok(impl->d_depth_id, create_default_uav_buffer(dev, depth_id_bytes)) &&
-      alloc_ok(impl->d_geom, create_default_uav_buffer(dev, geom_bytes)) &&
-      alloc_ok(impl->d_img, create_default_uav_buffer(dev, img_bytes)) &&
-      alloc_ok(impl->d_aa, create_default_uav_buffer(dev, img_bytes)) &&
-      alloc_ok(impl->d_target_img, create_default_uav_buffer(dev, img_bytes)) &&
-      alloc_ok(impl->d_target_depth, create_default_uav_buffer(dev, depth_bytes)) &&
-      alloc_ok(impl->d_sil_1ch, create_default_uav_buffer(dev, depth_bytes)) &&
-      alloc_ok(impl->d_sil_aa_1ch, create_default_uav_buffer(dev, depth_bytes)) &&
-      alloc_ok(impl->d_target_sil, create_default_uav_buffer(dev, depth_bytes)) &&
-      alloc_ok(impl->d_dL_d_aa, create_default_uav_buffer(dev, img_bytes)) &&
-      alloc_ok(impl->d_dL_d_img, create_default_uav_buffer(dev, img_bytes)) &&
-      alloc_ok(impl->d_dL_d_depth, create_default_uav_buffer(dev, depth_bytes)) &&
-      alloc_ok(impl->d_dL_d_sil, create_default_uav_buffer(dev, depth_bytes)) &&
-      alloc_ok(impl->d_dL_d_sil_img, create_default_uav_buffer(dev, depth_bytes)) &&
-      alloc_ok(impl->d_dL_d_uv, create_default_uav_buffer(dev, uv_bytes)) &&
-      alloc_ok(impl->d_dL_d_attr, create_default_uav_buffer(dev, sizeof(uint32_t))) &&
-      alloc_ok(impl->d_dL_d_clip_w, create_default_uav_buffer(dev, sizeof(uint32_t))) &&
-      alloc_ok(impl->d_loss_accum, create_default_uav_buffer(dev, 2 * sizeof(uint32_t)));
+      alloc_gpu(impl->d_depth_id, create_default_uav_buffer(dev, depth_id_bytes)) &&
+      alloc_dev(impl->dev_geom, geom_bytes) &&
+      alloc_dev(impl->dev_img, img_bytes) &&
+      alloc_dev(impl->dev_aa, img_bytes) &&
+      alloc_gpu(impl->d_target_img, create_default_uav_buffer(dev, img_bytes)) &&
+      alloc_gpu(impl->d_target_depth, create_default_uav_buffer(dev, depth_bytes)) &&
+      alloc_dev(impl->dev_sil_1ch, depth_bytes) &&
+      alloc_dev(impl->dev_sil_aa_1ch, depth_bytes) &&
+      alloc_gpu(impl->d_target_sil, create_default_uav_buffer(dev, depth_bytes)) &&
+      alloc_gpu(impl->d_dL_d_aa, create_default_uav_buffer(dev, img_bytes)) &&
+      alloc_gpu(impl->d_dL_d_img, create_default_uav_buffer(dev, img_bytes)) &&
+      alloc_gpu(impl->d_dL_d_depth, create_default_uav_buffer(dev, depth_bytes)) &&
+      alloc_gpu(impl->d_dL_d_sil, create_default_uav_buffer(dev, depth_bytes)) &&
+      alloc_gpu(impl->d_dL_d_sil_img, create_default_uav_buffer(dev, depth_bytes)) &&
+      alloc_gpu(impl->d_dL_d_uv, create_default_uav_buffer(dev, uv_bytes)) &&
+      alloc_gpu(impl->d_dL_d_attr, create_default_uav_buffer(dev, sizeof(uint32_t))) &&
+      alloc_gpu(impl->d_dL_d_clip_w, create_default_uav_buffer(dev, sizeof(uint32_t))) &&
+      alloc_dev(impl->dev_loss_accum, 8 * sizeof(uint32_t)) &&
+      alloc_gpu(impl->d_lap_loss_accum, create_default_uav_buffer(dev, sizeof(uint32_t))) &&
+      alloc_gpu(impl->d_norm_loss_accum, create_default_uav_buffer(dev, sizeof(uint32_t))) &&
+      alloc_dev(impl->dev_snap_depth, depth_bytes);
 
   if (!ok)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer image buffers"});
@@ -1746,7 +2745,7 @@ Result<void> Optimizer::set_scene(
     std::span<const Viewport> viewports,
     const RasterizeOptions &opts)
 {
-  if (impl_->ctx->is_recording_batch())
+  if (impl_->ctx->is_recording_batch() || impl_->ctx->impl()->suppress_batch_tdr_flush)
     return std::unexpected(Error{ErrorCode::InvalidArgument, "Cannot call Optimizer::set_scene during an active batch"});
   if (auto ok = ::barygrad::detail::validate_mesh_indices(mesh); !ok)
     return ok;
@@ -1813,11 +2812,11 @@ Result<void> Optimizer::set_scene(
   auto up_norm_u0 = create_upload_buffer(dev, cpu_norm->initial_unit_normals().data(), norm_tri_f3_bytes);
   auto up_norm_mask = create_upload_buffer(dev, cpu_norm->valid_mask().data(), norm_mask_bytes);
 
-  auto d_pos = create_default_uav_buffer(dev, pos_bytes);
+  auto d_pos = make_uninitialized_device_buffer(dev, static_cast<std::size_t>(pos_bytes));
   auto d_proj = create_default_uav_buffer(dev, proj_bytes);
-  auto d_idx = create_default_uav_buffer(dev, idx_bytes);
-  auto d_attr = create_default_uav_buffer(dev, attr_bytes);
-  auto d_gpos = create_default_uav_buffer(dev, pos_bytes);
+  auto d_idx = make_uninitialized_device_buffer(dev, static_cast<std::size_t>(idx_bytes));
+  auto d_attr = make_uninitialized_device_buffer(dev, static_cast<std::size_t>(attr_bytes));
+  auto d_gpos = make_uninitialized_device_buffer(dev, static_cast<std::size_t>(pos_bytes));
   auto d_gw = create_default_uav_buffer(dev, clip_w_bytes);
   auto d_adam_m = create_default_uav_buffer(dev, pos_bytes);
   auto d_adam_v = create_default_uav_buffer(dev, pos_bytes);
@@ -1839,11 +2838,11 @@ Result<void> Optimizer::set_scene(
       !d_elastic_radii || !d_dL_d_pos_filtered)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer scene buffers"});
 
-  impl_->d_pos = std::move(*d_pos);
+  impl_->dev_pos = std::move(*d_pos);
   impl_->d_proj = std::move(*d_proj);
-  impl_->d_idx = std::move(*d_idx);
-  impl_->d_attr = std::move(*d_attr);
-  impl_->d_dL_d_pos = std::move(*d_gpos);
+  impl_->dev_idx = std::move(*d_idx);
+  impl_->dev_attr = std::move(*d_attr);
+  impl_->dev_dL_d_pos = std::move(*d_gpos);
   impl_->d_dL_d_clip_w = std::move(*d_gw);
   impl_->d_adam_m = std::move(*d_adam_m);
   impl_->d_adam_v = std::move(*d_adam_v);
@@ -1865,9 +2864,9 @@ Result<void> Optimizer::set_scene(
   if (auto ok = cimpl->begin_commands(); !ok)
     return ok;
   auto *cmd = cimpl->cmd_list.Get();
-  copy_to_default(cmd, impl_->d_pos, *up_pos, pos_bytes);
-  copy_to_default(cmd, impl_->d_idx, *up_idx, idx_bytes);
-  copy_to_default(cmd, impl_->d_attr, *up_attr, attr_bytes);
+  copy_to_default(cmd, raw_gpu(impl_->dev_pos), *up_pos, pos_bytes);
+  copy_to_default(cmd, raw_gpu(impl_->dev_idx), *up_idx, idx_bytes);
+  copy_to_default(cmd, raw_gpu(impl_->dev_attr), *up_attr, attr_bytes);
   copy_to_default(cmd, impl_->d_lap_offsets, *up_lap_off, lap_off_bytes);
   copy_to_default(cmd, impl_->d_lap_nbrs, *up_lap_nbr, lap_nbr_bytes);
   copy_to_default(cmd, impl_->d_lap_init, *up_lap_init, pos_bytes);
@@ -1875,7 +2874,7 @@ Result<void> Optimizer::set_scene(
   copy_to_default(cmd, impl_->d_norm_mask, *up_norm_mask, norm_mask_bytes);
 
   const UINT64 num_pos_u32 = static_cast<UINT64>(impl_->num_vertices) * 3ULL;
-  if (auto ok = cimpl->fill_u32(impl_->d_dL_d_pos, num_pos_u32, 0u); !ok)
+  if (auto ok = cimpl->fill_u32(raw_gpu(impl_->dev_dL_d_pos), num_pos_u32, 0u); !ok)
     return ok;
   if (auto ok = cimpl->fill_u32(impl_->d_adam_m, num_pos_u32, 0u); !ok)
     return ok;
@@ -1903,9 +2902,93 @@ Result<void> Optimizer::set_scene(
   return set_scene(mesh, vtx_attr, std::span<const Mat4>(&mvp, 1), std::span<const Viewport>(&vp, 1), opts);
 }
 
+Result<void> Optimizer::set_camera(const Mat4 &mvp)
+{
+  const Viewport vp{0, 0, impl_->res.width, impl_->res.height};
+  return set_cameras(std::span<const Mat4>(&mvp, 1), std::span<const Viewport>(&vp, 1));
+}
+
+Result<void> Optimizer::set_cameras(
+    std::span<const Mat4> mvps,
+    std::span<const Viewport> viewports)
+{
+  if (impl_->ctx->is_recording_batch() || impl_->ctx->impl()->suppress_batch_tdr_flush)
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "Cannot call Optimizer::set_cameras during an active batch"});
+  if (!impl_->scene_ready)
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "Call set_scene before Optimizer::set_cameras"});
+  if (auto ok = ::barygrad::detail::validate_viewports(mvps, viewports, impl_->res); !ok)
+    return ok;
+
+  std::vector<HlslMat4> n2w(mvps.size());
+  if (impl_->opts.geometry_mode == GeometryMode::RayPlane)
+  {
+    for (std::size_t cam = 0; cam < mvps.size(); ++cam)
+    {
+      const auto inv = ::barygrad::detail::invert_mat4(mvps[cam]);
+      if (!inv.has_value())
+        return std::unexpected(Error{ErrorCode::InvalidArgument, "Singular MVP matrix in GeometryMode::RayPlane"});
+      n2w[cam] = to_hlsl_mat4(*inv);
+    }
+  }
+
+  const UINT64 need_clip_w_bytes = static_cast<UINT64>(mvps.size()) * static_cast<UINT64>(impl_->num_vertices) * sizeof(float);
+  if (need_clip_w_bytes > impl_->d_dL_d_clip_w.size_bytes)
+  {
+    auto gw = create_default_uav_buffer(impl_->ctx->impl()->device.Get(), need_clip_w_bytes);
+    if (!gw)
+      return std::unexpected(gw.error());
+    impl_->d_dL_d_clip_w = std::move(*gw);
+  }
+
+  impl_->mvps.assign(mvps.begin(), mvps.end());
+  impl_->viewports.assign(viewports.begin(), viewports.end());
+  impl_->ndc_to_worlds = std::move(n2w);
+  return {};
+}
+
+Result<void> Optimizer::write_positions(std::span<const float> positions)
+{
+  if (impl_->ctx->is_recording_batch() || impl_->ctx->impl()->suppress_batch_tdr_flush)
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "Cannot call Optimizer::write_positions during an active batch"});
+  if (!impl_->scene_ready)
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "Call set_scene before Optimizer::write_positions"});
+  const std::size_t expected = impl_->num_vertices * 3ULL;
+  if (positions.size() < expected)
+    return std::unexpected(Error{ErrorCode::DimensionMismatch, "positions span too small"});
+
+  if (auto ok = impl_->dev_pos.upload(*impl_->ctx, positions.subspan(0, expected)); !ok)
+    return ok;
+  if (impl_->elastic_filter)
+    impl_->elastic_filter->invalidate_topology();
+  return {};
+}
+
+Result<void> Optimizer::copy_positions_from_gpu(const DeviceBuffer &src_positions)
+{
+  if (impl_->ctx->is_recording_batch() || impl_->ctx->impl()->suppress_batch_tdr_flush)
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "Cannot call Optimizer::copy_positions_from_gpu during an active batch"});
+  if (!impl_->scene_ready)
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "Call set_scene before Optimizer::copy_positions_from_gpu"});
+  const UINT64 bytes = static_cast<UINT64>(impl_->num_vertices) * 3ULL * sizeof(float);
+  auto src_buf = validate_dev_buf(*impl_->ctx, &src_positions, static_cast<std::size_t>(bytes), "src_positions");
+  if (!src_buf)
+    return std::unexpected(src_buf.error());
+
+  auto *cimpl = impl_->ctx->impl();
+  cimpl->scratch.reset_cursors();
+  if (auto ok = cimpl->begin_commands(); !ok)
+    return ok;
+  copy_default_to_default(cimpl->cmd_list.Get(), raw_gpu(impl_->dev_pos), **src_buf, bytes);
+  if (auto ok = cimpl->submit_and_wait(); !ok)
+    return ok;
+  if (impl_->elastic_filter)
+    impl_->elastic_filter->invalidate_topology();
+  return {};
+}
+
 Result<void> Optimizer::set_target_image(std::span<const float> target_image)
 {
-  if (impl_->ctx->is_recording_batch())
+  if (impl_->ctx->is_recording_batch() || impl_->ctx->impl()->suppress_batch_tdr_flush)
     return std::unexpected(Error{ErrorCode::InvalidArgument, "Cannot call Optimizer::set_target_image during an active batch"});
   const std::size_t expected = impl_->res.num_pixels() * static_cast<std::size_t>(impl_->attr_channels);
   if (target_image.size() < expected)
@@ -1929,7 +3012,7 @@ Result<void> Optimizer::set_target_image(std::span<const float> target_image)
 
 Result<void> Optimizer::set_target_depth(std::span<const float> target_depth, float depth_weight)
 {
-  if (impl_->ctx->is_recording_batch())
+  if (impl_->ctx->is_recording_batch() || impl_->ctx->impl()->suppress_batch_tdr_flush)
     return std::unexpected(Error{ErrorCode::InvalidArgument, "Cannot call Optimizer::set_target_depth during an active batch"});
   if (!std::isfinite(depth_weight) || depth_weight < 0.0f)
     return std::unexpected(Error{ErrorCode::InvalidArgument, "depth_weight must be finite and non-negative"});
@@ -1955,124 +3038,77 @@ Result<void> Optimizer::set_target_depth(std::span<const float> target_depth, fl
   return {};
 }
 
+OptimizerGpuBuffers Optimizer::gpu_buffers() noexcept
+{
+  return impl_->build_gpu_buffers_view();
+}
+
+DeviceBuffer &Optimizer::positions_buffer() noexcept { return impl_->dev_pos; }
+const DeviceBuffer &Optimizer::positions_buffer() const noexcept { return impl_->dev_pos; }
+const DeviceBuffer &Optimizer::indices_buffer() const noexcept { return impl_->dev_idx; }
+DeviceBuffer &Optimizer::attributes_buffer() noexcept { return impl_->dev_attr; }
+const DeviceBuffer &Optimizer::attributes_buffer() const noexcept { return impl_->dev_attr; }
+DeviceBuffer &Optimizer::gradients_buffer() noexcept { return impl_->dev_dL_d_pos; }
+const DeviceBuffer &Optimizer::gradients_buffer() const noexcept { return impl_->dev_dL_d_pos; }
+const DeviceBuffer &Optimizer::geometry_buffer() const noexcept { return impl_->dev_geom; }
+const DeviceBuffer &Optimizer::image_buffer() const noexcept { return impl_->dev_aa; }
+const DeviceBuffer &Optimizer::silhouette_buffer() const noexcept
+{
+  if (impl_->enable_render_loss && impl_->loss_opts.silhouette.enabled &&
+      impl_->loss_opts.silhouette.weight > 0.0f &&
+      impl_->aa_mode == AntialiasMode::AnalyticalBlend)
+  {
+    return impl_->dev_sil_aa_1ch;
+  }
+  return impl_->dev_sil_1ch;
+}
+
 Result<float> Optimizer::run(int num_iterations, float learning_rate)
 {
-  if (auto ok = impl_->validate_run_config(learning_rate); !ok)
+  RunOptions opts{};
+  opts.learning_rate = learning_rate;
+  auto res = run(num_iterations, opts, {});
+  if (!res)
+    return std::unexpected(res.error());
+  return res->final_loss;
+}
+
+Result<RunResult> Optimizer::run(
+    int num_iterations,
+    const RunOptions &options,
+    ProgressCallback on_progress)
+{
+  if (auto ok = impl_->validate_run_config(num_iterations, options); !ok)
     return std::unexpected(ok.error());
   if (num_iterations <= 0)
-    return 0.0f;
-  return impl_->execute_iterations(num_iterations, learning_rate, nullptr, nullptr, 0);
+    return RunResult{};
+  return impl_->execute_iterations(num_iterations, options, std::move(on_progress));
+}
+
+Result<RunResult> Optimizer::run_with_options(
+    int num_iterations,
+    const RunOptions &options,
+    ProgressCallback on_progress)
+{
+  return run(num_iterations, options, std::move(on_progress));
 }
 
 Result<std::vector<PassTiming>> Optimizer::profile(int num_iterations, float learning_rate)
 {
-  if (auto ok = impl_->validate_run_config(learning_rate); !ok)
-    return std::unexpected(ok.error());
   if (num_iterations <= 0)
     return std::unexpected(Error{ErrorCode::InvalidArgument, "num_iterations must be >= 1"});
-
-  auto *cimpl = impl_->ctx->impl();
-  auto *dev = cimpl->device.Get();
-
-  UINT64 freq = 0;
-  HRESULT hr = cimpl->queue->GetTimestampFrequency(&freq);
-  if (FAILED(hr) || freq == 0)
-    return std::unexpected(make_hr_error("GetTimestampFrequency failed", hr));
-
-  std::vector<std::string> pass_names;
-  if (impl_->is_fast_path())
-  {
-    pass_names = {
-        "ProjectVertices",
-        "RasterizeDepthIdProj",
-        "RasterizeGeomInterp",
-        "AntialiasLossFwd",
-        "AntialiasInterpRasterBwd",
-        "VertexUpdate",
-    };
-  }
-  else
-  {
-    const bool use_img_loss = impl_->loss_opts.image.enabled && (impl_->loss_opts.image.weight > 0.0f);
-    const bool use_depth_loss = impl_->loss_opts.depth.enabled && (impl_->loss_opts.depth.weight > 0.0f);
-    const bool use_sil_loss = impl_->loss_opts.silhouette.enabled && (impl_->loss_opts.silhouette.weight > 0.0f);
-    const bool use_lap = (impl_->laplacian_opts.weight > 0.0f);
-    const bool use_norm = (impl_->normal_opts.weight > 0.0f);
-
-    pass_names.push_back("RasterizeDepthId");
-    pass_names.push_back("RasterizeGeom");
-    if (use_img_loss)
-    {
-      pass_names.push_back("InterpolateFwd");
-      pass_names.push_back((impl_->aa_mode == AntialiasMode::EdgeGradPassthrough) ? "AntialiasPassthroughCopy" : "AntialiasFwd");
-    }
-    if (use_sil_loss)
-      pass_names.push_back("ExtractSilhouette");
-    pass_names.push_back("LossGeneral");
-    if (use_img_loss)
-    {
-      pass_names.push_back((impl_->aa_mode == AntialiasMode::EdgeGradPassthrough) ? "EdgeGradBwd" : "AntialiasBwd");
-      pass_names.push_back("InterpolateBwd");
-    }
-    if (use_sil_loss)
-      pass_names.push_back((impl_->aa_mode == AntialiasMode::EdgeGradPassthrough) ? "EdgeGradBwdSil" : "AntialiasBwdSil");
-    if (use_img_loss || use_depth_loss)
-      pass_names.push_back("RasterizeBwd");
-    if (use_lap)
-      pass_names.push_back("LaplacianRegularizer");
-    if (use_norm)
-      pass_names.push_back("NormalRegularizer");
-    if (impl_->elastic_opts.enabled && impl_->num_vertices > 0)
-      pass_names.push_back("ElasticFilter");
-    pass_names.push_back((impl_->opt_kind == OptimizerKind::UniformAdam) ? "UniformAdam" : "VertexUpdate");
-  }
-
-  const UINT queries_per_iter = static_cast<UINT>(pass_names.size() + 1);
-  const UINT total_queries = queries_per_iter * static_cast<UINT>(num_iterations);
-
-  D3D12_QUERY_HEAP_DESC qh_desc{};
-  qh_desc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-  qh_desc.Count = total_queries;
-  ComPtr<ID3D12QueryHeap> ts_heap;
-  hr = dev->CreateQueryHeap(&qh_desc, IID_PPV_ARGS(&ts_heap));
-  if (FAILED(hr))
-    return std::unexpected(make_hr_error("CreateQueryHeap(TIMESTAMP) failed", hr));
-
-  auto rb_ts = create_readback_buffer(dev, static_cast<UINT64>(total_queries) * sizeof(uint64_t));
-  if (!rb_ts)
-    return std::unexpected(rb_ts.error());
-
-  auto run_res = impl_->execute_iterations(num_iterations, learning_rate, ts_heap.Get(), &(*rb_ts), queries_per_iter);
-  if (!run_res)
-    return std::unexpected(run_res.error());
-
-  std::vector<uint64_t> ticks(total_queries, 0ULL);
-  if (auto ok = readback_copy(*rb_ts, ticks.data(), static_cast<UINT64>(total_queries) * sizeof(uint64_t)); !ok)
-    return std::unexpected(ok.error());
-
-  const double tick_to_ms = 1000.0 / static_cast<double>(freq);
-  std::vector<PassTiming> timings;
-  timings.reserve(pass_names.size());
-  for (std::size_t p = 0; p < pass_names.size(); ++p)
-  {
-    double sum_ms = 0.0;
-    for (int iter = 0; iter < num_iterations; ++iter)
-    {
-      const std::size_t base = static_cast<std::size_t>(iter) * queries_per_iter;
-      const uint64_t t0 = ticks[base + p];
-      const uint64_t t1 = ticks[base + p + 1];
-      if (t1 >= t0)
-        sum_ms += static_cast<double>(t1 - t0) * tick_to_ms;
-    }
-    timings.push_back(PassTiming{pass_names[p], sum_ms / static_cast<double>(num_iterations)});
-  }
-
-  return timings;
+  RunOptions opts{};
+  opts.learning_rate = learning_rate;
+  opts.measure_stage_timings = true;
+  auto res = run(num_iterations, opts, {});
+  if (!res)
+    return std::unexpected(res.error());
+  return std::move(res->stage_timings);
 }
 
 Result<void> Optimizer::read_positions(std::span<float> out_positions) const
 {
-  if (impl_->ctx->is_recording_batch())
+  if (impl_->ctx->is_recording_batch() || impl_->ctx->impl()->suppress_batch_tdr_flush)
     return std::unexpected(Error{ErrorCode::InvalidArgument, "Cannot call Optimizer::read_positions during an active batch"});
   if (!impl_->scene_ready)
     return std::unexpected(Error{ErrorCode::InvalidArgument, "Scene not initialized"});
@@ -2080,19 +3116,106 @@ Result<void> Optimizer::read_positions(std::span<float> out_positions) const
   if (out_positions.size() < expected)
     return std::unexpected(Error{ErrorCode::DimensionMismatch, "out_positions span too small"});
 
-  auto *cimpl = impl_->ctx->impl();
-  const UINT64 bytes = expected * sizeof(float);
-  auto rb = create_readback_buffer(cimpl->device.Get(), bytes);
-  if (!rb)
-    return std::unexpected(rb.error());
+  return impl_->dev_pos.download(*impl_->ctx, out_positions.subspan(0, expected));
+}
 
-  if (auto ok = cimpl->begin_commands(); !ok)
+Result<void> Optimizer::read_depth(std::span<float> out_depth) const
+{
+  if (auto ok = require_valid_host_op(*impl_->ctx); !ok)
     return ok;
-  copy_to_readback(cimpl->cmd_list.Get(), *rb, impl_->d_pos, bytes);
-  if (auto ok = cimpl->submit_and_wait(); !ok)
-    return ok;
+  if (!impl_->scene_ready)
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "Scene not initialized"});
+  const std::size_t expected = impl_->res.num_pixels();
+  if (out_depth.size() < expected)
+    return std::unexpected(Error{ErrorCode::DimensionMismatch, "out_depth span too small"});
 
-  return readback_copy(*rb, out_positions.data(), bytes);
+  const GpuMeshView gmesh{&impl_->dev_pos, &impl_->dev_idx, impl_->num_vertices, impl_->num_triangles};
+  if (auto ok = impl_->ctx->begin_batch(); !ok)
+    return ok;
+  if (auto ok = rasterize_gpu(*impl_->ctx, gmesh, impl_->mvps, impl_->viewports, impl_->res, impl_->dev_geom, nullptr, impl_->opts); !ok)
+  {
+    impl_->ctx->abort_batch();
+    return ok;
+  }
+  if (auto ok = extract_depth_gpu(*impl_->ctx, impl_->res, impl_->dev_geom, impl_->dev_snap_depth); !ok)
+  {
+    impl_->ctx->abort_batch();
+    return ok;
+  }
+  if (auto ok = impl_->ctx->submit_batch(); !ok)
+    return ok;
+  return impl_->dev_snap_depth.download(*impl_->ctx, out_depth.subspan(0, expected));
+}
+
+Result<void> Optimizer::read_image(std::span<float> out_image) const
+{
+  if (auto ok = require_valid_host_op(*impl_->ctx); !ok)
+    return ok;
+  if (!impl_->scene_ready)
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "Scene not initialized"});
+  const std::size_t expected = impl_->res.num_pixels() * static_cast<std::size_t>(impl_->attr_channels);
+  if (out_image.size() < expected)
+    return std::unexpected(Error{ErrorCode::DimensionMismatch, "out_image span too small"});
+
+  const GpuMeshView gmesh{&impl_->dev_pos, &impl_->dev_idx, impl_->num_vertices, impl_->num_triangles};
+  if (auto ok = impl_->ctx->begin_batch(); !ok)
+    return ok;
+  if (auto ok = rasterize_gpu(*impl_->ctx, gmesh, impl_->mvps, impl_->viewports, impl_->res, impl_->dev_geom, nullptr, impl_->opts); !ok)
+  {
+    impl_->ctx->abort_batch();
+    return ok;
+  }
+  if (auto ok = interpolate_gpu(*impl_->ctx, gmesh, impl_->mvps, impl_->viewports, impl_->res, impl_->dev_geom, impl_->dev_attr, impl_->attr_channels, impl_->dev_img, 0.0f, impl_->opts); !ok)
+  {
+    impl_->ctx->abort_batch();
+    return ok;
+  }
+  if (auto ok = antialias_gpu(*impl_->ctx, gmesh, impl_->mvps, impl_->viewports, impl_->res, impl_->dev_geom, impl_->dev_img, impl_->attr_channels, impl_->dev_aa, impl_->aa_mode, impl_->opts); !ok)
+  {
+    impl_->ctx->abort_batch();
+    return ok;
+  }
+  if (auto ok = impl_->ctx->submit_batch(); !ok)
+    return ok;
+  return impl_->dev_aa.download(*impl_->ctx, out_image.subspan(0, expected));
+}
+
+Result<void> Optimizer::read_silhouette(std::span<float> out_silhouette) const
+{
+  if (auto ok = require_valid_host_op(*impl_->ctx); !ok)
+    return ok;
+  if (!impl_->scene_ready)
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "Scene not initialized"});
+  const std::size_t expected = impl_->res.num_pixels();
+  if (out_silhouette.size() < expected)
+    return std::unexpected(Error{ErrorCode::DimensionMismatch, "out_silhouette span too small"});
+
+  const GpuMeshView gmesh{&impl_->dev_pos, &impl_->dev_idx, impl_->num_vertices, impl_->num_triangles};
+  if (auto ok = impl_->ctx->begin_batch(); !ok)
+    return ok;
+  if (auto ok = rasterize_gpu(*impl_->ctx, gmesh, impl_->mvps, impl_->viewports, impl_->res, impl_->dev_geom, nullptr, impl_->opts); !ok)
+  {
+    impl_->ctx->abort_batch();
+    return ok;
+  }
+  if (auto ok = extract_silhouette_gpu(*impl_->ctx, impl_->res, impl_->dev_geom, impl_->dev_sil_1ch, 1.0f, 0.0f); !ok)
+  {
+    impl_->ctx->abort_batch();
+    return ok;
+  }
+  const DeviceBuffer *out_buf = &impl_->dev_sil_1ch;
+  if (impl_->aa_mode == AntialiasMode::AnalyticalBlend)
+  {
+    if (auto ok = antialias_gpu(*impl_->ctx, gmesh, impl_->mvps, impl_->viewports, impl_->res, impl_->dev_geom, impl_->dev_sil_1ch, 1, impl_->dev_sil_aa_1ch, impl_->aa_mode, impl_->opts); !ok)
+    {
+      impl_->ctx->abort_batch();
+      return ok;
+    }
+    out_buf = &impl_->dev_sil_aa_1ch;
+  }
+  if (auto ok = impl_->ctx->submit_batch(); !ok)
+    return ok;
+  return out_buf->download(*impl_->ctx, out_silhouette.subspan(0, expected));
 }
 
 } // namespace barygrad::d3d12

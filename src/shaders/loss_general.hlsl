@@ -24,10 +24,10 @@ StructuredBuffer<float> target_depth : register(t3);
 StructuredBuffer<float> pred_sil : register(t4);
 StructuredBuffer<float> target_sil : register(t5);
 
-RWStructuredBuffer<float> dL_d_img : register(u0);
+  RWStructuredBuffer<float> dL_d_img : register(u0);
 RWStructuredBuffer<float> dL_d_depth : register(u1);
 RWStructuredBuffer<float> dL_d_sil : register(u2);
-RWStructuredBuffer<uint> loss_and_fg_u32 : register(u3); // [0]=loss_f32_bits, [1]=fg_count
+RWStructuredBuffer<uint> loss_and_fg_u32 : register(u3); // [0]=loss_f32_bits, [1]=fg_count, [2..4]=img/depth/sil loss
 
 groupshared float gs_loss[64];
 
@@ -41,10 +41,29 @@ float compute_term_scale(uint flags, float weight, uint n_pixels, uint n_elems, 
   return bsel(active, weight / bsel(active, denom, 1.0f), 0.0f);
 }
 
+void reduce_and_accumulate_slot(uint gi, float val, uint slot)
+{
+  gs_loss[gi] = val;
+  GroupMemoryBarrierWithGroupSync();
+
+  [unroll]
+  for (uint stride = 32u; stride > 0u; stride >>= 1)
+  {
+    if (gi < stride)
+      gs_loss[gi] += gs_loss[gi + stride];
+    GroupMemoryBarrierWithGroupSync();
+  }
+
+  if ((gi == 0u) & (gs_loss[0] != 0.0f))
+    atomicAddFloat(loss_and_fg_u32, slot, gs_loss[0]);
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 {
-  float local_loss = 0.0f;
+  float local_img_loss = 0.0f;
+  float local_depth_loss = 0.0f;
+  float local_sil_loss = 0.0f;
   uint pi = dtid.x;
   uint pj = dtid.y;
 
@@ -70,7 +89,7 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
       for (uint c = 0u; c < img_channels; ++c)
       {
         float diff = img_active ? (pred_img[base + c] - target_img[base + c]) : 0.0f;
-        local_loss += img_active ? (img_scale * bsel(img_l1, abs(diff), diff * diff)) : 0.0f;
+        local_img_loss += img_active ? (img_scale * bsel(img_l1, abs(diff), diff * diff)) : 0.0f;
         if (write_img)
         {
           float l1_g = bsel(diff > 0.0f, img_scale, bsel(diff < 0.0f, -img_scale, 0.0f));
@@ -88,7 +107,7 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     if (depth_active)
     {
       float d_diff = geom_buf[idx].depth - target_depth[idx];
-      local_loss += depth_scale * bsel(depth_l1, abs(d_diff), d_diff * d_diff);
+      local_depth_loss += depth_scale * bsel(depth_l1, abs(d_diff), d_diff * d_diff);
       if ((write_mask & 2u) != 0u)
       {
         float l1_g = bsel(d_diff > 0.0f, depth_scale, bsel(d_diff < 0.0f, -depth_scale, 0.0f));
@@ -111,7 +130,7 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     {
       float pv = sil_from_geom ? (is_fg ? 1.0f : 0.0f) : pred_sil[idx];
       float s_diff = pv - target_sil[idx];
-      local_loss += sil_scale * bsel(sil_l1, abs(s_diff), s_diff * s_diff);
+      local_sil_loss += sil_scale * bsel(sil_l1, abs(s_diff), s_diff * s_diff);
       if ((write_mask & 4u) != 0u)
       {
         float l1_g = bsel(s_diff > 0.0f, sil_scale, bsel(s_diff < 0.0f, -sil_scale, 0.0f));
@@ -128,17 +147,13 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
   if (accumulate_loss == 0u)
     return;
 
-  gs_loss[gi] = local_loss;
-  GroupMemoryBarrierWithGroupSync();
+  float local_loss = local_img_loss + local_depth_loss + local_sil_loss;
+  reduce_and_accumulate_slot(gi, local_loss, 0u);
 
-  [unroll]
-  for (uint stride = 32u; stride > 0u; stride >>= 1)
+  if ((accumulate_loss & 2u) != 0u)
   {
-    if (gi < stride)
-      gs_loss[gi] += gs_loss[gi + stride];
-    GroupMemoryBarrierWithGroupSync();
+    reduce_and_accumulate_slot(gi, local_img_loss, 2u);
+    reduce_and_accumulate_slot(gi, local_depth_loss, 3u);
+    reduce_and_accumulate_slot(gi, local_sil_loss, 4u);
   }
-
-  if ((gi == 0u) & (gs_loss[0] != 0.0f))
-    atomicAddFloat(loss_and_fg_u32, 0u, gs_loss[0]);
 }

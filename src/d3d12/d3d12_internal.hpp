@@ -71,6 +71,7 @@ enum class ShaderId : std::size_t
   AntialiasLossFwd,
   AntialiasBwd,
   EdgeGradBwd,
+  ExtractGeomChannel,
   ExtractSilhouette,
   TextureFwd,
   TextureBwd,
@@ -587,6 +588,7 @@ struct Context::Impl
   AdapterInfo adapter_info{};
   ContextOptions options{};
   bool in_batch = false;
+  bool suppress_batch_tdr_flush = false;
   uint64_t batch_work_units = 0;
 
   detail::ComPtr<ID3D12RootSignature> root_sig;
@@ -701,6 +703,11 @@ struct Context::Impl
   {
     if (!in_batch)
       return {};
+    if (suppress_batch_tdr_flush)
+    {
+      batch_work_units += work_units;
+      return {};
+    }
     const uint64_t limit = auto_tdr_work_limit();
     if (batch_work_units > 0 && work_units <= limit && (batch_work_units + work_units) > limit)
     {
@@ -970,6 +977,14 @@ struct alignas(16) ElasticEvalTreeCb
 };
 static_assert(sizeof(ElasticEvalTreeCb) == 48);
 
+struct alignas(16) ExtractGeomChannelCb
+{
+  uint32_t num_pixels;
+  uint32_t mode;
+  uint32_t pad[2];
+};
+static_assert(sizeof(ExtractGeomChannelCb) == 16);
+
 [[nodiscard]] inline uint32_t encode_loss_term_flags(
     const LossTermConfig &cfg,
     bool sil_from_geom = false) noexcept
@@ -998,14 +1013,23 @@ static_assert(sizeof(ElasticEvalTreeCb) == 48);
 {
   if (!ctx.valid())
     return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid D3D12 Context"});
-  if (ctx.is_recording_batch())
+  if (ctx.is_recording_batch() || ctx.impl()->suppress_batch_tdr_flush)
   {
     return std::unexpected(Error{
         ErrorCode::InvalidArgument,
-        "Cannot call host readback op while recording a GPU batch; use *_gpu ops or submit_batch first"});
+        "Cannot call host readback op while recording a GPU batch or inside an Optimizer GPU stage callback; use *_gpu ops or submit_batch first"});
   }
   return {};
 }
+
+[[nodiscard]] DeviceBuffer wrap_uninitialized_device_buffer(
+    ID3D12Device *device,
+    detail::GpuBuffer gpu,
+    std::size_t logical_size_bytes);
+
+[[nodiscard]] Result<DeviceBuffer> make_uninitialized_device_buffer(
+    ID3D12Device *device,
+    std::size_t logical_size_bytes);
 
 [[nodiscard]] inline Result<GpuBuffer *> validate_dev_buf(
     const Context &ctx,

@@ -121,6 +121,12 @@ Result<void> DeviceBuffer::upload_bytes(
     return {};
 
   auto *cimpl = ctx.impl();
+  if (cimpl->suppress_batch_tdr_flush)
+  {
+    return std::unexpected(Error{
+        ErrorCode::InvalidArgument,
+        "Cannot perform host upload inside an Optimizer GPU stage callback"});
+  }
   const bool was_in_batch = cimpl->in_batch;
   if (was_in_batch)
   {
@@ -203,6 +209,12 @@ Result<void> DeviceBuffer::download_bytes(
     return {};
 
   auto *cimpl = ctx.impl();
+  if (cimpl->suppress_batch_tdr_flush)
+  {
+    return std::unexpected(Error{
+        ErrorCode::InvalidArgument,
+        "Cannot perform host download inside an Optimizer GPU stage callback"});
+  }
   const bool was_in_batch = cimpl->in_batch;
   if (was_in_batch)
   {
@@ -299,6 +311,36 @@ Result<void> DeviceBuffer::fill_u32(Context &ctx, uint32_t value)
     return ok;
   return cimpl->submit_and_wait();
 }
+
+namespace detail
+{
+
+DeviceBuffer wrap_uninitialized_device_buffer(
+    ID3D12Device *device,
+    detail::GpuBuffer gpu,
+    std::size_t logical_size_bytes)
+{
+  auto impl = std::make_unique<DeviceBuffer::Impl>();
+  impl->gpu = std::move(gpu);
+  impl->logical_size_bytes = logical_size_bytes;
+  impl->owner_device = device;
+  return DeviceBuffer(std::move(impl));
+}
+
+Result<DeviceBuffer> make_uninitialized_device_buffer(
+    ID3D12Device *device,
+    std::size_t logical_size_bytes)
+{
+  const UINT64 alloc_bytes = align_up(logical_size_bytes < 4 ? 4ULL : static_cast<UINT64>(logical_size_bytes), 4ULL);
+  if (alloc_bytes > kMaxFillableBytes)
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "DeviceBuffer size exceeds 32-bit word limit"});
+  auto gpu = create_default_uav_buffer(device, alloc_bytes);
+  if (!gpu)
+    return std::unexpected(gpu.error());
+  return wrap_uninitialized_device_buffer(device, std::move(*gpu), logical_size_bytes);
+}
+
+} // namespace detail
 
 } // namespace barygrad::d3d12
 
