@@ -195,26 +195,44 @@ void main(uint3 dtid : SV_DispatchThreadID)
   }
   else
   {
-    bool pending = true;
-    [unroll] for (int stage = 0; stage < 6; ++stage)
+    uint lane = WaveGetLaneIndex();
+    uint nbr = lane ^ 1u;
+    uint4 act_m = WaveActiveBallot(true);
+    bool nbr_act = (act_m[nbr >> 5] & (1u << (nbr & 31u))) != 0u;
+    uint nbr_tri = WaveReadLaneAt(tri, nbr);
+    uint4 same_m = WaveActiveBallot(nbr_act && (tri == nbr_tri));
+    bool do_peel = (countbits4(same_m) * 2u >= countbits4(act_m));
+
+    bool do_emit = !do_peel;
+    if (do_peel)
     {
-      uint4 pmask = WaveActiveBallot(pending);
-      bool any_p = (pmask.x | pmask.y | pmask.z | pmask.w) != 0u;
-      uint leader = any_p ? ballot_first_bit(pmask) : WaveGetLaneIndex();
-      uint target_tri = WaveReadLaneAt(tri, leader);
-      bool match = any_p && pending && (tri == target_tri);
-      float3 s0 = WaveActiveSum(match ? gm[0] : float3(0.0f, 0.0f, 0.0f));
-      float3 s1 = WaveActiveSum(match ? gm[1] : float3(0.0f, 0.0f, 0.0f));
-      float3 s2 = WaveActiveSum(match ? gm[2] : float3(0.0f, 0.0f, 0.0f));
-      if (match && (WaveGetLaneIndex() == leader))
+      bool pending = true;
+      [unroll] for (int stage = 0; stage < 3; ++stage)
       {
-        atomicAddFloat3(dL_d_positions_u32, i0, s0);
-        atomicAddFloat3(dL_d_positions_u32, i1, s1);
-        atomicAddFloat3(dL_d_positions_u32, i2, s2);
+        uint4 pmask = WaveActiveBallot(pending);
+        bool any_p = (pmask.x | pmask.y | pmask.z | pmask.w) != 0u;
+        if (!any_p)
+          break;
+        uint leader = ballot_first_bit(pmask);
+        uint target_tri = WaveReadLaneAt(tri, leader);
+        bool match = pending && (tri == target_tri);
+        float3 s0 = WaveActiveSum(match ? gm[0] : float3(0.0f, 0.0f, 0.0f));
+        float3 s1 = WaveActiveSum(match ? gm[1] : float3(0.0f, 0.0f, 0.0f));
+        float3 s2 = WaveActiveSum(match ? gm[2] : float3(0.0f, 0.0f, 0.0f));
+        if (lane == leader)
+        {
+          gm[0] = s0;
+          gm[1] = s1;
+          gm[2] = s2;
+          do_emit = true;
+        }
+        pending = pending && !match;
       }
-      pending = pending && !match;
+      if (pending)
+        do_emit = true;
     }
-    if (pending)
+
+    if (do_emit)
     {
       atomicAddFloat3(dL_d_positions_u32, i0, gm[0]);
       atomicAddFloat3(dL_d_positions_u32, i1, gm[1]);

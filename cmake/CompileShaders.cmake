@@ -47,6 +47,7 @@ function(barygrad_compile_shaders TARGET_NAME OUT_HEADER_DIR)
     tri_normals_bwd
     normal_reg_fwd_bwd
     normal_reg_gather_bwd
+    resolve_grad_i64
     uniform_adam_reduce
     uniform_adam_step_state
     uniform_adam_apply
