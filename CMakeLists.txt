@@ -46,6 +46,7 @@ if(BARYGRAD_ENABLE_D3D12)
   include(cmake/CompileShaders.cmake)
 
   add_library(barygrad_d3d12 STATIC
+    src/d3d12/buffer.cpp
     src/d3d12/context.cpp
     src/d3d12/ops.cpp
     src/d3d12/optimizer.cpp

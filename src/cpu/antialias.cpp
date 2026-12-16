@@ -1,6 +1,7 @@
 #include "barygrad/cpu/ops.hpp"
 #include "core/math_internal.hpp"
 #include "core/parallel.hpp"
+#include "core/validation_internal.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -92,13 +93,14 @@ Result<void> antialias(
     const ImageBuffer &image,
     ImageBuffer &out_aa)
 {
-  if (!mesh.valid())
-    return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid MeshView"});
-  if (!geom.resolution.valid() || geom.pixels.size() != geom.resolution.num_pixels())
-    return std::unexpected(Error{ErrorCode::DimensionMismatch, "GeometryBuffer size mismatch"});
+  if (auto ok = validate_mesh_indices(mesh); !ok)
+    return ok;
+  if (auto ok = validate_geometry_buffer(geom, mesh.num_triangles()); !ok)
+    return ok;
+  if (auto ok = validate_resolution_channels(geom.resolution, image.num_channels); !ok)
+    return std::unexpected(ok.error());
   if (image.resolution.width != geom.resolution.width ||
       image.resolution.height != geom.resolution.height ||
-      image.num_channels <= 0 ||
       image.data.size() != image.resolution.num_pixels() * static_cast<std::size_t>(image.num_channels))
     return std::unexpected(Error{ErrorCode::DimensionMismatch, "ImageBuffer size mismatch"});
 
@@ -192,10 +194,12 @@ Result<void> antialias_backward(
     std::span<float> dL_d_image,
     std::span<float> dL_d_positions)
 {
-  if (!mesh.valid())
-    return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid MeshView"});
-  if (!geom.resolution.valid() || geom.pixels.size() != geom.resolution.num_pixels())
-    return std::unexpected(Error{ErrorCode::DimensionMismatch, "GeometryBuffer size mismatch"});
+  if (auto ok = validate_mesh_indices(mesh); !ok)
+    return ok;
+  if (auto ok = validate_geometry_buffer(geom, mesh.num_triangles()); !ok)
+    return ok;
+  if (auto ok = validate_resolution_channels(geom.resolution, image.num_channels); !ok)
+    return std::unexpected(ok.error());
 
   const Resolution res = geom.resolution;
   const int C = image.num_channels;

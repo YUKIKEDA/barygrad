@@ -7,21 +7,89 @@
 
 #include "barygrad/types.hpp"
 
+#include <cstdint>
 #include <memory>
+#include <string>
+#include <vector>
 
 /// @brief Direct3D 12 バックエンドを提供する名前空間。
 namespace barygrad::d3d12
 {
 
+    /// @brief DXGI アダプタを一意に識別するローカル一意識別子（LUID）。
+    struct AdapterLuid
+    {
+        uint32_t low = 0;
+        int32_t high = 0;
+
+        [[nodiscard]] friend bool operator==(const AdapterLuid &, const AdapterLuid &) noexcept = default;
+    };
+
+    /// @brief 利用可能な D3D12 / DXGI アダプタの詳細情報。
+    struct AdapterInfo
+    {
+        uint32_t index = 0;
+        std::string name;
+        uint32_t vendor_id = 0;
+        uint32_t device_id = 0;
+        AdapterLuid luid{};
+        uint64_t dedicated_video_memory_bytes = 0;
+        uint64_t shared_system_memory_bytes = 0;
+        bool is_software = false;
+        bool supports_shader_model_6_6 = false;
+    };
+
+    /// @brief GPU アダプタの選択ポリシー。
+    enum class AdapterPreference : uint8_t
+    {
+        /// @brief Shader Model 6.6 対応の高性能ハードウェア GPU を優先選択する。
+        HighPerformance = 0,
+        /// @brief @ref ContextOptions::adapter_index で指定したインデックスのアダプタを選択する。
+        ByIndex,
+        /// @brief @ref ContextOptions::adapter_luid で指定した LUID のアダプタを選択する。
+        ByLuid,
+        /// @brief Microsoft WARP ソフトウェアアダプタを明示的に選択する。
+        ForceWarp,
+    };
+
+    /// @brief ハードウェア GPU が利用できない場合の WARP フォールバック制御ポリシー。
+    enum class WarpFallbackPolicy : uint8_t
+    {
+        /// @brief 環境変数 `BARYGRAD_D3D12_WARP` を尊重し、ハードウェア失敗時は WARP へフォールバックする。
+        RespectEnv = 0,
+        /// @brief 環境変数に関わらず、ハードウェア失敗時に WARP へのフォールバックを許可する。
+        Allow,
+        /// @brief WARP への自動フォールバックを禁止し、ハードウェア不可時はエラーを返す。
+        Forbid,
+    };
+
+    /// @brief `Context::create` のアダプタ選択およびコマンド実行挙動を制御するオプション。
+    struct ContextOptions
+    {
+        AdapterPreference preference = AdapterPreference::HighPerformance;
+        uint32_t adapter_index = 0;
+        AdapterLuid adapter_luid{};
+        WarpFallbackPolicy warp_fallback = WarpFallbackPolicy::RespectEnv;
+        /// @brief 1 回のコマンドリスト実行あたりの最大反復数（0 の場合は自動チャンク分割）。
+        int max_iterations_per_submit = 0;
+    };
+
+    /// @brief 環境で利用可能な DXGI アダプタと Shader Model 6.6 対応状況の一覧を取得する。
+    /// @return アダプタ情報配列、または列挙失敗時は `barygrad::Error`。
+    [[nodiscard]] Result<std::vector<AdapterInfo>> enumerate_adapters();
+
     /// @brief Direct3D 12 デバイス、コマンドキュー、およびコンパイル済みコンピュート PSO を所有する実行コンテキスト。
-    /// @details 高性能ハードウェア GPU（Shader Model 6.6 対応）を優先的に選択し、利用できない場合や環境変数
-    /// `BARYGRAD_D3D12_WARP=1` が指定された場合は Microsoft WARP ソフトウェアアダプタへ自動フォールバックする。
     class Context
     {
     public:
-        /// @brief Direct3D 12 実行コンテキストを生成し、全コンピュート PSO を初期化する。
+        /// @brief 既定設定で Direct3D 12 実行コンテキストを生成し、全コンピュート PSO を初期化する。
         /// @return 初期化済み `Context`、または失敗時は `barygrad::Error`。
         [[nodiscard]] static Result<Context> create();
+
+        /// @brief 指定したアダプタ選択・実行オプションで Direct3D 12 実行コンテキストを生成する。
+        /// @param[in] opts アダプタ選択および実行制御オプション。
+        /// @return 初期化済み `Context`、または失敗時は `barygrad::Error`。
+        [[nodiscard]] static Result<Context> create(const ContextOptions &opts);
 
         /// @brief 所有する D3D12 リソースおよび同期イベントを解放する。
         ~Context();
@@ -38,6 +106,29 @@ namespace barygrad::d3d12
         /// @brief コンテキストが有効な D3D12 デバイスを保持しているかを判定する。
         /// @return 有効であれば true。
         [[nodiscard]] bool valid() const noexcept;
+
+        /// @brief 現在このコンテキストが使用しているアダプタの情報を返す。
+        /// @return @ref AdapterInfo への参照。
+        [[nodiscard]] const AdapterInfo &adapter_info() const noexcept;
+
+        /// @brief 現在の実行デバイスが Microsoft WARP ソフトウェアアダプタであるかを返す。
+        /// @return WARP 上で動作していれば true。
+        [[nodiscard]] bool is_warp() const noexcept;
+
+        /// @brief GPU 常駐演算を単一コマンドリスト（必要に応じて TDR 回避自動分割）へ記録開始する。
+        /// @return 成功時は空の値、既に記録中またはコンテキスト無効時は `barygrad::Error`。
+        [[nodiscard]] Result<void> begin_batch();
+
+        /// @brief 記録中のバッチコマンドリストを GPU へ投入し完了まで待機する。
+        /// @return 成功時は空の値、未記録中または実行失敗時は `barygrad::Error`。
+        [[nodiscard]] Result<void> submit_batch();
+
+        /// @brief 記録中のバッチを破棄し通常モードへ戻す（エラー復帰用）。
+        void abort_batch() noexcept;
+
+        /// @brief 現在バッチ記録中であるかを返す。
+        /// @return バッチ記録中であれば true。
+        [[nodiscard]] bool is_recording_batch() const noexcept;
 
         /// @cond INTERNAL
         struct Impl;

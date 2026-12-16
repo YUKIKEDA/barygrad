@@ -9,7 +9,10 @@ cbuffer Constants : register(b0)
   float4x4 model_view_proj;
   uint2 resolution;
   uint num_channels;
-  uint _pad;
+  uint flags_unused;
+  uint num_vertices;
+  uint num_triangles;
+  uint2 _pad2;
 };
 
 StructuredBuffer<ProjectedVertex> proj_verts : register(t0);
@@ -30,7 +33,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
   uint idx = pj * resolution.x + pi;
   GeometryPixel gp = geometry_buffer[idx];
-  if (gp.tri_id == 0)
+  if (gp.tri_id == 0 || gp.tri_id > num_triangles)
     return;
 
   uint img_base = idx * num_channels;
@@ -50,6 +53,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
   uint i0 = indices[3 * tri + 0];
   uint i1 = indices[3 * tri + 1];
   uint i2 = indices[3 * tri + 2];
+  if (i0 >= num_vertices || i1 >= num_vertices || i2 >= num_vertices)
+    return;
 
   ProjectedVertex p0 = proj_verts[i0];
   ProjectedVertex p1 = proj_verts[i1];

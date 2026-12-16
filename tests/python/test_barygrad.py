@@ -172,3 +172,75 @@ def test_torch_autograd_bridge():
     assert pos.grad is not None and torch.any(pos.grad != 0)
     assert colors.grad is not None and torch.any(colors.grad != 0)
     assert losses[-1] < losses[0] * 0.3
+
+
+@pytest.mark.skipif(not bg.HAS_D3D12, reason="D3D12 backend unavailable")
+def test_d3d12_adapters_and_batch_gpu_loop():
+    adapters = bg.d3d12.enumerate_adapters()
+    assert len(adapters) >= 1
+    assert [a.luid for a in adapters] == [a.luid for a in bg.d3d12_enumerate_adapters()]
+    sm66 = [a for a in adapters if a.supports_shader_model_6_6]
+    assert len(sm66) >= 1
+
+    opts = bg.d3d12.ContextOptions()
+    opts.preference = bg.d3d12.AdapterPreference.ByLuid
+    opts.adapter_luid = sm66[0].luid
+    ctx = bg.d3d12.Context(opts)
+    assert ctx.valid()
+    assert ctx.adapter_info.luid == sm66[0].luid
+
+    pos, idx, colors, mvp = _sample_triangle()
+    res = (32, 32)
+    t_geom = bg.cpu.rasterize(pos, idx, mvp, res)
+    t_img = bg.cpu.interpolate(pos, idx, mvp, t_geom, colors)
+    t_aa = bg.cpu.antialias(pos, idx, mvp, t_geom, t_img)
+
+    init_pos = pos.copy()
+    init_pos[0, 0] += 0.12
+
+    d_pos = bg.d3d12.DeviceBuffer.from_numpy(ctx, init_pos)
+    d_idx = bg.d3d12.DeviceBuffer.from_numpy(ctx, idx)
+    d_attr = bg.d3d12.DeviceBuffer.from_numpy(ctx, colors)
+    d_tgt = bg.d3d12.DeviceBuffer.from_numpy(ctx, t_aa)
+
+    n_pix = res[0] * res[1]
+    d_geom = bg.d3d12.DeviceBuffer.create(ctx, n_pix * 16)
+    d_img = bg.d3d12.DeviceBuffer.create(ctx, n_pix * 3 * 4)
+    d_aa = bg.d3d12.DeviceBuffer.create(ctx, n_pix * 3 * 4)
+    d_gaa = bg.d3d12.DeviceBuffer.create(ctx, n_pix * 3 * 4)
+    d_gimg = bg.d3d12.DeviceBuffer.create(ctx, n_pix * 3 * 4)
+    d_guv = bg.d3d12.DeviceBuffer.create(ctx, n_pix * 2 * 4)
+    d_gpos = bg.d3d12.DeviceBuffer.create(ctx, init_pos.nbytes)
+    d_m = bg.d3d12.DeviceBuffer.create(ctx, init_pos.nbytes)
+    d_v = bg.d3d12.DeviceBuffer.create(ctx, init_pos.nbytes)
+    d_loss = bg.d3d12.DeviceBuffer.create(ctx, 4)
+
+    gmesh = bg.d3d12.GpuMeshView(d_pos, d_idx, pos.shape[0], idx.shape[0])
+    rbwd_in = bg.d3d12.GpuRasterizeBackwardInput(dL_d_uv=d_guv)
+    adam_opts = bg.AdamOptions()
+    adam_opts.lr = 0.02
+
+    with ctx.batch():
+        assert ctx.is_recording_batch
+        for step in range(1, 11):
+            bg.d3d12.rasterize_gpu(ctx, gmesh, mvp, res, d_geom)
+            bg.d3d12.interpolate_gpu(ctx, gmesh, mvp, res, d_geom, d_attr, 3, d_img)
+            bg.d3d12.antialias_gpu(ctx, gmesh, mvp, res, d_geom, d_img, 3, d_aa)
+            bg.d3d12.loss_mse_gpu(
+                ctx, res, 3, d_aa, d_tgt, d_gaa,
+                out_loss_scalar=d_loss if step == 10 else None,
+            )
+            bg.d3d12.antialias_backward_gpu(
+                ctx, gmesh, mvp, res, d_geom, d_img, 3, d_gaa, d_gimg, d_gpos
+            )
+            bg.d3d12.interpolate_backward_gpu(
+                ctx, gmesh, mvp, res, d_geom, d_attr, 3, d_gimg, None, d_guv
+            )
+            bg.d3d12.rasterize_backward_gpu(ctx, gmesh, mvp, res, d_geom, rbwd_in, d_gpos)
+            bg.d3d12.adam_step_gpu(ctx, d_pos, d_gpos, d_m, d_v, pos.size, step, adam_opts)
+
+    assert not ctx.is_recording_batch
+    final_loss = float(d_loss.download_f32(ctx)[0])
+    out_pos = d_pos.download_f32(ctx).reshape(pos.shape)
+    assert np.isfinite(final_loss) and final_loss >= 0.0
+    assert not np.allclose(out_pos, init_pos)

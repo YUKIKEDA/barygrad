@@ -146,6 +146,61 @@ namespace
     }
 
 #ifdef BARYGRAD_HAS_D3D12
+    struct PyD3D12BatchGuard
+    {
+        barygrad::d3d12::Context *ctx = nullptr;
+
+        barygrad::d3d12::Context &enter()
+        {
+            nb::gil_scoped_release release;
+            unwrap_result(ctx->begin_batch());
+            return *ctx;
+        }
+
+        bool exit(nb::handle exc_type, nb::handle, nb::handle)
+        {
+            const bool has_exc = !exc_type.is_none();
+            nb::gil_scoped_release release;
+            if (has_exc)
+            {
+                ctx->abort_batch();
+                return false;
+            }
+            unwrap_result(ctx->submit_batch());
+            return false;
+        }
+    };
+
+    struct PyGpuMeshView
+    {
+        nb::object positions_owner;
+        nb::object indices_owner;
+        const barygrad::d3d12::DeviceBuffer *positions = nullptr;
+        const barygrad::d3d12::DeviceBuffer *indices = nullptr;
+        std::size_t num_vertices = 0;
+        std::size_t num_triangles = 0;
+
+        [[nodiscard]] barygrad::d3d12::GpuMeshView to_cpp() const noexcept
+        {
+            return barygrad::d3d12::GpuMeshView{positions, indices, num_vertices, num_triangles};
+        }
+    };
+
+    struct PyGpuRasterizeBackwardInput
+    {
+        nb::object uv_owner;
+        nb::object depth_owner;
+        nb::object clip_w_owner;
+        const barygrad::d3d12::DeviceBuffer *dL_d_uv = nullptr;
+        const barygrad::d3d12::DeviceBuffer *dL_d_depth = nullptr;
+        const barygrad::d3d12::DeviceBuffer *dL_d_clip_w = nullptr;
+
+        [[nodiscard]] barygrad::d3d12::GpuRasterizeBackwardInput to_cpp() const noexcept
+        {
+            return barygrad::d3d12::GpuRasterizeBackwardInput{dL_d_uv, dL_d_depth, dL_d_clip_w};
+        }
+    };
+
     struct PyD3D12Optimizer
     {
         barygrad::d3d12::Optimizer opt;
@@ -584,15 +639,179 @@ NB_MODULE(_barygrad, m)
 #ifdef BARYGRAD_HAS_D3D12
     auto d3d12 = m.def_submodule("d3d12", "Direct3D 12 GPU differentiable rasterization backend");
 
+    nb::class_<barygrad::d3d12::AdapterLuid>(d3d12, "AdapterLuid")
+        .def(nb::init<>())
+        .def(nb::init<uint32_t, int32_t>(), "low"_a, "high"_a)
+        .def_rw("low", &barygrad::d3d12::AdapterLuid::low)
+        .def_rw("high", &barygrad::d3d12::AdapterLuid::high)
+        .def("__eq__", [](const barygrad::d3d12::AdapterLuid &a, const barygrad::d3d12::AdapterLuid &b)
+             { return a == b; });
+
+    nb::class_<barygrad::d3d12::AdapterInfo>(d3d12, "AdapterInfo")
+        .def_ro("index", &barygrad::d3d12::AdapterInfo::index)
+        .def_ro("name", &barygrad::d3d12::AdapterInfo::name)
+        .def_ro("vendor_id", &barygrad::d3d12::AdapterInfo::vendor_id)
+        .def_ro("device_id", &barygrad::d3d12::AdapterInfo::device_id)
+        .def_ro("luid", &barygrad::d3d12::AdapterInfo::luid)
+        .def_ro("dedicated_video_memory_bytes", &barygrad::d3d12::AdapterInfo::dedicated_video_memory_bytes)
+        .def_ro("shared_system_memory_bytes", &barygrad::d3d12::AdapterInfo::shared_system_memory_bytes)
+        .def_ro("is_software", &barygrad::d3d12::AdapterInfo::is_software)
+        .def_ro("supports_shader_model_6_6", &barygrad::d3d12::AdapterInfo::supports_shader_model_6_6)
+        .def("__repr__", [](const barygrad::d3d12::AdapterInfo &info)
+             { return "AdapterInfo(index=" + std::to_string(info.index) + ", name='" + info.name + "', sm66=" + (info.supports_shader_model_6_6 ? "True" : "False") + ")"; });
+
+    nb::enum_<barygrad::d3d12::AdapterPreference>(d3d12, "AdapterPreference")
+        .value("HighPerformance", barygrad::d3d12::AdapterPreference::HighPerformance)
+        .value("ByIndex", barygrad::d3d12::AdapterPreference::ByIndex)
+        .value("ByLuid", barygrad::d3d12::AdapterPreference::ByLuid)
+        .value("ForceWarp", barygrad::d3d12::AdapterPreference::ForceWarp);
+
+    nb::enum_<barygrad::d3d12::WarpFallbackPolicy>(d3d12, "WarpFallbackPolicy")
+        .value("RespectEnv", barygrad::d3d12::WarpFallbackPolicy::RespectEnv)
+        .value("Allow", barygrad::d3d12::WarpFallbackPolicy::Allow)
+        .value("Forbid", barygrad::d3d12::WarpFallbackPolicy::Forbid);
+
+    nb::class_<barygrad::d3d12::ContextOptions>(d3d12, "ContextOptions")
+        .def(nb::init<>())
+        .def_rw("preference", &barygrad::d3d12::ContextOptions::preference)
+        .def_rw("adapter_index", &barygrad::d3d12::ContextOptions::adapter_index)
+        .def_rw("adapter_luid", &barygrad::d3d12::ContextOptions::adapter_luid)
+        .def_rw("warp_fallback", &barygrad::d3d12::ContextOptions::warp_fallback)
+        .def_rw("max_iterations_per_submit", &barygrad::d3d12::ContextOptions::max_iterations_per_submit);
+
+    d3d12.def("enumerate_adapters", []()
+              { return unwrap_result(barygrad::d3d12::enumerate_adapters()); });
+    m.def("d3d12_enumerate_adapters", []()
+          { return unwrap_result(barygrad::d3d12::enumerate_adapters()); });
+
+    nb::class_<PyD3D12BatchGuard>(d3d12, "_BatchGuard")
+        .def("__enter__", &PyD3D12BatchGuard::enter, nb::rv_policy::reference_internal)
+        .def("__exit__", &PyD3D12BatchGuard::exit, "exc_type"_a.none(), "exc_val"_a.none(), "exc_tb"_a.none());
+
     nb::class_<barygrad::d3d12::Context>(d3d12, "Context")
-        .def("__init__", [](barygrad::d3d12::Context *self)
+        .def("__init__", [](barygrad::d3d12::Context *self, const barygrad::d3d12::ContextOptions &options)
              {
-                 auto res = barygrad::d3d12::Context::create();
+                 auto res = barygrad::d3d12::Context::create(options);
                  new (self) barygrad::d3d12::Context(unwrap_result(std::move(res)));
+             },
+             "options"_a = barygrad::d3d12::ContextOptions{})
+        .def_static("create", [](const barygrad::d3d12::ContextOptions &options)
+                    { return unwrap_result(barygrad::d3d12::Context::create(options)); },
+                    "options"_a = barygrad::d3d12::ContextOptions{})
+        .def("valid", &barygrad::d3d12::Context::valid)
+        .def_prop_ro("adapter_info", &barygrad::d3d12::Context::adapter_info, nb::rv_policy::reference_internal)
+        .def_prop_ro("is_warp", &barygrad::d3d12::Context::is_warp)
+        .def("begin_batch", [](barygrad::d3d12::Context &self)
+             {
+                 nb::gil_scoped_release release;
+                 unwrap_result(self.begin_batch());
              })
-        .def_static("create", []()
-                    { return unwrap_result(barygrad::d3d12::Context::create()); })
-        .def("valid", &barygrad::d3d12::Context::valid);
+        .def("submit_batch", [](barygrad::d3d12::Context &self)
+             {
+                 nb::gil_scoped_release release;
+                 unwrap_result(self.submit_batch());
+             })
+        .def("abort_batch", &barygrad::d3d12::Context::abort_batch)
+        .def_prop_ro("is_recording_batch", &barygrad::d3d12::Context::is_recording_batch)
+        .def("batch", [](barygrad::d3d12::Context &self)
+             { return PyD3D12BatchGuard{&self}; }, nb::keep_alive<0, 1>());
+
+    nb::class_<barygrad::d3d12::DeviceBuffer>(d3d12, "DeviceBuffer")
+        .def_static("create", [](barygrad::d3d12::Context &ctx, std::size_t size_bytes)
+                    {
+                        nb::gil_scoped_release release;
+                        return unwrap_result(barygrad::d3d12::DeviceBuffer::create(ctx, size_bytes));
+                    },
+                    "ctx"_a, "size_bytes"_a)
+        .def_static("from_numpy", [](barygrad::d3d12::Context &ctx, nb::ndarray<nb::c_contig, nb::device::cpu> arr)
+                    {
+                        const std::size_t nbytes = arr.size() * arr.itemsize();
+                        const std::span<const std::byte> bytes(
+                            reinterpret_cast<const std::byte *>(arr.data()), nbytes);
+                        nb::gil_scoped_release release;
+                        return unwrap_result(barygrad::d3d12::DeviceBuffer::from_bytes(ctx, bytes));
+                    },
+                    "ctx"_a, "data"_a)
+        .def("upload", [](barygrad::d3d12::DeviceBuffer &self, barygrad::d3d12::Context &ctx, nb::ndarray<nb::c_contig, nb::device::cpu> arr)
+             {
+                 const std::size_t nbytes = arr.size() * arr.itemsize();
+                 const std::span<const std::byte> bytes(
+                     reinterpret_cast<const std::byte *>(arr.data()), nbytes);
+                 nb::gil_scoped_release release;
+                 unwrap_result(self.upload_bytes(ctx, bytes));
+             },
+             "ctx"_a, "data"_a)
+        .def("download_f32", [](const barygrad::d3d12::DeviceBuffer &self, barygrad::d3d12::Context &ctx)
+             {
+                 if (self.size_bytes() % sizeof(float) != 0)
+                     throw nb::value_error("DeviceBuffer size_bytes is not a multiple of 4 for float32");
+                 const std::size_t n = self.size_bytes() / sizeof(float);
+                 std::vector<float> out(n);
+                 {
+                     nb::gil_scoped_release release;
+                     unwrap_result(self.download(ctx, std::span<float>(out)));
+                 }
+                 return make_numpy_array(std::move(out), {n});
+             },
+             "ctx"_a)
+        .def("download_u32", [](const barygrad::d3d12::DeviceBuffer &self, barygrad::d3d12::Context &ctx)
+             {
+                 if (self.size_bytes() % sizeof(uint32_t) != 0)
+                     throw nb::value_error("DeviceBuffer size_bytes is not a multiple of 4 for uint32");
+                 const std::size_t n = self.size_bytes() / sizeof(uint32_t);
+                 std::vector<uint32_t> out(n);
+                 {
+                     nb::gil_scoped_release release;
+                     unwrap_result(self.download(ctx, std::span<uint32_t>(out)));
+                 }
+                 return make_numpy_array(std::move(out), {n});
+             },
+             "ctx"_a)
+        .def("download_bytes", [](const barygrad::d3d12::DeviceBuffer &self, barygrad::d3d12::Context &ctx)
+             {
+                 std::vector<std::byte> out(self.size_bytes());
+                 {
+                     nb::gil_scoped_release release;
+                     unwrap_result(self.download_bytes(ctx, std::span<std::byte>(out)));
+                 }
+                 return nb::bytes(reinterpret_cast<const char *>(out.data()), out.size());
+             },
+             "ctx"_a)
+        .def("clear_zero", [](barygrad::d3d12::DeviceBuffer &self, barygrad::d3d12::Context &ctx)
+             {
+                 nb::gil_scoped_release release;
+                 unwrap_result(self.clear_zero(ctx));
+             },
+             "ctx"_a)
+        .def("fill_u32", [](barygrad::d3d12::DeviceBuffer &self, barygrad::d3d12::Context &ctx, uint32_t value)
+             {
+                 nb::gil_scoped_release release;
+                 unwrap_result(self.fill_u32(ctx, value));
+             },
+             "ctx"_a, "value"_a)
+        .def_prop_ro("size_bytes", &barygrad::d3d12::DeviceBuffer::size_bytes)
+        .def("valid", &barygrad::d3d12::DeviceBuffer::valid);
+
+    nb::class_<PyGpuMeshView>(d3d12, "GpuMeshView")
+        .def("__init__", [](PyGpuMeshView *self, const nb::object &positions_obj, const nb::object &indices_obj, std::size_t num_vertices, std::size_t num_triangles)
+             {
+                 auto &pos = nb::cast<const barygrad::d3d12::DeviceBuffer &>(positions_obj);
+                 auto &idx = nb::cast<const barygrad::d3d12::DeviceBuffer &>(indices_obj);
+                 new (self) PyGpuMeshView{positions_obj, indices_obj, &pos, &idx, num_vertices, num_triangles};
+             },
+             "positions"_a, "indices"_a, "num_vertices"_a, "num_triangles"_a)
+        .def_ro("num_vertices", &PyGpuMeshView::num_vertices)
+        .def_ro("num_triangles", &PyGpuMeshView::num_triangles);
+
+    nb::class_<PyGpuRasterizeBackwardInput>(d3d12, "GpuRasterizeBackwardInput")
+        .def("__init__", [](PyGpuRasterizeBackwardInput *self, const nb::object &uv_obj, const nb::object &depth_obj, const nb::object &clip_w_obj)
+             {
+                 const barygrad::d3d12::DeviceBuffer *p_uv = uv_obj.is_none() ? nullptr : &nb::cast<const barygrad::d3d12::DeviceBuffer &>(uv_obj);
+                 const barygrad::d3d12::DeviceBuffer *p_depth = depth_obj.is_none() ? nullptr : &nb::cast<const barygrad::d3d12::DeviceBuffer &>(depth_obj);
+                 const barygrad::d3d12::DeviceBuffer *p_w = clip_w_obj.is_none() ? nullptr : &nb::cast<const barygrad::d3d12::DeviceBuffer &>(clip_w_obj);
+                 new (self) PyGpuRasterizeBackwardInput{uv_obj, depth_obj, clip_w_obj, p_uv, p_depth, p_w};
+             },
+             "dL_d_uv"_a = nb::none(), "dL_d_depth"_a = nb::none(), "dL_d_clip_w"_a = nb::none());
 
     nb::class_<barygrad::d3d12::PassTiming>(d3d12, "PassTiming")
         .def_ro("name", &barygrad::d3d12::PassTiming::name)
@@ -798,5 +1017,113 @@ NB_MODULE(_barygrad, m)
                   return scalar_to_numpy(std::move(out));
               },
               "ctx"_a, "positions"_a, "indices"_a, "mvp"_a, "resolution"_a, "opts"_a = barygrad::RasterizeOptions{});
+
+    // GPU-resident batch-aware ops
+    d3d12.def("rasterize_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, barygrad::d3d12::DeviceBuffer &out_geom, barygrad::d3d12::DeviceBuffer *scratch_depth_id, const barygrad::RasterizeOptions &opts)
+              {
+                  const auto m = mesh.to_cpp();
+                  const auto mvp = to_mat4(mvp_arr);
+                  const auto res = to_resolution(res_arg);
+                  nb::gil_scoped_release release;
+                  unwrap_result(barygrad::d3d12::rasterize_gpu(ctx, m, mvp, res, out_geom, scratch_depth_id, opts));
+              },
+              "ctx"_a, "mesh"_a, "mvp"_a, "resolution"_a, "out_geom"_a, "scratch_depth_id"_a = nb::none(), "opts"_a = barygrad::RasterizeOptions{});
+
+    d3d12.def("interpolate_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::d3d12::DeviceBuffer &geom, const barygrad::d3d12::DeviceBuffer &vtx_attr, int num_channels, barygrad::d3d12::DeviceBuffer &out_image, float background_value)
+              {
+                  const auto m = mesh.to_cpp();
+                  const auto mvp = to_mat4(mvp_arr);
+                  const auto res = to_resolution(res_arg);
+                  nb::gil_scoped_release release;
+                  unwrap_result(barygrad::d3d12::interpolate_gpu(ctx, m, mvp, res, geom, vtx_attr, num_channels, out_image, background_value));
+              },
+              "ctx"_a, "mesh"_a, "mvp"_a, "resolution"_a, "geom"_a, "vtx_attr"_a, "num_channels"_a, "out_image"_a, "background_value"_a = 0.0f);
+
+    d3d12.def("texture_gpu", [](barygrad::d3d12::Context &ctx, const barygrad::d3d12::DeviceBuffer &tex, const ResolutionArg &tex_res_arg, int num_channels, const barygrad::d3d12::DeviceBuffer &uv_image, const ResolutionArg &img_res_arg, const barygrad::d3d12::DeviceBuffer &geom, barygrad::d3d12::DeviceBuffer &out_image, const barygrad::TextureOptions &opts)
+              {
+                  const auto tex_res = to_resolution(tex_res_arg);
+                  const auto img_res = to_resolution(img_res_arg);
+                  nb::gil_scoped_release release;
+                  unwrap_result(barygrad::d3d12::texture_gpu(ctx, tex, tex_res, num_channels, uv_image, img_res, geom, out_image, opts));
+              },
+              "ctx"_a, "tex"_a, "tex_resolution"_a, "num_channels"_a, "uv_image"_a, "img_resolution"_a, "geom"_a, "out_image"_a, "opts"_a = barygrad::TextureOptions{});
+
+    d3d12.def("antialias_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::d3d12::DeviceBuffer &geom, const barygrad::d3d12::DeviceBuffer &image, int num_channels, barygrad::d3d12::DeviceBuffer &out_aa)
+              {
+                  const auto m = mesh.to_cpp();
+                  const auto mvp = to_mat4(mvp_arr);
+                  const auto res = to_resolution(res_arg);
+                  nb::gil_scoped_release release;
+                  unwrap_result(barygrad::d3d12::antialias_gpu(ctx, m, mvp, res, geom, image, num_channels, out_aa));
+              },
+              "ctx"_a, "mesh"_a, "mvp"_a, "resolution"_a, "geom"_a, "image"_a, "num_channels"_a, "out_aa"_a);
+
+    d3d12.def("loss_mse_gpu", [](barygrad::d3d12::Context &ctx, const ResolutionArg &res_arg, int num_channels, const barygrad::d3d12::DeviceBuffer &pred_image, const barygrad::d3d12::DeviceBuffer &target_image, barygrad::d3d12::DeviceBuffer &out_dL_d_image, const barygrad::d3d12::DeviceBuffer *geom, const barygrad::d3d12::DeviceBuffer *target_depth, float depth_weight, barygrad::d3d12::DeviceBuffer *out_dL_d_depth, barygrad::d3d12::DeviceBuffer *out_loss_scalar)
+              {
+                  const auto res = to_resolution(res_arg);
+                  nb::gil_scoped_release release;
+                  unwrap_result(barygrad::d3d12::loss_mse_gpu(
+                      ctx, res, num_channels, pred_image, target_image, out_dL_d_image,
+                      geom, target_depth, depth_weight, out_dL_d_depth, out_loss_scalar));
+              },
+              "ctx"_a, "resolution"_a, "num_channels"_a, "pred_image"_a, "target_image"_a, "out_dL_d_image"_a,
+              "geom"_a = nb::none(), "target_depth"_a = nb::none(), "depth_weight"_a = 0.0f,
+              "out_dL_d_depth"_a = nb::none(), "out_loss_scalar"_a = nb::none());
+
+    d3d12.def("rasterize_backward_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::d3d12::DeviceBuffer &geom, const PyGpuRasterizeBackwardInput &grad_in, barygrad::d3d12::DeviceBuffer &dL_d_positions)
+              {
+                  const auto m = mesh.to_cpp();
+                  const auto mvp = to_mat4(mvp_arr);
+                  const auto res = to_resolution(res_arg);
+                  const auto gin = grad_in.to_cpp();
+                  nb::gil_scoped_release release;
+                  unwrap_result(barygrad::d3d12::rasterize_backward_gpu(ctx, m, mvp, res, geom, gin, dL_d_positions));
+              },
+              "ctx"_a, "mesh"_a, "mvp"_a, "resolution"_a, "geom"_a, "grad_in"_a, "dL_d_positions"_a);
+
+    d3d12.def("interpolate_backward_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::d3d12::DeviceBuffer &geom, const barygrad::d3d12::DeviceBuffer &vtx_attr, int num_channels, const barygrad::d3d12::DeviceBuffer &dL_d_image, barygrad::d3d12::DeviceBuffer *dL_d_vtx_attr, barygrad::d3d12::DeviceBuffer &dL_d_uv, barygrad::d3d12::DeviceBuffer *dL_d_clip_w)
+              {
+                  const auto m = mesh.to_cpp();
+                  const auto mvp = to_mat4(mvp_arr);
+                  const auto res = to_resolution(res_arg);
+                  nb::gil_scoped_release release;
+                  unwrap_result(barygrad::d3d12::interpolate_backward_gpu(
+                      ctx, m, mvp, res, geom, vtx_attr, num_channels, dL_d_image,
+                      dL_d_vtx_attr, dL_d_uv, dL_d_clip_w));
+              },
+              "ctx"_a, "mesh"_a, "mvp"_a, "resolution"_a, "geom"_a, "vtx_attr"_a, "num_channels"_a, "dL_d_image"_a,
+              "dL_d_vtx_attr"_a.none(), "dL_d_uv"_a, "dL_d_clip_w"_a = nb::none());
+
+    d3d12.def("texture_backward_gpu", [](barygrad::d3d12::Context &ctx, const barygrad::d3d12::DeviceBuffer &tex, const ResolutionArg &tex_res_arg, int num_channels, const barygrad::d3d12::DeviceBuffer &uv_image, const ResolutionArg &img_res_arg, const barygrad::d3d12::DeviceBuffer &geom, const barygrad::d3d12::DeviceBuffer &dL_d_image, barygrad::d3d12::DeviceBuffer *dL_d_tex, barygrad::d3d12::DeviceBuffer *dL_d_uv_image, const barygrad::TextureOptions &opts)
+              {
+                  const auto tex_res = to_resolution(tex_res_arg);
+                  const auto img_res = to_resolution(img_res_arg);
+                  nb::gil_scoped_release release;
+                  unwrap_result(barygrad::d3d12::texture_backward_gpu(
+                      ctx, tex, tex_res, num_channels, uv_image, img_res, geom, dL_d_image,
+                      dL_d_tex, dL_d_uv_image, opts));
+              },
+              "ctx"_a, "tex"_a, "tex_resolution"_a, "num_channels"_a, "uv_image"_a, "img_resolution"_a, "geom"_a, "dL_d_image"_a,
+              "dL_d_tex"_a = nb::none(), "dL_d_uv_image"_a = nb::none(), "opts"_a = barygrad::TextureOptions{});
+
+    d3d12.def("antialias_backward_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::d3d12::DeviceBuffer &geom, const barygrad::d3d12::DeviceBuffer &image, int num_channels, const barygrad::d3d12::DeviceBuffer &dL_d_aa, barygrad::d3d12::DeviceBuffer &dL_d_image, barygrad::d3d12::DeviceBuffer &dL_d_positions)
+              {
+                  const auto m = mesh.to_cpp();
+                  const auto mvp = to_mat4(mvp_arr);
+                  const auto res = to_resolution(res_arg);
+                  nb::gil_scoped_release release;
+                  unwrap_result(barygrad::d3d12::antialias_backward_gpu(
+                      ctx, m, mvp, res, geom, image, num_channels, dL_d_aa, dL_d_image, dL_d_positions));
+              },
+              "ctx"_a, "mesh"_a, "mvp"_a, "resolution"_a, "geom"_a, "image"_a, "num_channels"_a, "dL_d_aa"_a, "dL_d_image"_a, "dL_d_positions"_a);
+
+    d3d12.def("adam_step_gpu", [](barygrad::d3d12::Context &ctx, barygrad::d3d12::DeviceBuffer &params, barygrad::d3d12::DeviceBuffer &grads, barygrad::d3d12::DeviceBuffer &exp_avg, barygrad::d3d12::DeviceBuffer &exp_avg_sq, std::size_t num_floats, uint64_t step, const barygrad::AdamOptions &opts, float lr, bool zero_grad)
+              {
+                  nb::gil_scoped_release release;
+                  unwrap_result(barygrad::d3d12::adam_step_gpu(
+                      ctx, params, grads, exp_avg, exp_avg_sq, num_floats, step, opts, lr, zero_grad));
+              },
+              "ctx"_a, "params"_a, "grads"_a, "exp_avg"_a, "exp_avg_sq"_a, "num_floats"_a, "step"_a,
+              "opts"_a = barygrad::AdamOptions{}, "lr"_a = -1.0f, "zero_grad"_a = true);
 #endif
 }

@@ -23,7 +23,8 @@ static const uint kGridStride1D = 65535u * 256u;
 [numthreads(256, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID)
 {
-  for (uint idx = tid.x; idx < num_floats; idx += kGridStride1D)
+  uint idx = tid.x;
+  while (idx < num_floats)
   {
     const float grad = asfloat(dL_d_positions_u32[idx]);
     if (isfinite(grad))
@@ -42,5 +43,9 @@ void main(uint3 tid : SV_DispatchThreadID)
     {
       dL_d_positions_u32[idx] = 0u;
     }
+
+    if (kGridStride1D > num_floats - idx)
+      break;
+    idx += kGridStride1D;
   }
 }

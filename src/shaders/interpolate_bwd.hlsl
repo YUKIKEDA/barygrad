@@ -7,6 +7,9 @@ cbuffer Constants : register(b0)
   uint2 resolution;
   uint num_channels;
   uint flags; // bit 0: write_attr, bit 1: write_clip_w
+  uint num_vertices;
+  uint num_triangles;
+  uint2 _pad;
 };
 
 StructuredBuffer<float> positions : register(t0);
@@ -35,7 +38,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
   uint idx = pj * resolution.x + pi;
   GeometryPixel gp = geometry_buffer[idx];
-  if (gp.tri_id == 0)
+  if (gp.tri_id == 0 || gp.tri_id > num_triangles)
   {
     dL_d_uv[idx] = float2(0.0f, 0.0f);
     return;
@@ -45,6 +48,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
   uint i0 = indices[3 * tri + 0];
   uint i1 = indices[3 * tri + 1];
   uint i2 = indices[3 * tri + 2];
+  if (i0 >= num_vertices || i1 >= num_vertices || i2 >= num_vertices)
+  {
+    dL_d_uv[idx] = float2(0.0f, 0.0f);
+    return;
+  }
 
   float u = gp.u;
   float v = gp.v;

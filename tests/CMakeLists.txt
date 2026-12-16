@@ -5,6 +5,7 @@ set(_test_sources
   test_gradient_check.cpp
   test_reference_compare.cpp
   test_texture_and_clip.cpp
+  test_wave1_device_safety_buffers.cpp
 )
 
 if(BARYGRAD_ENABLE_D3D12)

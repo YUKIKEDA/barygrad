@@ -9,7 +9,10 @@ cbuffer Constants : register(b0)
   float4x4 model_view_proj;
   uint2 resolution;
   uint num_channels;
-  uint _pad;
+  uint flags_unused;
+  uint num_vertices;
+  uint num_triangles;
+  uint2 _pad2;
 };
 
 StructuredBuffer<ProjectedVertex> proj_verts : register(t0);
@@ -74,10 +77,12 @@ EdgeInfo find_silhouette_edge(float px, float py, float qx, float qy, uint tri_p
   uint tris[2] = {tri_p, tri_q};
   [unroll] for (int t = 0; t < 2; ++t)
   {
-    if (tris[t] == 0)
+    if (tris[t] == 0 || tris[t] > num_triangles)
       continue;
     uint ti = tris[t] - 1;
     uint v0 = indices[3 * ti + 0], v1 = indices[3 * ti + 1], v2 = indices[3 * ti + 2];
+    if (v0 >= num_vertices || v1 >= num_vertices || v2 >= num_vertices)
+      continue;
     float2 s0 = proj_verts[v0].scr;
     float2 s1 = proj_verts[v1].scr;
     float2 s2 = proj_verts[v2].scr;
@@ -258,11 +263,15 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3
   }
 
   // Directly execute InterpolateBwd + RasterizeBwd using register-resident dL_d_img (g_c)
+  if (tri_p == 0 || tri_p > num_triangles)
+    return;
   GeometryPixel gp = geometry_buffer[idx];
   uint tri = tri_p - 1;
   uint i0 = indices[3 * tri + 0];
   uint i1 = indices[3 * tri + 1];
   uint i2 = indices[3 * tri + 2];
+  if (i0 >= num_vertices || i1 >= num_vertices || i2 >= num_vertices)
+    return;
 
   ProjectedVertex p0 = proj_verts[i0];
   ProjectedVertex p1 = proj_verts[i1];

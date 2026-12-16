@@ -7,6 +7,9 @@ cbuffer Constants : register(b0)
   uint2 resolution;
   uint num_channels;
   uint accumulate_loss; // 1 = accumulate scalar loss into loss_accum_u32[0], 0 = skip
+  uint num_vertices;
+  uint num_triangles;
+  uint2 _pad;
 };
 
 StructuredBuffer<ProjectedVertex> proj_verts : register(t0);
@@ -64,10 +67,12 @@ EdgeInfo find_silhouette_edge(float px, float py, float qx, float qy, uint tri_p
   uint tris[2] = {tri_p, tri_q};
   [unroll] for (int t = 0; t < 2; ++t)
   {
-    if (tris[t] == 0)
+    if (tris[t] == 0 || tris[t] > num_triangles)
       continue;
     uint ti = tris[t] - 1;
     uint v0 = indices[3 * ti + 0], v1 = indices[3 * ti + 1], v2 = indices[3 * ti + 2];
+    if (v0 >= num_vertices || v1 >= num_vertices || v2 >= num_vertices)
+      continue;
     float2 s0 = proj_verts[v0].scr;
     float2 s1 = proj_verts[v1].scr;
     float2 s2 = proj_verts[v2].scr;

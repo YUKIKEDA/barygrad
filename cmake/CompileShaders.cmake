@@ -29,6 +29,8 @@ function(barygrad_compile_shaders TARGET_NAME OUT_HEADER_DIR)
     texture_bwd
     loss_mse
     vertex_update
+    buffer_fill_u32
+    clip_w_bwd
   )
 
   set(_generated_headers "")

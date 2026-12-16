@@ -1,5 +1,6 @@
 #pragma once
 
+#include "barygrad/d3d12/buffer.hpp"
 #include "barygrad/d3d12/context.hpp"
 #include "barygrad/types.hpp"
 
@@ -65,6 +66,8 @@ enum class ShaderId : std::size_t
   TextureBwd,
   LossMse,
   VertexUpdate,
+  BufferFillU32,
+  ClipWBwd,
   Count
 };
 
@@ -127,7 +130,19 @@ struct GpuBuffer
       nullptr,
       IID_PPV_ARGS(&buf.resource));
   if (FAILED(hr))
-    return std::unexpected(make_hr_error("CreateCommittedResource failed", hr));
+  {
+    const HRESULT removed = device->GetDeviceRemovedReason();
+    std::string msg = std::format(
+        "CreateCommittedResource({} bytes, heap={}) failed: HRESULT 0x{:08X}",
+        alloc_size,
+        static_cast<int>(heap_type),
+        static_cast<uint32_t>(hr));
+    if (hr == E_OUTOFMEMORY)
+      msg += " (out of GPU memory)";
+    if (removed != S_OK)
+      msg += std::format(" (device removed reason: 0x{:08X})", static_cast<uint32_t>(removed));
+    return std::unexpected(Error{ErrorCode::DeviceError, std::move(msg)});
+  }
 
   return buf;
 }
@@ -232,6 +247,18 @@ inline void uav_barrier(ID3D12GraphicsCommandList *cmd, ID3D12Resource *resource
   barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
   barrier.UAV.pResource = resource;
   cmd->ResourceBarrier(1, &barrier);
+}
+
+inline void transition_uav(ID3D12GraphicsCommandList *cmd, GpuBuffer &buf)
+{
+  if (buf.state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+  {
+    uav_barrier(cmd, buf.resource.Get());
+  }
+  else
+  {
+    transition(cmd, buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  }
 }
 
 inline void copy_to_default(
@@ -427,6 +454,13 @@ struct alignas(16) HlslMat4
 namespace barygrad::d3d12
 {
 
+struct DeviceBuffer::Impl
+{
+  detail::GpuBuffer gpu;
+  std::size_t logical_size_bytes = 0;
+  ID3D12Device *owner_device = nullptr;
+};
+
 struct Context::Impl
 {
   detail::ComPtr<ID3D12Device> device;
@@ -437,12 +471,14 @@ struct Context::Impl
   HANDLE fence_event = nullptr;
   UINT64 fence_value = 0;
   bool is_warp = false;
+  AdapterInfo adapter_info{};
+  ContextOptions options{};
+  bool in_batch = false;
+  uint64_t batch_work_units = 0;
 
   detail::ComPtr<ID3D12RootSignature> root_sig;
   std::array<detail::ComPtr<ID3D12PipelineState>, static_cast<std::size_t>(detail::ShaderId::Count)> psos;
   detail::ScratchPool scratch;
-  detail::GpuBuffer d_clear_depth_id;
-  UINT64 d_clear_depth_id_pixels = 0;
 
   ~Impl()
   {
@@ -477,15 +513,139 @@ struct Context::Impl
     ++fence_value;
     hr = queue->Signal(fence.Get(), fence_value);
     if (FAILED(hr))
+    {
+      const HRESULT removed = device->GetDeviceRemovedReason();
+      if (removed != S_OK)
+        return std::unexpected(detail::make_hr_error("CommandQueue::Signal failed (device removed / TDR)", removed));
       return std::unexpected(detail::make_hr_error("CommandQueue::Signal failed", hr));
+    }
 
-    if (fence->GetCompletedValue() < fence_value)
+    const UINT64 initial_completed = fence->GetCompletedValue();
+    if (initial_completed == UINT64_MAX)
+    {
+      const HRESULT removed = device->GetDeviceRemovedReason();
+      return std::unexpected(detail::make_hr_error("D3D12 device removed before fence completion (possible TDR)", removed));
+    }
+
+    if (initial_completed < fence_value)
     {
       hr = fence->SetEventOnCompletion(fence_value, fence_event);
       if (FAILED(hr))
         return std::unexpected(detail::make_hr_error("Fence::SetEventOnCompletion failed", hr));
       WaitForSingleObject(fence_event, INFINITE);
+      if (fence->GetCompletedValue() == UINT64_MAX)
+      {
+        const HRESULT removed = device->GetDeviceRemovedReason();
+        return std::unexpected(detail::make_hr_error("D3D12 device removed during GPU execution (possible TDR)", removed));
+      }
     }
+
+    const HRESULT removed = device->GetDeviceRemovedReason();
+    if (FAILED(removed))
+      return std::unexpected(detail::make_hr_error("D3D12 device removed after execution", removed));
+
+    return {};
+  }
+
+  [[nodiscard]] uint64_t auto_tdr_work_limit() const noexcept
+  {
+    return is_warp ? 8'000'000ULL : 80'000'000ULL;
+  }
+
+  [[nodiscard]] Result<void> begin_batch()
+  {
+    if (in_batch)
+      return std::unexpected(Error{ErrorCode::InvalidArgument, "D3D12 batch is already recording"});
+    scratch.reset_cursors();
+    if (auto ok = begin_commands(); !ok)
+      return std::unexpected(ok.error());
+    in_batch = true;
+    batch_work_units = 0;
+    return {};
+  }
+
+  [[nodiscard]] Result<void> submit_batch()
+  {
+    if (!in_batch)
+      return std::unexpected(Error{ErrorCode::InvalidArgument, "No active D3D12 batch to submit"});
+    in_batch = false;
+    batch_work_units = 0;
+    return submit_and_wait();
+  }
+
+  void abort_batch() noexcept
+  {
+    if (in_batch)
+    {
+      cmd_list->Close();
+      in_batch = false;
+      batch_work_units = 0;
+    }
+  }
+
+  [[nodiscard]] Result<void> maybe_flush_batch_for_tdr(uint64_t work_units)
+  {
+    if (!in_batch)
+      return {};
+    const uint64_t limit = auto_tdr_work_limit();
+    if (batch_work_units > 0 && work_units <= limit && (batch_work_units + work_units) > limit)
+    {
+      if (auto ok = submit_and_wait(); !ok)
+      {
+        in_batch = false;
+        batch_work_units = 0;
+        return std::unexpected(ok.error());
+      }
+      scratch.reset_cursors();
+      if (auto ok = begin_commands(); !ok)
+      {
+        in_batch = false;
+        batch_work_units = 0;
+        return std::unexpected(ok.error());
+      }
+      batch_work_units = work_units;
+    }
+    else
+    {
+      batch_work_units += work_units;
+    }
+    return {};
+  }
+
+  [[nodiscard]] Result<void> fill_u32(
+      detail::GpuBuffer &dst,
+      UINT64 num_u32,
+      uint32_t fill_lo,
+      uint32_t fill_hi = 0,
+      bool use_64bit_pair = false)
+  {
+    if (num_u32 == 0)
+      return {};
+    if (num_u32 > static_cast<UINT64>(UINT32_MAX))
+      return std::unexpected(Error{ErrorCode::InvalidArgument, "fill_u32 element count exceeds uint32 range"});
+
+    struct BufferFillCb
+    {
+      uint32_t num_u32;
+      uint32_t fill_lo;
+      uint32_t fill_hi;
+      uint32_t use_64bit_pair;
+    };
+    const BufferFillCb cb{
+        static_cast<uint32_t>(num_u32),
+        fill_lo,
+        fill_hi,
+        use_64bit_pair ? 1u : 0u};
+    auto *cbuf = scratch.acquire_cbv(device.Get(), &cb, sizeof(cb));
+    if (cbuf == nullptr)
+      return std::unexpected(Error{ErrorCode::DeviceError, "Failed to acquire BufferFillU32 constant buffer"});
+
+    detail::transition_uav(cmd_list.Get(), dst);
+    cmd_list->SetPipelineState(pso(detail::ShaderId::BufferFillU32));
+    cmd_list->SetComputeRootConstantBufferView(detail::kRootCbv0, cbuf->gpu_va());
+    cmd_list->SetComputeRootUnorderedAccessView(detail::kRootUav0, dst.gpu_va());
+    cmd_list->Dispatch(detail::dispatch_groups_1d(static_cast<std::size_t>(num_u32)), 1, 1);
+    detail::uav_barrier(cmd_list.Get(), dst.resource.Get());
     return {};
   }
 

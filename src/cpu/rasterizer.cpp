@@ -1,6 +1,7 @@
 #include "barygrad/cpu/ops.hpp"
 #include "core/math_internal.hpp"
 #include "core/parallel.hpp"
+#include "core/validation_internal.hpp"
 
 #include <algorithm>
 #include <array>
@@ -236,10 +237,12 @@ Result<void> rasterize(
     GeometryBuffer &out_geom,
     const RasterizeOptions &opts)
 {
-    if (!mesh.valid())
-        return std::unexpected(Error{ErrorCode::InvalidArgument, "MeshView spans must be multiples of 3"});
-    if (!res.valid())
-        return std::unexpected(Error{ErrorCode::InvalidArgument, "Resolution must have positive width and height"});
+    if (auto ok = validate_mesh_indices(mesh); !ok)
+        return ok;
+    if (auto ok = validate_resolution_channels(res, 1); !ok)
+        return std::unexpected(ok.error());
+    if (auto ok = validate_rasterize_options(opts); !ok)
+        return ok;
 
     out_geom.resize(res, opts.clear_depth);
 
@@ -387,10 +390,10 @@ Result<void> rasterize_backward(
     const RasterizeBackwardInput &grad_in,
     std::span<float> dL_d_positions)
 {
-    if (!mesh.valid())
-        return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid MeshView"});
-    if (!geom.resolution.valid() || geom.pixels.size() != geom.resolution.num_pixels())
-        return std::unexpected(Error{ErrorCode::DimensionMismatch, "GeometryBuffer size mismatch"});
+    if (auto ok = validate_mesh_indices(mesh); !ok)
+        return ok;
+    if (auto ok = validate_geometry_buffer(geom, mesh.num_triangles()); !ok)
+        return ok;
 
     const std::size_t num_verts = mesh.num_vertices();
     if (dL_d_positions.size() < num_verts * 3)
@@ -567,8 +570,8 @@ Result<void> extract_tri_id(
     const GeometryBuffer &geom,
     ScalarBuffer<uint32_t> &out_tri_id)
 {
-    if (!geom.resolution.valid() || geom.pixels.size() != geom.resolution.num_pixels())
-        return std::unexpected(Error{ErrorCode::DimensionMismatch, "GeometryBuffer size mismatch"});
+    if (auto ok = validate_geometry_buffer(geom, 0, false); !ok)
+        return ok;
 
     out_tri_id.resize(geom.resolution, 0);
     const std::size_t n = geom.pixels.size();
@@ -581,8 +584,8 @@ Result<void> extract_depth(
     const GeometryBuffer &geom,
     ScalarBuffer<float> &out_depth)
 {
-    if (!geom.resolution.valid() || geom.pixels.size() != geom.resolution.num_pixels())
-        return std::unexpected(Error{ErrorCode::DimensionMismatch, "GeometryBuffer size mismatch"});
+    if (auto ok = validate_geometry_buffer(geom, 0, false); !ok)
+        return ok;
 
     out_depth.resize(geom.resolution, 1.0f);
     const std::size_t n = geom.pixels.size();
