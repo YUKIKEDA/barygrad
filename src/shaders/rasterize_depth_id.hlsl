@@ -24,7 +24,7 @@ cbuffer Constants : register(b0)
 
 StructuredBuffer<float> positions : register(t0); // 3 * num_vertices
 StructuredBuffer<uint> indices : register(t1);    // 3 * num_triangles
-StructuredBuffer<ProjectedVertex> proj_verts : register(t2);
+StructuredBuffer<float4> proj_verts_v4 : register(t2);
 RWStructuredBuffer<uint64_t> depth_id_buf : register(u0);
 
 float3 load_pos(uint vi)
@@ -70,17 +70,17 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float d0, d1, d2;
     if (use_proj_verts)
     {
-      ProjectedVertex pv0 = proj_verts[i0];
-      ProjectedVertex pv1 = proj_verts[i1];
-      ProjectedVertex pv2 = proj_verts[i2];
-      if ((pv0.inv_w == 0.0f) | (pv1.inv_w == 0.0f) | (pv2.inv_w == 0.0f))
+      float4 pv0 = proj_verts_v4[i0];
+      float4 pv1 = proj_verts_v4[i1];
+      float4 pv2 = proj_verts_v4[i2];
+      if ((pv0.w == 0.0f) | (pv1.w == 0.0f) | (pv2.w == 0.0f))
         continue;
-      s0 = pv0.scr;
-      s1 = pv1.scr;
-      s2 = pv2.scr;
-      d0 = pv0.depth;
-      d1 = pv1.depth;
-      d2 = pv2.depth;
+      s0 = pv0.xy;
+      s1 = pv1.xy;
+      s2 = pv2.xy;
+      d0 = pv0.z;
+      d1 = pv1.z;
+      d2 = pv2.z;
     }
     else
     {

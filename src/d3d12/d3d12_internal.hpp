@@ -21,6 +21,7 @@
 
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -604,6 +605,7 @@ struct Context::Impl
   detail::ComPtr<ID3D12RootSignature> root_sig;
   std::array<detail::ComPtr<ID3D12PipelineState>, static_cast<std::size_t>(detail::ShaderId::Count)> psos;
   detail::ScratchPool scratch;
+  detail::GpuBuffer proj_scratch;
   detail::GpuBuffer grad_accum_0;
   detail::GpuBuffer grad_accum_1;
   bool grad_accum_dirty = false;
@@ -660,18 +662,38 @@ struct Context::Impl
 
     if (initial_completed < fence_value)
     {
-      hr = fence->SetEventOnCompletion(fence_value, fence_event);
-      if (FAILED(hr))
+      if (!is_warp)
       {
-        grad_accum_dirty = true;
-        return std::unexpected(detail::make_hr_error("Fence::SetEventOnCompletion failed", hr));
+        const auto spin_deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(2000);
+        while (fence->GetCompletedValue() < fence_value)
+        {
+          if (std::chrono::steady_clock::now() >= spin_deadline)
+            break;
+          YieldProcessor();
+        }
       }
-      WaitForSingleObject(fence_event, INFINITE);
-      if (fence->GetCompletedValue() == UINT64_MAX)
+      const UINT64 after_spin = fence->GetCompletedValue();
+      if (after_spin == UINT64_MAX)
       {
         grad_accum_dirty = true;
         const HRESULT removed = device->GetDeviceRemovedReason();
-        return std::unexpected(detail::make_hr_error("D3D12 device removed during GPU execution (possible TDR)", removed));
+        return std::unexpected(detail::make_hr_error("D3D12 device removed before fence completion (possible TDR)", removed));
+      }
+      if (after_spin < fence_value)
+      {
+        hr = fence->SetEventOnCompletion(fence_value, fence_event);
+        if (FAILED(hr))
+        {
+          grad_accum_dirty = true;
+          return std::unexpected(detail::make_hr_error("Fence::SetEventOnCompletion failed", hr));
+        }
+        WaitForSingleObject(fence_event, INFINITE);
+        if (fence->GetCompletedValue() == UINT64_MAX)
+        {
+          grad_accum_dirty = true;
+          const HRESULT removed = device->GetDeviceRemovedReason();
+          return std::unexpected(detail::make_hr_error("D3D12 device removed during GPU execution (possible TDR)", removed));
+        }
       }
     }
 
@@ -811,11 +833,27 @@ struct Context::Impl
     return fill_u32_mode(dst, num_pixels * 4ULL, 0u, std::bit_cast<uint32_t>(bg_depth), 2u);
   }
 
+  [[nodiscard]] detail::GpuBuffer *ensure_proj_scratch(UINT64 needed_bytes)
+  {
+    const UINT64 req = (needed_bytes == 0ULL) ? 16ULL : needed_bytes;
+    if (!proj_scratch.resource || proj_scratch.size_bytes < req)
+    {
+      const UINT64 alloc_sz = detail::ScratchPool::grow_size(req);
+      auto nb = detail::create_default_uav_buffer(device.Get(), alloc_sz);
+      if (!nb)
+        return nullptr;
+      if (proj_scratch.resource)
+        scratch.retired_buffers.push_back(std::move(proj_scratch));
+      proj_scratch = std::move(*nb);
+    }
+    return &proj_scratch;
+  }
+
   [[nodiscard]] Result<void> prepare_grad_accum(UINT64 count0, UINT64 count1)
   {
     auto ensure_slot = [&](detail::GpuBuffer &buf, UINT64 count) -> Result<void>
     {
-      const UINT64 needed = (count == 0ULL) ? 16ULL : (count * 2ULL * sizeof(int64_t));
+      const UINT64 needed = (count == 0ULL) ? 16ULL : (count * sizeof(int64_t));
       bool need_zero = grad_accum_dirty;
       if (!buf.resource || buf.size_bytes < needed)
       {

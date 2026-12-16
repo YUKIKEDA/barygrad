@@ -25,7 +25,6 @@ static const uint kGridStride1D = 65535u * 256u;
 [numthreads(256, 1, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
 {
-  uint num_pos_floats = num_vertices * 3u;
   uint t = dtid.x;
   while (t < num_triangles)
   {
@@ -39,9 +38,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
       float3 p2 = load_pos(i2);
       float3 gn = float3(dL_d_normals[3u * t + 0u], dL_d_normals[3u * t + 1u], dL_d_normals[3u * t + 2u]);
 
-      atomicAddGradFixed64_3(pos_accum_i64, dL_d_positions_u32, num_pos_floats, i0, cross(p1 - p2, gn));
-      atomicAddGradFixed64_3(pos_accum_i64, dL_d_positions_u32, num_pos_floats, i1, cross(p2 - p0, gn));
-      atomicAddGradFixed64_3(pos_accum_i64, dL_d_positions_u32, num_pos_floats, i2, cross(p0 - p1, gn));
+      atomicAddGradFixed64_3(pos_accum_i64, dL_d_positions_u32, i0, cross(p1 - p2, gn));
+      atomicAddGradFixed64_3(pos_accum_i64, dL_d_positions_u32, i1, cross(p2 - p0, gn));
+      atomicAddGradFixed64_3(pos_accum_i64, dL_d_positions_u32, i2, cross(p0 - p1, gn));
     }
 
     if (kGridStride1D > num_triangles - t)

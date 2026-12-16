@@ -378,31 +378,43 @@ void atomicAddFloat3(RWStructuredBuffer<uint> buf, uint vtx_idx, float3 value)
   atomicAddFloat(buf, base + 2u, value.z);
 }
 
-// Posted SM 6.6 64-bit hardware InterlockedAdd accumulator with 2 fixed-point tiers
-// and CAS fallback only outside [1e-11, 262144]. Zero L2 return waits / CAS retries.
+float vec4_at(float4 v, uint c)
+{
+  return (c == 0u) ? v.x : ((c == 1u) ? v.y : ((c == 2u) ? v.z : v.w));
+}
+
+void vec4_set(inout float4 v, uint c, float val)
+{
+  v.x = (c == 0u) ? val : v.x;
+  v.y = (c == 1u) ? val : v.y;
+  v.z = (c == 2u) ? val : v.z;
+  v.w = (c == 3u) ? val : v.w;
+}
+
+// Posted SM 6.6 64-bit hardware InterlockedAdd accumulator with single fixed-point tier (2^43)
+// and CAS fallback only outside [1e-9, 256]. Zero L2 return waits / CAS retries.
 // Returns 0 when absorbed into i64_buf, or value when a cold float CAS fallback is required.
 float addGradFixed64Rem(
     RWStructuredBuffer<int64_t> i64_buf,
-    uint num_floats,
     uint idx,
     float value)
 {
   if (value == 0.0f || !isfinite(value))
     return 0.0f;
   float abs_v = abs(value);
-  if (abs_v >= 1.0e-11f && abs_v <= 262144.0f)
+  if (abs_v >= 1.0e-9f && abs_v <= 256.0f)
   {
-    bool hi_tier = (abs_v > 0.25f);
     // Avoid float->int64 fptosi instructions; unpack the 24-bit IEEE-754 mantissa via integer shifts.
+    // scale = 2^43 -> |value| * 2^43 = mant32 * 2^(exp_bits - 127 - 23 + 43) = mant32 * 2^(exp_bits - 107).
     uint u = asuint(value);
-    int s = (int)((u >> 23) & 0xFFu) - 127 + (hi_tier ? -1 : 21);
+    int s = (int)((u >> 23) & 0xFFu) - 107;
     uint mant32 = (u & 0x7FFFFFu) | 0x800000u;
     uint64_t mag = (s >= 0)
         ? ((uint64_t)mant32 << (uint)s)
         : (uint64_t)((mant32 + (1u << ((uint)(-s) - 1u))) >> (uint)(-s));
     int64_t q = ((u & 0x80000000u) != 0u) ? -(int64_t)mag : (int64_t)mag;
     if (q != 0)
-      InterlockedAdd(i64_buf[hi_tier ? (num_floats + idx) : idx], q);
+      InterlockedAdd(i64_buf[idx], q);
     return 0.0f;
   }
   return value;
@@ -411,11 +423,10 @@ float addGradFixed64Rem(
 void atomicAddGradFixed64(
     RWStructuredBuffer<int64_t> i64_buf,
     RWStructuredBuffer<uint> f32_buf,
-    uint num_floats,
     uint idx,
     float value)
 {
-  float rem = addGradFixed64Rem(i64_buf, num_floats, idx, value);
+  float rem = addGradFixed64Rem(i64_buf, idx, value);
   if (rem != 0.0f)
     atomicAddFloat(f32_buf, idx, rem);
 }
@@ -423,22 +434,20 @@ void atomicAddGradFixed64(
 void atomicAddGradFixed64_3(
     RWStructuredBuffer<int64_t> i64_buf,
     RWStructuredBuffer<uint> f32_buf,
-    uint num_floats,
     uint vtx_idx,
     float3 value)
 {
   uint base = 3u * vtx_idx;
-  atomicAddGradFixed64(i64_buf, f32_buf, num_floats, base + 0u, value.x);
-  atomicAddGradFixed64(i64_buf, f32_buf, num_floats, base + 1u, value.y);
-  atomicAddGradFixed64(i64_buf, f32_buf, num_floats, base + 2u, value.z);
+  atomicAddGradFixed64(i64_buf, f32_buf, base + 0u, value.x);
+  atomicAddGradFixed64(i64_buf, f32_buf, base + 1u, value.y);
+  atomicAddGradFixed64(i64_buf, f32_buf, base + 2u, value.z);
 }
 
-// Emits a triangle's 3 position gradients with unrolled posted i64 atomics and at most one
-// shared cold float CAS fallback loop, minimizing DXIL instruction footprint.
+// Emits a triangle's 3 position gradients with scalar posted i64 atomics and cold float CAS fallback,
+// avoiding local stack array allocations in DXIL.
 void atomicAddGradFixed64_Tri3(
     RWStructuredBuffer<int64_t> i64_buf,
     RWStructuredBuffer<uint> f32_buf,
-    uint num_floats,
     uint i0,
     uint i1,
     uint i2,
@@ -446,24 +455,41 @@ void atomicAddGradFixed64_Tri3(
     float3 g1,
     float3 g2)
 {
-  uint idxs[9] = {
-      3u * i0 + 0u, 3u * i0 + 1u, 3u * i0 + 2u,
-      3u * i1 + 0u, 3u * i1 + 1u, 3u * i1 + 2u,
-      3u * i2 + 0u, 3u * i2 + 1u, 3u * i2 + 2u};
-  float vals[9] = {g0.x, g0.y, g0.z, g1.x, g1.y, g1.z, g2.x, g2.y, g2.z};
-  float rems[9];
-  bool any_rem = false;
-  [unroll] for (uint k = 0; k < 9u; ++k)
-  {
-    rems[k] = addGradFixed64Rem(i64_buf, num_floats, idxs[k], vals[k]);
-    any_rem = any_rem || (rems[k] != 0.0f);
-  }
+  uint idx0 = 3u * i0 + 0u;
+  uint idx1 = 3u * i0 + 1u;
+  uint idx2 = 3u * i0 + 2u;
+  uint idx3 = 3u * i1 + 0u;
+  uint idx4 = 3u * i1 + 1u;
+  uint idx5 = 3u * i1 + 2u;
+  uint idx6 = 3u * i2 + 0u;
+  uint idx7 = 3u * i2 + 1u;
+  uint idx8 = 3u * i2 + 2u;
+
+  float rem0 = addGradFixed64Rem(i64_buf, idx0, g0.x);
+  float rem1 = addGradFixed64Rem(i64_buf, idx1, g0.y);
+  float rem2 = addGradFixed64Rem(i64_buf, idx2, g0.z);
+  float rem3 = addGradFixed64Rem(i64_buf, idx3, g1.x);
+  float rem4 = addGradFixed64Rem(i64_buf, idx4, g1.y);
+  float rem5 = addGradFixed64Rem(i64_buf, idx5, g1.z);
+  float rem6 = addGradFixed64Rem(i64_buf, idx6, g2.x);
+  float rem7 = addGradFixed64Rem(i64_buf, idx7, g2.y);
+  float rem8 = addGradFixed64Rem(i64_buf, idx8, g2.z);
+
+  bool any_rem = (rem0 != 0.0f) || (rem1 != 0.0f) || (rem2 != 0.0f) ||
+                 (rem3 != 0.0f) || (rem4 != 0.0f) || (rem5 != 0.0f) ||
+                 (rem6 != 0.0f) || (rem7 != 0.0f) || (rem8 != 0.0f);
   if (any_rem)
   {
-    [loop] for (uint k = 0; k < 9u; ++k)
+    [loop] for (uint k = 0u; k < 9u; ++k)
     {
-      if (rems[k] != 0.0f)
-        atomicAddFloat(f32_buf, idxs[k], rems[k]);
+      float r = (k == 0u) ? rem0 : (k == 1u) ? rem1 : (k == 2u) ? rem2 :
+                (k == 3u) ? rem3 : (k == 4u) ? rem4 : (k == 5u) ? rem5 :
+                (k == 6u) ? rem6 : (k == 7u) ? rem7 : rem8;
+      if (r != 0.0f)
+      {
+        uint idx = (k < 3u) ? (3u * i0 + k) : ((k < 6u) ? (3u * i1 + (k - 3u)) : (3u * i2 + (k - 6u)));
+        atomicAddFloat(f32_buf, idx, r);
+      }
     }
   }
 }
@@ -479,6 +505,27 @@ uint ballot_first_bit(uint4 mask)
   if (mask.y != 0u) return 32u + firstbitlow(mask.y);
   if (mask.z != 0u) return 64u + firstbitlow(mask.z);
   return 96u + firstbitlow(mask.w);
+}
+
+uint ballot_last_bit(uint4 mask)
+{
+  if (mask.w != 0u) return 96u + firstbithigh(mask.w);
+  if (mask.z != 0u) return 64u + firstbithigh(mask.z);
+  if (mask.y != 0u) return 32u + firstbithigh(mask.y);
+  return firstbithigh(mask.x);
+}
+
+// Detects wave locality without non-uniform WaveReadLaneAt or uint4 dynamic indexing.
+bool should_wave_peel(uint tri)
+{
+  uint4 act_m = WaveActiveBallot(true);
+  uint n_act = countbits4(act_m);
+  uint first_tri = WaveReadLaneFirst(tri);
+  uint4 first_m = WaveActiveBallot(tri == first_tri);
+  uint last_lane = ballot_last_bit(act_m);
+  uint last_tri = WaveReadLaneAt(tri, last_lane);
+  uint4 last_m = WaveActiveBallot(tri == last_tri);
+  return (countbits4(first_m) * 4u >= n_act) || (countbits4(last_m) * 4u >= n_act);
 }
 
 void compute_scanline_span(

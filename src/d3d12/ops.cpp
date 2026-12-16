@@ -283,7 +283,8 @@ static_assert(sizeof(ExtractSilCb) == 16);
   std::vector<GpuBuffer *> proj_cbs;
   if (use_proj)
   {
-    d_proj = impl->scratch.acquire_default_uav(dev, static_cast<UINT64>(num_vertices) * 32ULL);
+    const UINT64 proj_bytes = static_cast<UINT64>(num_vertices) * (opts.clip_near_plane ? 32ULL : 16ULL);
+    d_proj = impl->ensure_proj_scratch(proj_bytes);
     if (d_proj == nullptr)
       return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate scratch proj_verts buffer"});
     proj_cbs.resize(mvps.size(), nullptr);

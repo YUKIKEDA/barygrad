@@ -24,7 +24,7 @@ cbuffer Constants : register(b0)
 
 StructuredBuffer<float> positions : register(t0);
 StructuredBuffer<uint> indices : register(t1);
-StructuredBuffer<ProjectedVertex> proj_verts : register(t2);
+StructuredBuffer<float4> proj_verts_v4 : register(t2);
 RWStructuredBuffer<uint64_t> depth_id_buf : register(u0);
 
 float3 load_pos(uint vi)
@@ -100,21 +100,30 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     if (use_proj_verts)
     {
-      ProjectedVertex pv0 = proj_verts[i0];
-      ProjectedVertex pv1 = proj_verts[i1];
-      ProjectedVertex pv2 = proj_verts[i2];
-      c0 = pv0.clip;
-      c1 = pv1.clip;
-      c2 = pv2.clip;
-      s0 = pv0.scr;
-      s1 = pv1.scr;
-      s2 = pv2.scr;
-      inv_w0 = pv0.inv_w;
-      inv_w1 = pv1.inv_w;
-      inv_w2 = pv2.inv_w;
-      d0 = pv0.depth;
-      d1 = pv1.depth;
-      d2 = pv2.depth;
+      float4 pv0 = clip_near ? proj_verts_v4[2u * i0 + 1u] : proj_verts_v4[i0];
+      float4 pv1 = clip_near ? proj_verts_v4[2u * i1 + 1u] : proj_verts_v4[i1];
+      float4 pv2 = clip_near ? proj_verts_v4[2u * i2 + 1u] : proj_verts_v4[i2];
+      if (clip_near)
+      {
+        c0 = proj_verts_v4[2u * i0 + 0u];
+        c1 = proj_verts_v4[2u * i1 + 0u];
+        c2 = proj_verts_v4[2u * i2 + 0u];
+      }
+      else
+      {
+        c0 = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        c1 = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        c2 = float4(0.0f, 0.0f, 0.0f, 0.0f);
+      }
+      s0 = pv0.xy;
+      s1 = pv1.xy;
+      s2 = pv2.xy;
+      inv_w0 = pv0.w;
+      inv_w1 = pv1.w;
+      inv_w2 = pv2.w;
+      d0 = pv0.z;
+      d1 = pv1.z;
+      d2 = pv2.z;
       all_w_ok = (inv_w0 != 0.0f) & (inv_w1 != 0.0f) & (inv_w2 != 0.0f);
     }
     else
