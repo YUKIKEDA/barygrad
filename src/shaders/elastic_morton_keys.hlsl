@@ -4,11 +4,13 @@
 cbuffer Constants : register(b0)
 {
   uint count;
-  uint3 _pad;
+  uint use_components;
+  uint2 _pad;
 };
 
 StructuredBuffer<float> positions : register(t0);
 StructuredBuffer<float4> bounds : register(t1);
+StructuredBuffer<uint> comp_ids : register(t2);
 RWStructuredBuffer<uint2> out_keys : register(u0);
 RWStructuredBuffer<uint> out_vals : register(u1);
 
@@ -41,6 +43,18 @@ uint2 encode_morton_63_u2(float3 p, float3 bmin, float inv_extent)
   return uint2(lo, hi);
 }
 
+uint encode_morton_32_u2(float3 p, float3 bmin, float inv_extent)
+{
+  float3 s = clamp((p - bmin) * inv_extent, 0.0f, 1.0f);
+  uint qx = (uint)min(s.x * 2047.0f, 2047.0f);
+  uint qy = (uint)min(s.y * 2047.0f, 2047.0f);
+  uint qz = (uint)min(s.z * 1023.0f, 1023.0f);
+  uint top30 = (expand_bits_10(qx >> 1u) << 2u) |
+               (expand_bits_10(qy >> 1u) << 1u) |
+               expand_bits_10(qz);
+  return (top30 << 2u) | ((qx & 1u) << 1u) | (qy & 1u);
+}
+
 static const uint kGridStride1D = 65535u * 256u;
 
 [numthreads(256, 1, 1)]
@@ -53,7 +67,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
   for (uint i = dtid.x; i < count; i = (kGridStride1D <= count - i) ? (i + kGridStride1D) : count)
   {
     float3 p = float3(positions[3u * i + 0u], positions[3u * i + 1u], positions[3u * i + 2u]);
-    out_keys[i] = encode_morton_63_u2(p, bmin, inv_extent);
+    out_keys[i] = (use_components != 0u)
+                      ? uint2(encode_morton_32_u2(p, bmin, inv_extent), comp_ids[i])
+                      : encode_morton_63_u2(p, bmin, inv_extent);
     out_vals[i] = i;
   }
 }

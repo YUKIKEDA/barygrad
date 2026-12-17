@@ -891,6 +891,34 @@ def adaptive_vertex_radii(
     return _from_np(rad_np, positions)
 
 
+def _clone_elastic_opts(opts: ElasticFilterOptions | None, isolate: bool | None = None) -> ElasticFilterOptions:
+    f_opts = ElasticFilterOptions()
+    if opts is not None:
+        f_opts.enabled = opts.enabled
+        f_opts.nu = opts.nu
+        f_opts.radius_mode = opts.radius_mode
+        f_opts.fixed_radius = opts.fixed_radius
+        f_opts.adaptive_scale = opts.adaptive_scale
+        f_opts.min_radius = opts.min_radius
+        f_opts.method = opts.method
+        f_opts.theta = opts.theta
+        f_opts.multipole_order = opts.multipole_order
+        f_opts.leaf_size = opts.leaf_size
+        f_opts.rebuild_interval = opts.rebuild_interval
+        f_opts.isolate_connected_components = opts.isolate_connected_components
+    if isolate is not None:
+        f_opts.isolate_connected_components = bool(isolate)
+    return f_opts
+
+
+def _opt_u32_np(arr: torch.Tensor | np.ndarray | None) -> np.ndarray | None:
+    if arr is None:
+        return None
+    if isinstance(arr, torch.Tensor):
+        return _to_u32_np(arr)
+    return np.ascontiguousarray(arr, dtype=np.uint32)
+
+
 def elastic_filter(
     source_positions: torch.Tensor,
     in_rhs: torch.Tensor,
@@ -898,10 +926,14 @@ def elastic_filter(
     opts: ElasticFilterOptions | None = None,
     source_radii: torch.Tensor | np.ndarray | None = None,
     *,
+    component_ids: torch.Tensor | np.ndarray | None = None,
+    source_component_ids: torch.Tensor | np.ndarray | None = None,
+    query_component_ids: torch.Tensor | np.ndarray | None = None,
+    indices: torch.Tensor | np.ndarray | None = None,
     ctx: Any = None,
 ) -> torch.Tensor:
     """Apply 3D regularized elastic Green's function filter (detached gradient-preconditioning op)."""
-    f_opts = opts if opts is not None else ElasticFilterOptions()
+    f_opts = _clone_elastic_opts(opts)
     src_np = _to_f32_np(source_positions)
     rhs_np = _to_f32_np(in_rhs)
     qry_np = _to_f32_np(query_positions) if query_positions is not None else None
@@ -910,10 +942,42 @@ def elastic_filter(
         if isinstance(source_radii, torch.Tensor)
         else (np.ascontiguousarray(source_radii, dtype=np.float32) if source_radii is not None else None)
     )
+    comp_np = _opt_u32_np(component_ids)
+    scomp_np = _opt_u32_np(source_component_ids)
+    qcomp_np = _opt_u32_np(query_component_ids)
+    if (
+        f_opts.isolate_connected_components
+        and comp_np is None
+        and scomp_np is None
+        and qcomp_np is None
+        and indices is not None
+        and qry_np is None
+    ):
+        idx_np = _opt_u32_np(indices)
+        comp_np, _ = _cpu.extract_connected_components(int(src_np.shape[0]), idx_np)
     out_np = (
-        _d3d12.elastic_filter(ctx, src_np, rhs_np, qry_np, f_opts, rad_np)
+        _d3d12.elastic_filter(
+            ctx,
+            src_np,
+            rhs_np,
+            qry_np,
+            f_opts,
+            rad_np,
+            component_ids=comp_np,
+            source_component_ids=scomp_np,
+            query_component_ids=qcomp_np,
+        )
         if ctx is not None
-        else _cpu.elastic_filter(src_np, rhs_np, qry_np, f_opts, rad_np)
+        else _cpu.elastic_filter(
+            src_np,
+            rhs_np,
+            qry_np,
+            f_opts,
+            rad_np,
+            component_ids=comp_np,
+            source_component_ids=scomp_np,
+            query_component_ids=qcomp_np,
+        )
     )
     return _from_np(out_np, source_positions)
 
@@ -925,12 +989,14 @@ class _ElasticGradFilterFn(torch.autograd.Function):
         positions: torch.Tensor,
         indices_np: np.ndarray | None,
         rad_np: np.ndarray | None,
+        comp_np: np.ndarray | None,
         f_opts: ElasticFilterOptions,
         d3d12_ctx: Any,
     ) -> torch.Tensor:
         ctx_autograd.pos_np = _to_f32_np(positions)
         ctx_autograd.indices_np = indices_np
         ctx_autograd.rad_np = rad_np
+        ctx_autograd.comp_np = comp_np
         ctx_autograd.f_opts = f_opts
         ctx_autograd.d3d12_ctx = d3d12_ctx
         ctx_autograd.pos_ref = positions
@@ -939,10 +1005,11 @@ class _ElasticGradFilterFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx_autograd: Any, grad_positions: torch.Tensor):
         if grad_positions is None or not ctx_autograd.needs_input_grad[0]:
-            return None, None, None, None, None
+            return None, None, None, None, None, None
         g_np = _to_f32_np(grad_positions)
         f_opts = ctx_autograd.f_opts
         rad_np = ctx_autograd.rad_np
+        comp_np = ctx_autograd.comp_np
         d3d = ctx_autograd.d3d12_ctx
         if f_opts.radius_mode == ElasticRadiusMode.PER_VERTEX and rad_np is None:
             if ctx_autograd.indices_np is None:
@@ -956,12 +1023,16 @@ class _ElasticGradFilterFn(torch.autograd.Function):
                     ctx_autograd.pos_np, ctx_autograd.indices_np, f_opts.adaptive_scale, f_opts.min_radius
                 )
             )
+        if f_opts.isolate_connected_components and comp_np is None:
+            if ctx_autograd.indices_np is None:
+                raise ValueError("indices or component_ids must be provided when isolate_connected_components is True")
+            comp_np, _ = _cpu.extract_connected_components(int(ctx_autograd.pos_np.shape[0]), ctx_autograd.indices_np)
         out_np = (
-            _d3d12.elastic_filter(d3d, ctx_autograd.pos_np, g_np, None, f_opts, rad_np)
+            _d3d12.elastic_filter(d3d, ctx_autograd.pos_np, g_np, None, f_opts, rad_np, component_ids=comp_np)
             if d3d is not None
-            else _cpu.elastic_filter(ctx_autograd.pos_np, g_np, None, f_opts, rad_np)
+            else _cpu.elastic_filter(ctx_autograd.pos_np, g_np, None, f_opts, rad_np, component_ids=comp_np)
         )
-        return _from_grad_np(out_np, ctx_autograd.pos_ref), None, None, None, None
+        return _from_grad_np(out_np, ctx_autograd.pos_ref), None, None, None, None, None
 
 
 def elastic_grad_filter(
@@ -970,21 +1041,20 @@ def elastic_grad_filter(
     indices: torch.Tensor | np.ndarray | None = None,
     source_radii: torch.Tensor | np.ndarray | None = None,
     *,
+    component_ids: torch.Tensor | np.ndarray | None = None,
+    isolate_connected_components: bool | None = None,
     ctx: Any = None,
 ) -> torch.Tensor:
     """Identity-forward PyTorch wrapper that preconditions backward vertex gradients via ``elastic_filter``."""
-    f_opts = opts if opts is not None else ElasticFilterOptions()
-    idx_np = (
-        _to_u32_np(indices)
-        if isinstance(indices, torch.Tensor)
-        else (np.ascontiguousarray(indices, dtype=np.uint32) if indices is not None else None)
-    )
+    f_opts = _clone_elastic_opts(opts, isolate=isolate_connected_components)
+    idx_np = _opt_u32_np(indices)
+    comp_np = _opt_u32_np(component_ids)
     rad_np = (
         _to_f32_np(source_radii)
         if isinstance(source_radii, torch.Tensor)
         else (np.ascontiguousarray(source_radii, dtype=np.float32) if source_radii is not None else None)
     )
-    return _ElasticGradFilterFn.apply(positions, idx_np, rad_np, f_opts, ctx)
+    return _ElasticGradFilterFn.apply(positions, idx_np, rad_np, comp_np, f_opts, ctx)
 
 
 __all__ = [

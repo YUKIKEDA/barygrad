@@ -10,6 +10,7 @@ set(_test_sources
   test_losses_regularizers_and_uniform_adam.cpp
   test_elastic_filter.cpp
   test_elastic_filter_accelerated.cpp
+  test_elastic_component_isolation.cpp
   test_progress_and_gpu_pipeline.cpp
   test_depth_peeling.cpp
 )

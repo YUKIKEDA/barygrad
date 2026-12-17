@@ -9,7 +9,8 @@ cbuffer Constants : register(b0)
   float min_radius;
   uint write_leaf_keys;
   uint key_is_32bit;
-  uint2 _pad;
+  uint use_components;
+  uint _pad;
 };
 
 StructuredBuffer<float> src_pos : register(t0);
@@ -17,9 +18,10 @@ StructuredBuffer<float> in_rhs : register(t1);
 StructuredBuffer<uint> src_perm : register(t2);
 StructuredBuffer<float> src_rad : register(t3);
 StructuredBuffer<uint> sorted_keys_raw : register(t4);
+StructuredBuffer<uint> src_comp : register(t5);
 
 RWStructuredBuffer<float4> out_pos_eps : register(u0);
-RWStructuredBuffer<float4> out_rhs : register(u1);
+RWStructuredBuffer<uint4> out_rhs : register(u1);
 RWStructuredBuffer<uint2> out_leaf_keys : register(u2);
 
 static const uint kGridStride1D = 65535u * 256u;
@@ -36,7 +38,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float eps = max(raw_rad, min_radius);
 
     out_pos_eps[k] = float4(p, eps);
-    out_rhs[k] = float4(f, 0.0f);
+    uint comp_u = (use_components != 0u) ? src_comp[si] : 0u;
+    out_rhs[k] = uint4(asuint(f.x), asuint(f.y), asuint(f.z), comp_u);
     if (write_leaf_keys != 0u && (k & 31u) == 0u)
     {
       out_leaf_keys[k >> 5u] = (key_is_32bit != 0u)

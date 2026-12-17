@@ -6,15 +6,16 @@ cbuffer Constants : register(b0)
   uint num_sources;
   uint num_leaves;
   uint multipole_order; // 1 or 2
-  uint _pad;
+  uint use_components;
 };
 
 StructuredBuffer<float4> sorted_pos_eps : register(t0);
-StructuredBuffer<float4> sorted_rhs : register(t1);
+StructuredBuffer<uint4> sorted_rhs : register(t1);
 StructuredBuffer<uint> node_topo : register(t2);
 
 globallycoherent RWStructuredBuffer<float4> node_data : register(u0); // 6 float4s per node
 globallycoherent RWStructuredBuffer<uint> visit_flags : register(u1); // cleared to 0 before dispatch
+globallycoherent RWStructuredBuffer<uint2> node_comp : register(u2);  // (comp_min, comp_max) per node
 
 static const float kBigF = 3.402823466e+38f;
 static const uint kGridStride1D = 65535u * 256u;
@@ -35,11 +36,20 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float eps2_sum = 0.0f;
     float3 q = float3(0.0f, 0.0f, 0.0f);
     float3 h = float3(0.0f, 0.0f, 0.0f);
+    uint cmin = 0xFFFFFFFFu;
+    uint cmax = 0u;
 
     for (uint i = 0u; i < count; ++i)
     {
       float4 pe = sorted_pos_eps[start + i];
-      float3 rhs = sorted_rhs[start + i].xyz;
+      uint4 rhs_u = sorted_rhs[start + i];
+      float3 rhs = asfloat(rhs_u.xyz);
+      if (use_components != 0u)
+      {
+        uint ci = rhs_u.w;
+        cmin = min(cmin, ci);
+        cmax = max(cmax, ci);
+      }
       bmin = min(bmin, pe.xyz);
       bmax = max(bmax, pe.xyz);
       float e = pe.w;
@@ -64,7 +74,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
       {
         float4 pe = sorted_pos_eps[start + i];
         float3 d = pe.xyz - center;
-        float3 qi = pe.w * sorted_rhs[start + i].xyz;
+        float3 qi = pe.w * asfloat(sorted_rhs[start + i].xyz);
         r0 += qi.x * d;
         r1 += qi.y * d;
         r2 += qi.z * d;
@@ -78,6 +88,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
     node_data[b_off + 3u] = float4(h, r1.y);
     node_data[b_off + 4u] = float4(r0.y, r0.z, r1.x, r1.z);
     node_data[b_off + 5u] = float4(r2.x, r2.y, r2.z, asfloat(count));
+    if (use_components != 0u)
+      node_comp[leaf_u] = uint2(cmin, cmax);
     DeviceMemoryBarrier();
 
     int cur = (int)leaf_u;
@@ -145,6 +157,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
       node_data[pb + 3u] = float4(ph, pr1.y);
       node_data[pb + 4u] = float4(pr0.y, pr0.z, pr1.x, pr1.z);
       node_data[pb + 5u] = float4(pr2.x, pr2.y, pr2.z, asfloat(pcnt));
+      if (use_components != 0u)
+      {
+        uint2 l_c = node_comp[left];
+        uint2 r_c = node_comp[right];
+        node_comp[p] = uint2(min(l_c.x, r_c.x), max(l_c.y, r_c.y));
+      }
       DeviceMemoryBarrier();
 
       cur = p;

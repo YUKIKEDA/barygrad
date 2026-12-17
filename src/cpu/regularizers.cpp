@@ -190,6 +190,75 @@ Result<void> multiply_graph_laplacian(
   return {};
 }
 
+Result<std::size_t> extract_connected_components(
+    const GraphLaplacianCsr &csr,
+    std::span<uint32_t> out_component_ids)
+{
+  const std::size_t nv = csr.num_vertices;
+  if (csr.vtx2idx_offset.size() != nv + 1)
+    return std::unexpected(Error{ErrorCode::DimensionMismatch, "GraphLaplacianCsr offset size mismatch"});
+  if (csr.vtx2idx_offset[0] != 0 || csr.vtx2idx_offset.back() != csr.idx2vtx.size())
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid GraphLaplacianCsr offset bounds"});
+  if (out_component_ids.size() != nv)
+    return std::unexpected(Error{ErrorCode::DimensionMismatch, "out_component_ids length must equal num_vertices"});
+  if (nv == 0)
+    return std::size_t{0};
+
+  constexpr uint32_t kUnvisited = (std::numeric_limits<uint32_t>::max)();
+  std::fill(out_component_ids.begin(), out_component_ids.end(), kUnvisited);
+
+  std::vector<uint32_t> queue;
+  queue.reserve(nv);
+  uint32_t next_comp = 0u;
+  const uint32_t *offsets = csr.vtx2idx_offset.data();
+  const uint32_t *nbrs = csr.idx2vtx.data();
+  const std::size_t n_edges = csr.idx2vtx.size();
+
+  for (std::size_t start_v = 0; start_v < nv; ++start_v)
+  {
+    if (out_component_ids[start_v] != kUnvisited)
+      continue;
+    const uint32_t cid = next_comp++;
+    out_component_ids[start_v] = cid;
+    queue.clear();
+    queue.push_back(static_cast<uint32_t>(start_v));
+    for (std::size_t q_head = 0; q_head < queue.size(); ++q_head)
+    {
+      const uint32_t u = queue[q_head];
+      const uint32_t beg = offsets[u];
+      const uint32_t end = offsets[static_cast<std::size_t>(u) + 1ULL];
+      if (end < beg || static_cast<std::size_t>(end) > n_edges)
+        return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid GraphLaplacianCsr offsets"});
+      for (uint32_t e = beg; e < end; ++e)
+      {
+        const uint32_t w = nbrs[e];
+        if (static_cast<std::size_t>(w) >= nv)
+          return std::unexpected(Error{ErrorCode::InvalidArgument, "GraphLaplacianCsr neighbor index exceeds num_vertices"});
+        if (out_component_ids[w] == kUnvisited)
+        {
+          out_component_ids[w] = cid;
+          queue.push_back(w);
+        }
+      }
+    }
+  }
+  return static_cast<std::size_t>(next_comp);
+}
+
+Result<std::size_t> extract_connected_components(
+    const MeshView &mesh,
+    std::span<uint32_t> out_component_ids)
+{
+  if (auto ok = validate_mesh_indices(mesh); !ok)
+    return std::unexpected(ok.error());
+  if (out_component_ids.size() != mesh.num_vertices())
+    return std::unexpected(Error{ErrorCode::DimensionMismatch, "out_component_ids length must equal num_vertices"});
+  auto csr = build_graph_laplacian(mesh.num_vertices(), mesh.indices);
+  if (!csr)
+    return std::unexpected(csr.error());
+  return extract_connected_components(*csr, out_component_ids);
+}
+
 Result<LaplacianRegularizer> LaplacianRegularizer::create(const MeshView &initial_mesh)
 {
   if (auto ok = validate_mesh_indices(initial_mesh); !ok)

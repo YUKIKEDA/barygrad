@@ -463,6 +463,7 @@ struct Optimizer::Impl
   bool target_depth_ready = false;
   bool target_sil_ready = false;
   bool custom_elastic_radii_ready = false;
+  bool custom_elastic_comp_ready = false;
 
   // Persistent GPU buffers (DEFAULT heap, DeviceBuffer where publicly exposable)
   DeviceBuffer dev_pos;
@@ -501,6 +502,8 @@ struct Optimizer::Impl
   GpuBuffer d_norm_inc_entries;
   GpuBuffer d_norm_grad_normals;
   GpuBuffer d_elastic_radii;
+  GpuBuffer d_elastic_auto_comp;
+  GpuBuffer d_elastic_custom_comp;
   GpuBuffer d_dL_d_pos_filtered;
   GpuBuffer d_substep_rhs;
   DeviceBuffer dev_loss_accum; // 8 uint32 words (32 bytes)
@@ -671,6 +674,10 @@ struct Optimizer::Impl
         use_elastic
             ? resolve_elastic_gpu_method(elastic_opts, num_vertices, num_vertices)
             : ElasticFilterMethod::BruteForce;
+    GpuBuffer *active_elastic_comp =
+        custom_elastic_comp_ready
+            ? &d_elastic_custom_comp
+            : (elastic_opts.isolate_connected_components ? &d_elastic_auto_comp : nullptr);
     const bool any_fg_denom =
         enable_render_loss &&
         ((use_img_loss && loss_opts.image.denominator == LossDenominator::ForegroundPixels) ||
@@ -1292,6 +1299,7 @@ struct Optimizer::Impl
           ef_cb.half_a = coeffs.half_a;
           ef_cb.b_val = coeffs.b_val;
           ef_cb.inv_denom = coeffs.inv_denom;
+          ef_cb.use_components = (active_elastic_comp != nullptr) ? 1u : 0u;
           auto r_ef = create_cbv_buffer(dev, &ef_cb, sizeof(ef_cb));
           if (!r_ef)
             return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer ElasticFilterBrute CBV"});
@@ -1306,7 +1314,14 @@ struct Optimizer::Impl
               return std::unexpected(gf.error());
             elastic_filter = std::make_unique<GpuElasticFilter>(std::move(*gf));
           }
-          if (auto ok = elastic_filter->reserve(num_vertices, 0); !ok)
+          if (auto ok = elastic_filter_ensure_capacity(
+                  *elastic_filter->impl(),
+                  num_vertices,
+                  0,
+                  false,
+                  active_elastic_comp != nullptr,
+                  cimpl->in_batch ? &cimpl->scratch : nullptr);
+              !ok)
             return std::unexpected(ok.error());
         }
       }
@@ -2208,9 +2223,12 @@ struct Optimizer::Impl
 
               if (elastic_method == ElasticFilterMethod::BruteForce)
               {
+                GpuBuffer &comp_srv = (active_elastic_comp != nullptr) ? *active_elastic_comp : d_pos;
                 transition(cmd, d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 transition(cmd, filter_rhs, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 transition(cmd, d_elastic_radii, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                if (active_elastic_comp != nullptr)
+                  transition(cmd, comp_srv, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 transition_uav(cmd, d_dL_d_pos_filtered);
                 cmd->SetPipelineState(cimpl->pso(ShaderId::ElasticFilterBrute));
                 cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_el_filter.gpu_va());
@@ -2218,6 +2236,8 @@ struct Optimizer::Impl
                 cmd->SetComputeRootShaderResourceView(kRootSrv1, d_pos.gpu_va());
                 cmd->SetComputeRootShaderResourceView(kRootSrv2, filter_rhs.gpu_va());
                 cmd->SetComputeRootShaderResourceView(kRootSrv3, d_elastic_radii.gpu_va());
+                cmd->SetComputeRootShaderResourceView(kRootSrv4, comp_srv.gpu_va());
+                cmd->SetComputeRootShaderResourceView(kRootSrv5, comp_srv.gpu_va());
                 cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_dL_d_pos_filtered.gpu_va());
                 cmd->Dispatch(dispatch_groups_1d(num_vertices), 1, 1);
               }
@@ -2226,7 +2246,7 @@ struct Optimizer::Impl
                 if (auto ok = elastic_filter_accel_record(
                         cimpl, *elastic_filter->impl(), num_vertices, d_pos, num_vertices, d_pos,
                         filter_rhs, d_dL_d_pos_filtered, elastic_opts, &d_elastic_radii,
-                        0, num_vertices, true, false);
+                        0, num_vertices, true, false, active_elastic_comp, active_elastic_comp);
                     !ok)
                 {
                   cmd->Close();
@@ -2759,7 +2779,10 @@ Result<void> Optimizer::set_pipeline_config(const OptimizerPipelineConfig &confi
   impl_->loss_opts = config.loss;
   impl_->laplacian_opts = config.laplacian;
   impl_->normal_opts = config.normal;
+  const bool prev_iso = impl_->elastic_opts.isolate_connected_components;
   impl_->elastic_opts = config.elastic_filter;
+  if (prev_iso != config.elastic_filter.isolate_connected_components && impl_->elastic_filter)
+    impl_->elastic_filter->invalidate_topology();
   impl_->opt_kind = config.optimizer_kind;
   impl_->adam_opts = config.adam;
   impl_->uadam_opts = config.uniform_adam;
@@ -2907,6 +2930,11 @@ void Optimizer::set_learning_rate(float lr) noexcept
 
 void Optimizer::set_elastic_filter_options(const ElasticFilterOptions &opts) noexcept
 {
+  if (impl_->elastic_opts.isolate_connected_components != opts.isolate_connected_components &&
+      impl_->elastic_filter)
+  {
+    impl_->elastic_filter->invalidate_topology();
+  }
   impl_->elastic_opts = opts;
 }
 
@@ -2939,6 +2967,38 @@ Result<void> Optimizer::set_elastic_filter_radii(std::span<const float> vertex_r
   if (auto ok = cimpl->submit_and_wait(); !ok)
     return ok;
   impl_->custom_elastic_radii_ready = true;
+  return {};
+}
+
+Result<void> Optimizer::set_elastic_filter_components(std::span<const uint32_t> component_ids)
+{
+  if (impl_->ctx->is_recording_batch() || impl_->ctx->impl()->suppress_batch_tdr_flush)
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "Cannot call Optimizer::set_elastic_filter_components during an active batch"});
+  if (component_ids.empty())
+  {
+    impl_->custom_elastic_comp_ready = false;
+    if (impl_->elastic_filter)
+      impl_->elastic_filter->invalidate_topology();
+    return {};
+  }
+  if (!impl_->scene_ready)
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "Call set_scene before Optimizer::set_elastic_filter_components"});
+  if (component_ids.size() != impl_->num_vertices)
+    return std::unexpected(Error{ErrorCode::DimensionMismatch, "component_ids length must match vertex count"});
+  auto *cimpl = impl_->ctx->impl();
+  const UINT64 bytes = impl_->num_vertices * sizeof(uint32_t);
+  auto up = create_upload_buffer(cimpl->device.Get(), component_ids.data(), bytes);
+  if (!up)
+    return std::unexpected(up.error());
+  if (auto ok = cimpl->begin_commands(); !ok)
+    return ok;
+  copy_to_default(cimpl->cmd_list.Get(), impl_->d_elastic_custom_comp, *up, bytes);
+  if (auto ok = cimpl->submit_and_wait(); !ok)
+    return ok;
+  impl_->d_elastic_custom_comp.generation = next_gpu_buffer_generation();
+  impl_->custom_elastic_comp_ready = true;
+  if (impl_->elastic_filter)
+    impl_->elastic_filter->invalidate_topology();
   return {};
 }
 
@@ -3129,11 +3189,16 @@ Result<void> Optimizer::set_scene(
     return std::unexpected(cpu_norm.error());
   impl_->lap_initial_area = cpu_lap->initial_surface_area();
 
+  std::vector<uint32_t> auto_comp(impl_->num_vertices, 0u);
+  if (auto ok = ::barygrad::cpu::extract_connected_components(cpu_lap->csr(), auto_comp); !ok)
+    return std::unexpected(ok.error());
+
   const UINT64 pos_bytes = mesh.positions.size_bytes();
   const UINT64 proj_bytes = static_cast<UINT64>(impl_->num_vertices) * 32ULL;
   const UINT64 idx_bytes = mesh.indices.size_bytes();
   const UINT64 attr_bytes = static_cast<UINT64>(impl_->num_vertices) * static_cast<UINT64>(impl_->attr_channels) * sizeof(float);
   const UINT64 g2_bytes = static_cast<UINT64>(impl_->num_vertices) * sizeof(float);
+  const UINT64 comp_bytes = static_cast<UINT64>(std::max<std::size_t>(1, impl_->num_vertices)) * sizeof(uint32_t);
 
   const uint32_t dummy_nbr = 0u;
   const std::size_t nbr_count = std::max<std::size_t>(1, cpu_lap->csr().idx2vtx.size());
@@ -3154,6 +3219,7 @@ Result<void> Optimizer::set_scene(
   auto up_norm_mask = create_upload_buffer(dev, cpu_norm->valid_mask().data(), norm_mask_bytes);
   auto up_norm_inc_off = create_upload_buffer(dev, cpu_norm->vtx2inc_offset().data(), norm_inc_off_bytes);
   auto up_norm_inc_ent = create_upload_buffer(dev, cpu_norm->inc2tri_corner().empty() ? &dummy_nbr : cpu_norm->inc2tri_corner().data(), norm_inc_ent_bytes);
+  auto up_auto_comp = create_upload_buffer(dev, auto_comp.empty() ? &dummy_nbr : auto_comp.data(), comp_bytes);
 
   auto d_pos = make_uninitialized_device_buffer(dev, static_cast<std::size_t>(pos_bytes));
   auto d_proj = create_default_uav_buffer(dev, proj_bytes);
@@ -3174,15 +3240,17 @@ Result<void> Optimizer::set_scene(
   auto d_norm_inc_entries = create_default_uav_buffer(dev, norm_inc_ent_bytes);
   auto d_norm_grad_normals = create_default_uav_buffer(dev, norm_tri_f3_bytes);
   auto d_elastic_radii = create_default_uav_buffer(dev, g2_bytes);
+  auto d_elastic_auto_comp = create_default_uav_buffer(dev, comp_bytes);
+  auto d_elastic_custom_comp = create_default_uav_buffer(dev, comp_bytes);
   auto d_dL_d_pos_filtered = create_default_uav_buffer(dev, pos_bytes);
 
   if (!up_pos || !up_idx || !up_attr || !up_lap_off || !up_lap_nbr || !up_lap_init ||
-      !up_norm_u0 || !up_norm_mask || !up_norm_inc_off || !up_norm_inc_ent ||
+      !up_norm_u0 || !up_norm_mask || !up_norm_inc_off || !up_norm_inc_ent || !up_auto_comp ||
       !d_pos || !d_proj || !d_idx || !d_attr ||
       !d_gpos || !d_adam_m || !d_adam_mv || !d_uadam_g2 || !d_uadam_state ||
       !d_lap_offsets || !d_lap_nbrs || !d_lap_init || !d_lap_diff ||
       !d_norm_u0 || !d_norm_mask || !d_norm_inc_offsets || !d_norm_inc_entries || !d_norm_grad_normals ||
-      !d_elastic_radii || !d_dL_d_pos_filtered)
+      !d_elastic_radii || !d_elastic_auto_comp || !d_elastic_custom_comp || !d_dL_d_pos_filtered)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer scene buffers"});
 
   impl_->dev_pos = std::move(*d_pos);
@@ -3204,10 +3272,13 @@ Result<void> Optimizer::set_scene(
   impl_->d_norm_inc_entries = std::move(*d_norm_inc_entries);
   impl_->d_norm_grad_normals = std::move(*d_norm_grad_normals);
   impl_->d_elastic_radii = std::move(*d_elastic_radii);
+  impl_->d_elastic_auto_comp = std::move(*d_elastic_auto_comp);
+  impl_->d_elastic_custom_comp = std::move(*d_elastic_custom_comp);
   impl_->d_dL_d_pos_filtered = std::move(*d_dL_d_pos_filtered);
   if (impl_->d_substep_rhs.size_bytes < pos_bytes)
     impl_->d_substep_rhs = {};
   impl_->custom_elastic_radii_ready = false;
+  impl_->custom_elastic_comp_ready = false;
   if (impl_->elastic_filter)
     impl_->elastic_filter->invalidate_topology();
 
@@ -3225,6 +3296,8 @@ Result<void> Optimizer::set_scene(
   copy_to_default(cmd, impl_->d_norm_mask, *up_norm_mask, norm_mask_bytes);
   copy_to_default(cmd, impl_->d_norm_inc_offsets, *up_norm_inc_off, norm_inc_off_bytes);
   copy_to_default(cmd, impl_->d_norm_inc_entries, *up_norm_inc_ent, norm_inc_ent_bytes);
+  copy_to_default(cmd, impl_->d_elastic_auto_comp, *up_auto_comp, comp_bytes);
+  impl_->d_elastic_auto_comp.generation = next_gpu_buffer_generation();
 
   const UINT64 num_pos_u32 = static_cast<UINT64>(impl_->num_vertices) * 3ULL;
   if (auto ok = cimpl->fill_u32(raw_gpu(impl_->dev_dL_d_pos), num_pos_u32, 0u); !ok)

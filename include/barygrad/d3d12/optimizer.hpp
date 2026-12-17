@@ -231,6 +231,11 @@ namespace barygrad::d3d12
         /// 毎イテレーション GPU 上で頂点面積 `sqrt(area_v) * adaptive_scale` から自動更新する。
         [[nodiscard]] Result<void> set_elastic_filter_radii(std::span<const float> vertex_radii);
 
+        /// @brief 弾性グリーン関数フィルター用の頂点連結成分 / グループ ID 配列を上書き設定する。
+        /// @details 空スパン `{}` を渡すとカスタムグループ上書きを解除し、`isolate_connected_components` が
+        /// `true` の場合は `set_scene` 時にメッシュから自動抽出した連結成分 ID へ戻す。
+        [[nodiscard]] Result<void> set_elastic_filter_components(std::span<const uint32_t> component_ids);
+
         /// @brief Adam の 1 次・2 次モーメントバッファおよびステップカウンタを 0 にリセットする。
         /// @return 成功時は空の値、失敗時は `barygrad::Error`。
         [[nodiscard]] Result<void> reset_state();
