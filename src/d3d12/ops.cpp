@@ -1381,6 +1381,32 @@ Result<void> interpolate_rasterize_backward(
       (write_pos && !rb_gpos) || (write_attr && !rb_gattr))
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 interpolate_rasterize_backward buffers"});
 
+  uint64_t total_vp_pixels = 0;
+  for (const auto &vp : viewports)
+    total_vp_pixels += static_cast<uint64_t>(std::max(0, vp.width)) * static_cast<uint64_t>(std::max(0, vp.height));
+  const bool use_proj_clip =
+      (rflags & kRasterFlagRayPlane) == 0u &&
+      mesh.num_triangles() >= 64 &&
+      nv > 0 &&
+      nv <= total_vp_pixels * 2ULL;
+
+  GpuBuffer *d_clip_proj = nullptr;
+  std::vector<GpuBuffer *> clip_cbs;
+  if (use_proj_clip)
+  {
+    d_clip_proj = impl->ensure_proj_scratch(static_cast<UINT64>(nv) * 16ULL);
+    if (!d_clip_proj)
+      return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 ProjectClipVertices scratch"});
+    clip_cbs.resize(mvps.size(), nullptr);
+    for (std::size_t cam = 0; cam < mvps.size(); ++cam)
+    {
+      ProjectClipVertsCb pcb{to_hlsl_mat4(mvps[cam]), static_cast<uint32_t>(nv), {0u, 0u, 0u}};
+      clip_cbs[cam] = impl->scratch.acquire_cbv(dev, &pcb, sizeof(pcb));
+      if (!clip_cbs[cam])
+        return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 ProjectClipVertices CBV"});
+    }
+  }
+
   std::vector<GpuBuffer *> cbs(mvps.size(), nullptr);
   for (std::size_t cam = 0; cam < mvps.size(); ++cam)
   {
@@ -1391,7 +1417,7 @@ Result<void> interpolate_rasterize_backward(
     cb_data.res_x = static_cast<uint32_t>(geom.resolution.width);
     cb_data.res_y = static_cast<uint32_t>(geom.resolution.height);
     cb_data.num_channels = static_cast<uint32_t>(C);
-    cb_data.flags = (write_pos ? 1u : 0u) | (write_attr ? 2u : 0u) | (has_depth ? 4u : 0u);
+    cb_data.flags = (write_pos ? 1u : 0u) | (write_attr ? 2u : 0u) | (has_depth ? 4u : 0u) | (use_proj_clip ? 16u : 0u);
     cb_data.num_vertices = static_cast<uint32_t>(nv);
     cb_data.num_triangles = static_cast<uint32_t>(mesh.num_triangles());
     cb_data.raster_flags = rflags;
@@ -1436,12 +1462,22 @@ Result<void> interpolate_rasterize_backward(
   transition_uav(cmd, *d_gpos);
   transition_uav(cmd, *d_gattr);
 
-  cmd->SetPipelineState(impl->pso(ShaderId::InterpolateRasterizeBwd));
   for (std::size_t cam = 0; cam < mvps.size(); ++cam)
   {
+    if (use_proj_clip)
+    {
+      transition_uav(cmd, *d_clip_proj);
+      cmd->SetPipelineState(impl->pso(ShaderId::ProjectClipVertices));
+      cmd->SetComputeRootConstantBufferView(kRootCbv0, clip_cbs[cam]->gpu_va());
+      cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos->gpu_va());
+      cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_clip_proj->gpu_va());
+      cmd->Dispatch(dispatch_groups_1d(nv), 1, 1);
+      transition(cmd, *d_clip_proj, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
     const Viewport &vp = viewports[cam];
+    cmd->SetPipelineState(impl->pso(ShaderId::InterpolateRasterizeBwd));
     cmd->SetComputeRootConstantBufferView(kRootCbv0, cbs[cam]->gpu_va());
-    cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos->gpu_va());
+    cmd->SetComputeRootShaderResourceView(kRootSrv0, use_proj_clip ? d_clip_proj->gpu_va() : d_pos->gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx->gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv2, up_geom->gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv3, d_attr->gpu_va());
@@ -3374,6 +3410,32 @@ Result<void> interpolate_rasterize_backward_gpu(
       return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate scratch dL_d_depth buffer"});
   }
 
+  uint64_t total_vp_pixels = 0;
+  for (const auto &vp : viewports)
+    total_vp_pixels += static_cast<uint64_t>(std::max(0, vp.width)) * static_cast<uint64_t>(std::max(0, vp.height));
+  const bool use_proj_clip =
+      (rflags & kRasterFlagRayPlane) == 0u &&
+      mesh.num_triangles >= 64 &&
+      nv > 0 &&
+      nv <= total_vp_pixels * 2ULL;
+
+  GpuBuffer *d_clip_proj = nullptr;
+  std::vector<GpuBuffer *> clip_cbs;
+  if (use_proj_clip)
+  {
+    d_clip_proj = impl->ensure_proj_scratch(static_cast<UINT64>(nv) * 16ULL);
+    if (!d_clip_proj)
+      return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate interpolate_rasterize_backward_gpu clip scratch"});
+    clip_cbs.resize(mvps.size(), nullptr);
+    for (std::size_t cam = 0; cam < mvps.size(); ++cam)
+    {
+      ProjectClipVertsCb pcb{to_hlsl_mat4(mvps[cam]), static_cast<uint32_t>(nv), {0u, 0u, 0u}};
+      clip_cbs[cam] = impl->scratch.acquire_cbv(dev, &pcb, sizeof(pcb));
+      if (!clip_cbs[cam])
+        return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate ProjectClipVertices CBV"});
+    }
+  }
+
   std::vector<GpuBuffer *> cbs(mvps.size(), nullptr);
   for (std::size_t cam = 0; cam < mvps.size(); ++cam)
   {
@@ -3384,7 +3446,7 @@ Result<void> interpolate_rasterize_backward_gpu(
     cb_data.res_x = static_cast<uint32_t>(canvas_res.width);
     cb_data.res_y = static_cast<uint32_t>(canvas_res.height);
     cb_data.num_channels = static_cast<uint32_t>(num_channels);
-    cb_data.flags = (write_pos ? 1u : 0u) | (write_attr ? 2u : 0u) | (has_depth ? 4u : 0u);
+    cb_data.flags = (write_pos ? 1u : 0u) | (write_attr ? 2u : 0u) | (has_depth ? 4u : 0u) | (use_proj_clip ? 16u : 0u);
     cb_data.num_vertices = static_cast<uint32_t>(nv);
     cb_data.num_triangles = static_cast<uint32_t>(mesh.num_triangles);
     cb_data.raster_flags = rflags;
@@ -3414,12 +3476,22 @@ Result<void> interpolate_rasterize_backward_gpu(
   transition_uav(cmd, *gpos_buf);
   transition_uav(cmd, *gattr_buf);
 
-  cmd->SetPipelineState(impl->pso(ShaderId::InterpolateRasterizeBwd));
   for (std::size_t cam = 0; cam < mvps.size(); ++cam)
   {
+    if (use_proj_clip)
+    {
+      transition_uav(cmd, *d_clip_proj);
+      cmd->SetPipelineState(impl->pso(ShaderId::ProjectClipVertices));
+      cmd->SetComputeRootConstantBufferView(kRootCbv0, clip_cbs[cam]->gpu_va());
+      cmd->SetComputeRootShaderResourceView(kRootSrv0, pos_buf->gpu_va());
+      cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_clip_proj->gpu_va());
+      cmd->Dispatch(dispatch_groups_1d(nv), 1, 1);
+      transition(cmd, *d_clip_proj, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
     const Viewport &vp = viewports[cam];
+    cmd->SetPipelineState(impl->pso(ShaderId::InterpolateRasterizeBwd));
     cmd->SetComputeRootConstantBufferView(kRootCbv0, cbs[cam]->gpu_va());
-    cmd->SetComputeRootShaderResourceView(kRootSrv0, pos_buf->gpu_va());
+    cmd->SetComputeRootShaderResourceView(kRootSrv0, use_proj_clip ? d_clip_proj->gpu_va() : pos_buf->gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv1, idx_buf->gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv2, (*geom_buf)->gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv3, (*attr_buf)->gpu_va());

@@ -896,7 +896,14 @@ Result<void> tri_normals_backward_gpu(
   cmd->SetComputeRootUnorderedAccessView(kRootUav1, impl->grad_accum_0.gpu_va());
   {
     detail::ScopedGpuTs ts(impl, "TriNormalsBwd");
-    cmd->Dispatch(dispatch_groups_1d_block((mesh.num_triangles + 1ULL) / 2ULL, 256u), 1, 1);
+    const std::size_t total_groups = (mesh.num_triangles + 511ULL) / 512ULL;
+    const UINT gx = (total_groups <= 65535ULL)
+                        ? static_cast<UINT>(std::max<std::size_t>(1, total_groups))
+                        : 65535u;
+    const UINT gy = (total_groups <= 65535ULL)
+                        ? 1u
+                        : static_cast<UINT>((total_groups + 65534ULL) / 65535ULL);
+    cmd->Dispatch(gx, gy, 1);
   }
 
   if (auto ok = impl->record_resolve_grad_i64(

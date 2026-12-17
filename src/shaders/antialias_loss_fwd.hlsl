@@ -1,5 +1,5 @@
 // antialias_loss_fwd.hlsl — Fused lock-free gather AntialiasFwd + RGB MSE LossMse (depth_weight == 0)
-// Shared 10x10 tri/RGB tiles, cooperative H/V edge-pair evaluation, shared-vertex dedup, and wave loss reduction.
+// Single-pass 10x10 tile load (background skips in_image reads), WaveActive uniform-tile skip, and wave loss reduction.
 #include "common.hlsli"
 
 cbuffer Constants : register(b0)
@@ -25,8 +25,9 @@ groupshared uint gs_tri[10][10];
 groupshared float3 gs_rgb[10][10];
 groupshared float gs_th[8][9];
 groupshared float gs_tv[9][8];
-groupshared float gs_loss[64];
+groupshared float gs_loss[16];
 groupshared uint gs_tile_has_edge;
+groupshared uint gs_wave_cnt;
 
 struct EdgeInfo
 {
@@ -157,9 +158,12 @@ void main(
 {
   bool is_rgb = (num_channels == 3u);
 
-  // 1. Cooperatively populate 10x10 tri_id (and RGB when num_channels == 3) tile
+  // 1. Single-pass 10x10 tile load (background tid_val == 0 skips in_image global read; Fast Path bg == 0.0f)
   if (gi == 0u)
+  {
     gs_tile_has_edge = 0u;
+    gs_wave_cnt = 0u;
+  }
   int base_x = (int)(gid.x * 8) - 1;
   int base_y = (int)(gid.y * 8) - 1;
   for (uint i = gi; i < 100u; i += 64u)
@@ -174,7 +178,7 @@ void main(
     {
       uint p_idx = (uint)gy * resolution.x + (uint)gx;
       tid_val = geometry_buffer[p_idx].tri_id;
-      if (is_rgb)
+      if (is_rgb && tid_val != 0u)
       {
         uint b3 = 3u * p_idx;
         rgb_val = float3(in_image[b3 + 0u], in_image[b3 + 1u], in_image[b3 + 2u]);
@@ -282,10 +286,13 @@ void main(
     {
       float3 v_self = gs_rgb[sy][sx];
       float3 aa_c = v_self;
-      if (alpha_r > 0.0f) aa_c += alpha_r * (gs_rgb[sy][sx + 1u] - v_self);
-      if (alpha_l > 0.0f) aa_c += alpha_l * (gs_rgb[sy][sx - 1u] - v_self);
-      if (alpha_d > 0.0f) aa_c += alpha_d * (gs_rgb[sy + 1u][sx] - v_self);
-      if (alpha_u > 0.0f) aa_c += alpha_u * (gs_rgb[sy - 1u][sx] - v_self);
+      if (tile_has_edge)
+      {
+        if (alpha_r > 0.0f) aa_c += alpha_r * (gs_rgb[sy][sx + 1u] - v_self);
+        if (alpha_l > 0.0f) aa_c += alpha_l * (gs_rgb[sy][sx - 1u] - v_self);
+        if (alpha_d > 0.0f) aa_c += alpha_d * (gs_rgb[sy + 1u][sx] - v_self);
+        if (alpha_u > 0.0f) aa_c += alpha_u * (gs_rgb[sy - 1u][sx] - v_self);
+      }
 
       float3 tgt = float3(target_image[base_p + 0u], target_image[base_p + 1u], target_image[base_p + 2u]);
       float3 diff = aa_c - tgt;
@@ -321,16 +328,29 @@ void main(
   if (accumulate_loss == 0u)
     return;
 
-  gs_loss[gi] = local_loss;
-  GroupMemoryBarrierWithGroupSync();
-
-  [unroll] for (uint stride = 32u; stride > 0u; stride >>= 1u)
+  float wsum = WaveActiveSum(local_loss);
+  if (WaveGetLaneCount() >= 64u)
   {
-    if (gi < stride)
-      gs_loss[gi] += gs_loss[gi + stride];
-    GroupMemoryBarrierWithGroupSync();
+    if (WaveIsFirstLane() && wsum != 0.0f)
+      atomicAddFloat(loss_accum_u32, 0u, wsum);
+    return;
   }
 
-  if (gi == 0u && gs_loss[0] != 0.0f)
-    atomicAddFloat(loss_accum_u32, 0, gs_loss[0]);
+  if (WaveIsFirstLane() && wsum != 0.0f)
+  {
+    uint wslot;
+    InterlockedAdd(gs_wave_cnt, 1u, wslot);
+    gs_loss[wslot] = wsum;
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if (gi == 0u)
+  {
+    uint nw = gs_wave_cnt;
+    float total = 0.0f;
+    for (uint wi = 0u; wi < nw; ++wi)
+      total += gs_loss[wi];
+    if (total != 0.0f)
+      atomicAddFloat(loss_accum_u32, 0u, total);
+  }
 }

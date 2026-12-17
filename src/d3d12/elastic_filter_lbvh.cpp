@@ -85,7 +85,7 @@ struct GpuElasticFilter::Impl
     const std::size_t hist_entries = 256ULL * num_tiles;
     const std::size_t num_scan_blocks = std::max<std::size_t>(1ULL, (hist_entries + 1023ULL) / 1024ULL);
 
-    const std::size_t key_stride = (new_max <= 1048576ULL) ? 4ULL : 8ULL;
+    const std::size_t key_stride = (new_max <= 16'777'216ULL) ? 4ULL : 8ULL;
     if (auto ok = ensure_uav(d_bounds, 16ULL, retire_pool); !ok) return ok;
     if (auto ok = ensure_uav(d_partial_bbox, 2048ULL * 16ULL, retire_pool); !ok) return ok;
     if (auto ok = ensure_uav(d_keys_a, new_max * key_stride, retire_pool); !ok) return ok;
@@ -265,7 +265,7 @@ Result<void> elastic_filter_accel_record(
 {
   auto *dev = cimpl->device.Get();
   auto *cmd = cimpl->cmd_list.Get();
-  constexpr std::size_t kMorton32MaxPoints = 1048576ULL;
+  constexpr std::size_t kMorton32MaxPoints = 16'777'216ULL;
   const bool self_queries = (&b_qry == &b_src && num_queries == num_sources);
   const bool use_32bit_morton = (std::max(num_sources, self_queries ? 0ULL : num_queries) <= kMorton32MaxPoints);
   const std::size_t num_leaves = (num_sources + 31ULL) / 32ULL;

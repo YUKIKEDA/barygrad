@@ -22,7 +22,7 @@ RWStructuredBuffer<float> out_image : register(u0);
 
 float clip_w_of(uint vi)
 {
-  float3 p = float3(positions[3 * vi + 0], positions[3 * vi + 1], positions[3 * vi + 2]);
+  float3 p = float3(positions[3u * vi + 0u], positions[3u * vi + 1u], positions[3u * vi + 2u]);
   return mul(float4(p, 1.0f), model_view_proj).w;
 }
 
@@ -41,7 +41,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
   uint out_base = idx * num_channels;
   GeometryPixel gp = geometry_buffer[idx];
 
-  if (gp.tri_id == 0 || gp.tri_id > num_triangles)
+  if (gp.tri_id == 0u || gp.tri_id > num_triangles)
   {
     if (num_channels == 3u)
     {
@@ -51,16 +51,16 @@ void main(uint3 dtid : SV_DispatchThreadID)
     }
     else
     {
-      for (uint c = 0; c < num_channels; ++c)
+      for (uint c = 0u; c < num_channels; ++c)
         out_image[out_base + c] = background_value;
     }
     return;
   }
 
-  uint tri = gp.tri_id - 1;
-  uint i0 = indices[3 * tri + 0];
-  uint i1 = indices[3 * tri + 1];
-  uint i2 = indices[3 * tri + 2];
+  uint tri = gp.tri_id - 1u;
+  uint i0 = indices[3u * tri + 0u];
+  uint i1 = indices[3u * tri + 1u];
+  uint i2 = indices[3u * tri + 2u];
   if (i0 >= num_vertices || i1 >= num_vertices || i2 >= num_vertices)
   {
     if (num_channels == 3u)
@@ -71,7 +71,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     }
     else
     {
-      for (uint c = 0; c < num_channels; ++c)
+      for (uint c = 0u; c < num_channels; ++c)
         out_image[out_base + c] = background_value;
     }
     return;
@@ -117,7 +117,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
   }
   else
   {
-    for (uint c = 0; c < num_channels; ++c)
+    for (uint c = 0u; c < num_channels; ++c)
     {
       float A0 = vtx_attr[base0 + c];
       float A1 = vtx_attr[base1 + c];
