@@ -452,6 +452,7 @@ struct Optimizer::Impl
   ElasticFilterOptions elastic_opts{};
   AdamOptions adam_opts{};
   std::array<GpuStageCallback, 3> stage_callbacks{};
+  uint32_t update_substeps = 1u;
 
   uint64_t adam_step = 0;
   float lap_initial_area = 0.0f;
@@ -499,6 +500,7 @@ struct Optimizer::Impl
   GpuBuffer d_norm_grad_normals;
   GpuBuffer d_elastic_radii;
   GpuBuffer d_dL_d_pos_filtered;
+  GpuBuffer d_substep_rhs;
   DeviceBuffer dev_loss_accum; // 8 uint32 words (32 bytes)
   GpuBuffer d_lap_loss_accum;  // 4 bytes (used when record_loss_breakdown is enabled)
   GpuBuffer d_norm_loss_accum; // 4 bytes (used when record_loss_breakdown is enabled)
@@ -514,6 +516,8 @@ struct Optimizer::Impl
 
   [[nodiscard]] bool is_fast_path(const RunOptions *run_opts = nullptr) const noexcept
   {
+    if (update_substeps != 1u)
+      return false;
     if (!enable_render_loss || !enable_regularizers || !enable_gradient_filter || !enable_parameter_update)
       return false;
     if (has_any_stage_callback())
@@ -539,7 +543,9 @@ struct Optimizer::Impl
            (opt_kind == OptimizerKind::Adam);
   }
 
-  [[nodiscard]] OptimizerGpuBuffers build_gpu_buffers_view() noexcept
+  [[nodiscard]] OptimizerGpuBuffers build_gpu_buffers_view(
+      uint32_t substep_idx = 0u,
+      uint32_t total_substeps = 1u) noexcept
   {
     OptimizerGpuBuffers view{};
     view.positions = &dev_pos;
@@ -558,11 +564,15 @@ struct Optimizer::Impl
     view.attr_channels = attr_channels;
     view.num_vertices = num_vertices;
     view.num_triangles = num_triangles;
+    view.substep = substep_idx;
+    view.num_substeps = total_substeps;
     return view;
   }
 
   [[nodiscard]] Result<void> validate_run_config(int num_iterations, const RunOptions &run_opts) const
   {
+    if (update_substeps == 0u)
+      return std::unexpected(Error{ErrorCode::InvalidArgument, "update_substeps must be >= 1"});
     if (ctx->is_recording_batch() || ctx->impl()->suppress_batch_tdr_flush)
       return std::unexpected(Error{ErrorCode::InvalidArgument, "Cannot call Optimizer method during an active batch"});
     if (!scene_ready)
@@ -705,19 +715,24 @@ struct Optimizer::Impl
         any_snapshots && !enable_render_loss &&
         (run_opts.capture_depth || run_opts.capture_image || run_opts.capture_silhouette);
 
-    uint64_t elastic_work = 0ULL;
-    if (use_elastic)
-    {
-      elastic_work = (elastic_method == ElasticFilterMethod::BruteForce)
-                         ? std::max<uint64_t>(1ULL, (static_cast<uint64_t>(num_vertices) * static_cast<uint64_t>(num_vertices)) / 16ULL)
-                         : std::max<uint64_t>(1ULL, static_cast<uint64_t>(num_vertices) * 64ULL);
-    }
+    const uint64_t substep_count = static_cast<uint64_t>(std::max(1u, update_substeps));
+    const uint64_t elastic_work =
+        use_elastic
+            ? ((elastic_method == ElasticFilterMethod::BruteForce)
+                   ? std::max<uint64_t>(1ULL, (static_cast<uint64_t>(num_vertices) * static_cast<uint64_t>(num_vertices)) / 16ULL)
+                   : std::max<uint64_t>(1ULL, static_cast<uint64_t>(num_vertices) * 64ULL))
+            : 0ULL;
+    const uint64_t update_work =
+        (pass_plan.custom_update || pass_plan.builtin_update)
+            ? (static_cast<uint64_t>(num_vertices) * 4ULL)
+            : 0ULL;
+    const uint64_t substep_work = substep_count * (elastic_work + update_work);
     const uint64_t work_per_iter = std::max<uint64_t>(
         1ULL,
         static_cast<uint64_t>(num_vertices) * 4ULL +
             static_cast<uint64_t>(mvps.size()) * static_cast<uint64_t>(num_triangles) +
             static_cast<uint64_t>(n_pixels) * 4ULL +
-            elastic_work);
+            substep_work);
     int max_chunk = num_iterations;
     if (cimpl->options.max_iterations_per_submit > 0)
     {
@@ -734,7 +749,9 @@ struct Optimizer::Impl
 
     // Pre-allocate CBVs & readback buffers
     constexpr UINT64 kCbStride = 256;
-    auto cb_upd = create_upload_buffer(dev, nullptr, static_cast<UINT64>(chunk_cap) * kCbStride);
+    const std::size_t upd_slots_per_chunk =
+        static_cast<std::size_t>(chunk_cap) * static_cast<std::size_t>(update_substeps);
+    auto cb_upd = create_upload_buffer(dev, nullptr, static_cast<UINT64>(upd_slots_per_chunk) * kCbStride);
     auto rb_loss_hist = create_readback_buffer(dev, static_cast<UINT64>(chunk_cap) * sizeof(uint32_t));
     if (!cb_upd || !rb_loss_hist)
       return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer CBVs"});
@@ -753,7 +770,17 @@ struct Optimizer::Impl
     ComPtr<ID3D12QueryHeap> ts_heap;
     GpuBuffer rb_ts;
     double tick_to_ms = 0.0;
-    const UINT queries_per_iter = pass_plan.names.empty() ? 0u : static_cast<UINT>(pass_plan.names.size() + 1);
+    const bool has_filter_pass = pass_plan.custom_filter || pass_plan.elastic_builtin;
+    const bool has_update_pass = pass_plan.custom_update || pass_plan.builtin_update;
+    const UINT k_sub = (has_filter_pass ? 1u : 0u) + (has_update_pass ? 1u : 0u);
+    const UINT k_pre = (!pass_plan.names.empty() && k_sub <= static_cast<UINT>(pass_plan.names.size()))
+                           ? (static_cast<UINT>(pass_plan.names.size()) - k_sub)
+                           : 0u;
+    const UINT queries_per_iter = pass_plan.names.empty()
+                                      ? 0u
+                                      : (fast_path
+                                             ? static_cast<UINT>(pass_plan.names.size() + 1)
+                                             : (1u + k_pre + static_cast<UINT>(update_substeps) * k_sub));
     if (run_opts.measure_stage_timings && queries_per_iter > 0u)
     {
       UINT64 freq = 0;
@@ -1311,9 +1338,22 @@ struct Optimizer::Impl
       cb_resolve_pos = std::move(*r_res);
     }
 
+    GpuBuffer cb_scale_rhs;
+    if (update_substeps > 1u && num_vertices > 0)
+    {
+      ScaleCopyF32Cb scb{
+          static_cast<uint32_t>(num_vertices * 3ULL),
+          static_cast<float>(1.0 / static_cast<double>(update_substeps)),
+          {0u, 0u}};
+      auto r_sc = create_cbv_buffer(dev, &scb, sizeof(scb));
+      if (!r_sc)
+        return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer ScaleCopyF32 CBV"});
+      cb_scale_rhs = std::move(*r_sc);
+    }
+
     const uint32_t z_init_enc = encode_depth_u32_host(effective_z_init(opts), opts.depth_compare);
     const float bg_depth = opts.effective_background_depth();
-    std::vector<uint8_t> upd_cb_blob(static_cast<std::size_t>(chunk_cap) * kCbStride, 0u);
+    std::vector<uint8_t> upd_cb_blob(upd_slots_per_chunk * kCbStride, 0u);
 
     if (run_opts.record_loss_history)
       out.loss_history.reserve(static_cast<std::size_t>(num_iterations));
@@ -1433,20 +1473,27 @@ struct Optimizer::Impl
 
       if (pass_plan.builtin_update && opt_kind == OptimizerKind::Adam)
       {
-        const UINT64 upd_bytes = static_cast<UINT64>(chunk_len) * kCbStride;
+        const UINT64 upd_bytes =
+            static_cast<UINT64>(chunk_len) * static_cast<UINT64>(update_substeps) * kCbStride;
         for (int local_iter = 0; local_iter < chunk_len; ++local_iter)
         {
-          VertexUpdateCb upd{};
-          upd.num_floats = static_cast<uint32_t>(num_vertices * 3);
-          upd.learning_rate = effective_lr;
-          upd.mode_flags = 1u | ((fast_path && !bypass_i64_fast) ? 2u : 0u);
-          upd.eps = adam_opts.eps;
-          upd.beta1 = adam_opts.beta1;
-          upd.beta2 = adam_opts.beta2;
-          const double t = static_cast<double>(adam_step + static_cast<uint64_t>(local_iter) + 1u);
-          upd.inv_bc1 = static_cast<float>(1.0 / (1.0 - std::pow(static_cast<double>(upd.beta1), t)));
-          upd.inv_bc2 = static_cast<float>(1.0 / (1.0 - std::pow(static_cast<double>(upd.beta2), t)));
-          std::memcpy(upd_cb_blob.data() + static_cast<std::size_t>(local_iter) * kCbStride, &upd, sizeof(upd));
+          for (uint32_t s = 0u; s < update_substeps; ++s)
+          {
+            const std::size_t slot_idx =
+                static_cast<std::size_t>(local_iter) * static_cast<std::size_t>(update_substeps) +
+                static_cast<std::size_t>(s);
+            VertexUpdateCb upd{};
+            upd.num_floats = static_cast<uint32_t>(num_vertices * 3);
+            upd.learning_rate = effective_lr;
+            upd.mode_flags = 1u | ((fast_path && !bypass_i64_fast) ? 2u : 0u);
+            upd.eps = adam_opts.eps;
+            upd.beta1 = adam_opts.beta1;
+            upd.beta2 = adam_opts.beta2;
+            const double t = static_cast<double>(adam_step + static_cast<uint64_t>(slot_idx) + 1u);
+            upd.inv_bc1 = static_cast<float>(1.0 / (1.0 - std::pow(static_cast<double>(upd.beta1), t)));
+            upd.inv_bc2 = static_cast<float>(1.0 / (1.0 - std::pow(static_cast<double>(upd.beta2), t)));
+            std::memcpy(upd_cb_blob.data() + slot_idx * kCbStride, &upd, sizeof(upd));
+          }
         }
         if (auto ok = write_upload_buffer(*cb_upd, upd_cb_blob.data(), upd_bytes); !ok)
           return std::unexpected(ok.error());
@@ -2066,14 +2113,14 @@ struct Optimizer::Impl
           }
 
           // Helper for custom GPU stage callbacks
-          auto invoke_stage = [&](GpuStageSlot slot) -> Result<void>
+          auto invoke_stage = [&](GpuStageSlot slot, uint32_t substep_idx) -> Result<void>
           {
             const auto &cb = stage_callbacks[static_cast<std::size_t>(slot)];
             if (!cb)
               return {};
             transition_uav(cmd, d_dL_d_pos);
             transition_uav(cmd, d_pos);
-            OptimizerGpuBuffers bufs = build_gpu_buffers_view();
+            OptimizerGpuBuffers bufs = build_gpu_buffers_view(substep_idx, update_substeps);
             StageCallbackBatchGuard guard(cimpl);
             auto res_cb = cb(*ctx, bufs, global_iter);
             if (!res_cb)
@@ -2084,10 +2131,10 @@ struct Optimizer::Impl
             return {};
           };
 
-          // 12. CustomPostBackward
+          // 12. CustomPostBackward (once per iteration)
           if (pass_plan.custom_post_bwd)
           {
-            if (auto ok = invoke_stage(GpuStageSlot::PostBackward); !ok)
+            if (auto ok = invoke_stage(GpuStageSlot::PostBackward, 0u); !ok)
             {
               cmd->Close();
               return std::unexpected(ok.error());
@@ -2095,140 +2142,165 @@ struct Optimizer::Impl
             mark_ts();
           }
 
-          // 13. GradientFilter (Custom or Built-in ElasticFilter)
-          if (pass_plan.custom_filter)
+          if (update_substeps > 1u && num_vertices > 0)
           {
-            if (auto ok = invoke_stage(GpuStageSlot::GradientFilter); !ok)
-            {
-              cmd->Close();
-              return std::unexpected(ok.error());
-            }
-            mark_ts();
+            transition(cmd, d_dL_d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            transition_uav(cmd, d_substep_rhs);
+            cmd->SetPipelineState(cimpl->pso(ShaderId::ScaleCopyF32));
+            cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_scale_rhs.gpu_va());
+            cmd->SetComputeRootShaderResourceView(kRootSrv0, d_dL_d_pos.gpu_va());
+            cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_substep_rhs.gpu_va());
+            cmd->Dispatch(dispatch_groups_1d(num_vertices * 3ULL), 1, 1);
+            transition(cmd, d_substep_rhs, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
           }
-          else if (pass_plan.elastic_builtin)
-          {
-            if (elastic_opts.radius_mode == ElasticRadiusMode::PerVertex && !custom_elastic_radii_ready)
-            {
-              if (auto ok = cimpl->fill_u32(d_elastic_radii, num_vertices, 0u); !ok)
-                return std::unexpected(ok.error());
-              if (num_triangles > 0)
-              {
-                transition(cmd, d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                transition(cmd, d_idx, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                transition_uav(cmd, d_elastic_radii);
-                cmd->SetPipelineState(cimpl->pso(ShaderId::VertexAreas));
-                cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_el_areas.gpu_va());
-                cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
-                cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
-                cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_elastic_radii.gpu_va());
-                cmd->Dispatch(dispatch_groups_1d(num_triangles), 1, 1);
-                uav_barrier(cmd, d_elastic_radii.resource.Get());
-              }
-              transition_uav(cmd, d_elastic_radii);
-              cmd->SetPipelineState(cimpl->pso(ShaderId::VertexRadiiFromAreas));
-              cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_el_radii.gpu_va());
-              cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_elastic_radii.gpu_va());
-              cmd->Dispatch(dispatch_groups_1d(num_vertices), 1, 1);
-              uav_barrier(cmd, d_elastic_radii.resource.Get());
-            }
 
-            if (elastic_method == ElasticFilterMethod::BruteForce)
+          GpuBuffer &filter_rhs = (update_substeps > 1u) ? d_substep_rhs : d_dL_d_pos;
+          for (uint32_t s = 0u; s < update_substeps; ++s)
+          {
+            // 13. GradientFilter (Custom or Built-in ElasticFilter)
+            if (pass_plan.custom_filter)
             {
-              transition(cmd, d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-              transition(cmd, d_dL_d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-              transition(cmd, d_elastic_radii, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-              transition_uav(cmd, d_dL_d_pos_filtered);
-              cmd->SetPipelineState(cimpl->pso(ShaderId::ElasticFilterBrute));
-              cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_el_filter.gpu_va());
-              cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
-              cmd->SetComputeRootShaderResourceView(kRootSrv1, d_pos.gpu_va());
-              cmd->SetComputeRootShaderResourceView(kRootSrv2, d_dL_d_pos.gpu_va());
-              cmd->SetComputeRootShaderResourceView(kRootSrv3, d_elastic_radii.gpu_va());
-              cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_dL_d_pos_filtered.gpu_va());
-              cmd->Dispatch(dispatch_groups_1d(num_vertices), 1, 1);
-            }
-            else
-            {
-              if (auto ok = elastic_filter_accel_record(
-                      cimpl, *elastic_filter->impl(), num_vertices, d_pos, num_vertices, d_pos,
-                      d_dL_d_pos, d_dL_d_pos_filtered, elastic_opts, &d_elastic_radii,
-                      0, num_vertices, true, false);
-                  !ok)
+              if (update_substeps > 1u && num_vertices > 0)
+                copy_default_to_default(cmd, d_dL_d_pos, d_substep_rhs, pos_bytes);
+              if (auto ok = invoke_stage(GpuStageSlot::GradientFilter, s); !ok)
               {
                 cmd->Close();
                 return std::unexpected(ok.error());
               }
+              mark_ts();
             }
-            uav_barrier(cmd, d_dL_d_pos_filtered.resource.Get());
-            copy_default_to_default(cmd, d_dL_d_pos, d_dL_d_pos_filtered, num_vertices * 3ULL * sizeof(float));
-            mark_ts();
-          }
-
-          // 14. ParameterUpdate (Custom or Built-in Adam / UniformAdam)
-          if (pass_plan.custom_update)
-          {
-            if (auto ok = invoke_stage(GpuStageSlot::ParameterUpdate); !ok)
+            else if (pass_plan.elastic_builtin)
             {
-              cmd->Close();
-              return std::unexpected(ok.error());
-            }
-            mark_ts();
-          }
-          else if (pass_plan.builtin_update)
-          {
-            if (opt_kind == OptimizerKind::Adam)
-            {
-              transition_uav(cmd, d_pos);
-              transition_uav(cmd, d_dL_d_pos);
-              transition_uav(cmd, d_adam_mv);
-              transition_uav(cmd, cimpl->grad_accum_0);
-              cmd->SetPipelineState(cimpl->pso(ShaderId::VertexUpdateFusedI64));
-              cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_upd->gpu_va() + static_cast<UINT64>(local_iter) * kCbStride);
-              cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_pos.gpu_va());
-              cmd->SetComputeRootUnorderedAccessView(kRootUav1, d_dL_d_pos.gpu_va());
-              cmd->SetComputeRootUnorderedAccessView(kRootUav2, d_adam_mv.gpu_va());
-              cmd->SetComputeRootUnorderedAccessView(kRootUav3, cimpl->grad_accum_0.gpu_va());
-              cmd->Dispatch(dispatch_groups_1d(num_vertices * 3), 1, 1);
-              uav_barrier(cmd, d_pos.resource.Get());
-            }
-            else
-            {
-              const std::size_t num_elems = (num_vertices * 3ULL) / uadam_opts.vector_dim;
-              transition(cmd, d_dL_d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-              transition(cmd, d_uadam_g2, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-              transition_uav(cmd, d_uadam_state);
-              cmd->SetPipelineState(cimpl->pso(ShaderId::UniformAdamReduce));
-              cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_uadam.gpu_va());
-              cmd->SetComputeRootShaderResourceView(kRootSrv0, d_dL_d_pos.gpu_va());
-              cmd->SetComputeRootShaderResourceView(kRootSrv1, d_uadam_g2.gpu_va());
-              cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_uadam_state.gpu_va());
-              cmd->Dispatch(dispatch_groups_1d(num_elems), 1, 1);
-              uav_barrier(cmd, d_uadam_state.resource.Get());
+              if (elastic_opts.radius_mode == ElasticRadiusMode::PerVertex && !custom_elastic_radii_ready)
+              {
+                if (auto ok = cimpl->fill_u32(d_elastic_radii, num_vertices, 0u); !ok)
+                  return std::unexpected(ok.error());
+                if (num_triangles > 0)
+                {
+                  transition(cmd, d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                  transition(cmd, d_idx, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                  transition_uav(cmd, d_elastic_radii);
+                  cmd->SetPipelineState(cimpl->pso(ShaderId::VertexAreas));
+                  cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_el_areas.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
+                  cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_elastic_radii.gpu_va());
+                  cmd->Dispatch(dispatch_groups_1d(num_triangles), 1, 1);
+                  uav_barrier(cmd, d_elastic_radii.resource.Get());
+                }
+                transition_uav(cmd, d_elastic_radii);
+                cmd->SetPipelineState(cimpl->pso(ShaderId::VertexRadiiFromAreas));
+                cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_el_radii.gpu_va());
+                cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_elastic_radii.gpu_va());
+                cmd->Dispatch(dispatch_groups_1d(num_vertices), 1, 1);
+                uav_barrier(cmd, d_elastic_radii.resource.Get());
+              }
 
-              cmd->SetPipelineState(cimpl->pso(ShaderId::UniformAdamStepState));
-              cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_uadam.gpu_va());
-              cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_uadam_state.gpu_va());
-              cmd->Dispatch(1, 1, 1);
-              uav_barrier(cmd, d_uadam_state.resource.Get());
-
-              transition(cmd, d_uadam_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-              transition_uav(cmd, d_pos);
-              transition_uav(cmd, d_dL_d_pos);
-              transition_uav(cmd, d_adam_m);
-              transition_uav(cmd, d_uadam_g2);
-              cmd->SetPipelineState(cimpl->pso(ShaderId::UniformAdamApply));
-              cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_uadam.gpu_va());
-              cmd->SetComputeRootShaderResourceView(kRootSrv0, d_uadam_state.gpu_va());
-              cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_pos.gpu_va());
-              cmd->SetComputeRootUnorderedAccessView(kRootUav1, d_dL_d_pos.gpu_va());
-              cmd->SetComputeRootUnorderedAccessView(kRootUav2, d_adam_m.gpu_va());
-              cmd->SetComputeRootUnorderedAccessView(kRootUav3, d_uadam_g2.gpu_va());
-              cmd->Dispatch(dispatch_groups_1d(num_elems), 1, 1);
-              uav_barrier(cmd, d_pos.resource.Get());
-              uav_barrier(cmd, d_dL_d_pos.resource.Get());
+              if (elastic_method == ElasticFilterMethod::BruteForce)
+              {
+                transition(cmd, d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                transition(cmd, filter_rhs, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                transition(cmd, d_elastic_radii, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                transition_uav(cmd, d_dL_d_pos_filtered);
+                cmd->SetPipelineState(cimpl->pso(ShaderId::ElasticFilterBrute));
+                cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_el_filter.gpu_va());
+                cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
+                cmd->SetComputeRootShaderResourceView(kRootSrv1, d_pos.gpu_va());
+                cmd->SetComputeRootShaderResourceView(kRootSrv2, filter_rhs.gpu_va());
+                cmd->SetComputeRootShaderResourceView(kRootSrv3, d_elastic_radii.gpu_va());
+                cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_dL_d_pos_filtered.gpu_va());
+                cmd->Dispatch(dispatch_groups_1d(num_vertices), 1, 1);
+              }
+              else
+              {
+                if (auto ok = elastic_filter_accel_record(
+                        cimpl, *elastic_filter->impl(), num_vertices, d_pos, num_vertices, d_pos,
+                        filter_rhs, d_dL_d_pos_filtered, elastic_opts, &d_elastic_radii,
+                        0, num_vertices, true, false);
+                    !ok)
+                {
+                  cmd->Close();
+                  return std::unexpected(ok.error());
+                }
+              }
+              uav_barrier(cmd, d_dL_d_pos_filtered.resource.Get());
+              copy_default_to_default(cmd, d_dL_d_pos, d_dL_d_pos_filtered, pos_bytes);
+              mark_ts();
             }
-            mark_ts();
-          }
+            else if (update_substeps > 1u && (pass_plan.custom_update || pass_plan.builtin_update) && num_vertices > 0)
+            {
+              copy_default_to_default(cmd, d_dL_d_pos, d_substep_rhs, pos_bytes);
+            }
+
+            // 14. ParameterUpdate (Custom or Built-in Adam / UniformAdam)
+            if (pass_plan.custom_update)
+            {
+              if (auto ok = invoke_stage(GpuStageSlot::ParameterUpdate, s); !ok)
+              {
+                cmd->Close();
+                return std::unexpected(ok.error());
+              }
+              mark_ts();
+            }
+            else if (pass_plan.builtin_update)
+            {
+              if (opt_kind == OptimizerKind::Adam)
+              {
+                const UINT64 upd_slot =
+                    static_cast<UINT64>(local_iter) * static_cast<UINT64>(update_substeps) +
+                    static_cast<UINT64>(s);
+                transition_uav(cmd, d_pos);
+                transition_uav(cmd, d_dL_d_pos);
+                transition_uav(cmd, d_adam_mv);
+                transition_uav(cmd, cimpl->grad_accum_0);
+                cmd->SetPipelineState(cimpl->pso(ShaderId::VertexUpdateFusedI64));
+                cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_upd->gpu_va() + upd_slot * kCbStride);
+                cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_pos.gpu_va());
+                cmd->SetComputeRootUnorderedAccessView(kRootUav1, d_dL_d_pos.gpu_va());
+                cmd->SetComputeRootUnorderedAccessView(kRootUav2, d_adam_mv.gpu_va());
+                cmd->SetComputeRootUnorderedAccessView(kRootUav3, cimpl->grad_accum_0.gpu_va());
+                cmd->Dispatch(dispatch_groups_1d(num_vertices * 3), 1, 1);
+                uav_barrier(cmd, d_pos.resource.Get());
+              }
+              else
+              {
+                const std::size_t num_elems = (num_vertices * 3ULL) / uadam_opts.vector_dim;
+                transition(cmd, d_dL_d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                transition(cmd, d_uadam_g2, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                transition_uav(cmd, d_uadam_state);
+                cmd->SetPipelineState(cimpl->pso(ShaderId::UniformAdamReduce));
+                cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_uadam.gpu_va());
+                cmd->SetComputeRootShaderResourceView(kRootSrv0, d_dL_d_pos.gpu_va());
+                cmd->SetComputeRootShaderResourceView(kRootSrv1, d_uadam_g2.gpu_va());
+                cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_uadam_state.gpu_va());
+                cmd->Dispatch(dispatch_groups_1d(num_elems), 1, 1);
+                uav_barrier(cmd, d_uadam_state.resource.Get());
+
+                cmd->SetPipelineState(cimpl->pso(ShaderId::UniformAdamStepState));
+                cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_uadam.gpu_va());
+                cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_uadam_state.gpu_va());
+                cmd->Dispatch(1, 1, 1);
+                uav_barrier(cmd, d_uadam_state.resource.Get());
+
+                transition(cmd, d_uadam_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                transition_uav(cmd, d_pos);
+                transition_uav(cmd, d_dL_d_pos);
+                transition_uav(cmd, d_adam_m);
+                transition_uav(cmd, d_uadam_g2);
+                cmd->SetPipelineState(cimpl->pso(ShaderId::UniformAdamApply));
+                cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_uadam.gpu_va());
+                cmd->SetComputeRootShaderResourceView(kRootSrv0, d_uadam_state.gpu_va());
+                cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_pos.gpu_va());
+                cmd->SetComputeRootUnorderedAccessView(kRootUav1, d_dL_d_pos.gpu_va());
+                cmd->SetComputeRootUnorderedAccessView(kRootUav2, d_adam_m.gpu_va());
+                cmd->SetComputeRootUnorderedAccessView(kRootUav3, d_uadam_g2.gpu_va());
+                cmd->Dispatch(dispatch_groups_1d(num_elems), 1, 1);
+                uav_barrier(cmd, d_pos.resource.Get());
+                uav_barrier(cmd, d_dL_d_pos.resource.Get());
+              }
+              mark_ts();
+            }
+          } // substep loop
         }
 
         // Loss & breakdown readback copies (after all pass timestamps for this iter)
@@ -2463,7 +2535,7 @@ struct Optimizer::Impl
         return std::unexpected(ok.error());
 
       if (pass_plan.builtin_update && opt_kind == OptimizerKind::Adam)
-        adam_step += static_cast<uint64_t>(chunk_len);
+        adam_step += static_cast<uint64_t>(chunk_len) * static_cast<uint64_t>(update_substeps);
       out.iterations_completed += chunk_len;
 
       // Read back per-iteration loss & breakdown
@@ -2516,20 +2588,47 @@ struct Optimizer::Impl
         std::vector<uint64_t> ticks(q_cursor, 0ULL);
         if (auto ok = readback_copy_slice(rb_ts, 0ULL, ticks.data(), static_cast<UINT64>(q_cursor) * sizeof(uint64_t)); !ok)
           return std::unexpected(ok.error());
+        auto record_pass_ms = [&](std::size_t p, double ms)
+        {
+          timing_sum_ms[p] += ms;
+          if (ms < timing_min_ms[p])
+            timing_min_ms[p] = ms;
+          if (ms > timing_max_ms[p])
+            timing_max_ms[p] = ms;
+          out.total_gpu_ms += ms;
+        };
+        auto interval_ms = [&](std::size_t idx0) -> double
+        {
+          const uint64_t t0 = ticks[idx0];
+          const uint64_t t1 = ticks[idx0 + 1];
+          return (t1 >= t0) ? static_cast<double>(t1 - t0) * tick_to_ms : 0.0;
+        };
         for (int local_iter = 0; local_iter < chunk_len; ++local_iter)
         {
-          const std::size_t qbase = static_cast<std::size_t>(local_iter) * queries_per_iter;
-          for (std::size_t p = 0; p < num_passes; ++p)
+          std::size_t qcur = static_cast<std::size_t>(local_iter) * queries_per_iter;
+          if (fast_path)
           {
-            const uint64_t t0 = ticks[qbase + p];
-            const uint64_t t1 = ticks[qbase + p + 1];
-            const double ms = (t1 >= t0) ? static_cast<double>(t1 - t0) * tick_to_ms : 0.0;
-            timing_sum_ms[p] += ms;
-            if (ms < timing_min_ms[p])
-              timing_min_ms[p] = ms;
-            if (ms > timing_max_ms[p])
-              timing_max_ms[p] = ms;
-            out.total_gpu_ms += ms;
+            for (std::size_t p = 0; p < num_passes; ++p)
+              record_pass_ms(p, interval_ms(qcur + p));
+          }
+          else
+          {
+            for (std::size_t p = 0; p < static_cast<std::size_t>(k_pre); ++p)
+              record_pass_ms(p, interval_ms(qcur++));
+            double filter_ms = 0.0;
+            double update_ms = 0.0;
+            for (uint32_t s = 0u; s < update_substeps; ++s)
+            {
+              if (has_filter_pass)
+                filter_ms += interval_ms(qcur++);
+              if (has_update_pass)
+                update_ms += interval_ms(qcur++);
+            }
+            std::size_t sub_idx = static_cast<std::size_t>(k_pre);
+            if (has_filter_pass)
+              record_pass_ms(sub_idx++, filter_ms);
+            if (has_update_pass)
+              record_pass_ms(sub_idx++, update_ms);
           }
         }
       }
@@ -2637,6 +2736,8 @@ Result<void> Optimizer::set_pipeline_config(const OptimizerPipelineConfig &confi
     return ok;
   if (auto ok = ::barygrad::detail::validate_uniform_adam_options(config.uniform_adam); !ok)
     return ok;
+  if (config.update_substeps == 0u)
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "update_substeps must be >= 1"});
 
   impl_->enable_render_loss = config.enable_render_loss;
   impl_->enable_regularizers = config.enable_regularizers;
@@ -2650,6 +2751,7 @@ Result<void> Optimizer::set_pipeline_config(const OptimizerPipelineConfig &confi
   impl_->opt_kind = config.optimizer_kind;
   impl_->adam_opts = config.adam;
   impl_->uadam_opts = config.uniform_adam;
+  impl_->update_substeps = config.update_substeps;
   return {};
 }
 
@@ -2668,7 +2770,21 @@ OptimizerPipelineConfig Optimizer::pipeline_config() const noexcept
   cfg.optimizer_kind = impl_->opt_kind;
   cfg.adam = impl_->adam_opts;
   cfg.uniform_adam = impl_->uadam_opts;
+  cfg.update_substeps = impl_->update_substeps;
   return cfg;
+}
+
+Result<void> Optimizer::set_update_substeps(uint32_t substeps)
+{
+  if (substeps == 0u)
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "update_substeps must be >= 1"});
+  impl_->update_substeps = substeps;
+  return {};
+}
+
+uint32_t Optimizer::update_substeps() const noexcept
+{
+  return impl_->update_substeps;
 }
 
 void Optimizer::set_gpu_stage_callback(GpuStageSlot slot, GpuStageCallback callback)
@@ -3047,6 +3163,7 @@ Result<void> Optimizer::set_scene(
   auto d_norm_grad_normals = create_default_uav_buffer(dev, norm_tri_f3_bytes);
   auto d_elastic_radii = create_default_uav_buffer(dev, g2_bytes);
   auto d_dL_d_pos_filtered = create_default_uav_buffer(dev, pos_bytes);
+  auto d_substep_rhs = create_default_uav_buffer(dev, pos_bytes);
 
   if (!up_pos || !up_idx || !up_attr || !up_lap_off || !up_lap_nbr || !up_lap_init ||
       !up_norm_u0 || !up_norm_mask || !up_norm_inc_off || !up_norm_inc_ent ||
@@ -3054,7 +3171,7 @@ Result<void> Optimizer::set_scene(
       !d_gpos || !d_adam_m || !d_adam_mv || !d_uadam_g2 || !d_uadam_state ||
       !d_lap_offsets || !d_lap_nbrs || !d_lap_init || !d_lap_diff ||
       !d_norm_u0 || !d_norm_mask || !d_norm_inc_offsets || !d_norm_inc_entries || !d_norm_grad_normals ||
-      !d_elastic_radii || !d_dL_d_pos_filtered)
+      !d_elastic_radii || !d_dL_d_pos_filtered || !d_substep_rhs)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer scene buffers"});
 
   impl_->dev_pos = std::move(*d_pos);
@@ -3077,6 +3194,7 @@ Result<void> Optimizer::set_scene(
   impl_->d_norm_grad_normals = std::move(*d_norm_grad_normals);
   impl_->d_elastic_radii = std::move(*d_elastic_radii);
   impl_->d_dL_d_pos_filtered = std::move(*d_dL_d_pos_filtered);
+  impl_->d_substep_rhs = std::move(*d_substep_rhs);
   impl_->custom_elastic_radii_ready = false;
   if (impl_->elastic_filter)
     impl_->elastic_filter->invalidate_topology();
@@ -3254,7 +3372,7 @@ Result<void> Optimizer::set_target_depth(std::span<const float> target_depth, fl
 
 OptimizerGpuBuffers Optimizer::gpu_buffers() noexcept
 {
-  return impl_->build_gpu_buffers_view();
+  return impl_->build_gpu_buffers_view(0u, impl_->update_substeps);
 }
 
 DeviceBuffer &Optimizer::positions_buffer() noexcept { return impl_->dev_pos; }

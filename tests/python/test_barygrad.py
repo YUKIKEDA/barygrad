@@ -827,3 +827,84 @@ def test_fused_backward_and_direct_raster_ops():
     np.testing.assert_allclose(d_dep.download_f32(ctx).reshape(res), bg.d3d12.pix2depth(ctx, pos, idx, mvp, res, ropts), atol=1e-5)
 
 
+@pytest.mark.skipif(not bg.HAS_D3D12, reason="D3D12 backend unavailable")
+def test_issue30_substeps_driver_version_and_zero_to_one_depth():
+    # 1. AdapterInfo.driver_version (hardware tuple vs WARP None)
+    adapters = bg.d3d12.enumerate_adapters()
+    assert len(adapters) >= 1
+    for a in adapters:
+        if a.is_software:
+            assert a.driver_version is None
+        else:
+            assert isinstance(a.driver_version, tuple) and len(a.driver_version) == 4
+
+    warp_opts = bg.d3d12.ContextOptions()
+    warp_opts.preference = bg.d3d12.AdapterPreference.ForceWarp
+    warp_ctx = bg.d3d12.Context(warp_opts)
+    assert warp_ctx.adapter_info.is_software
+    assert warp_ctx.adapter_info.driver_version is None
+
+    ctx = bg.d3d12.Context()
+    pos, idx, attr, mvp = _sample_triangle()
+    init_pos = pos.copy()
+    init_pos[0, 0] += 0.12
+    res = (32, 32)
+    g_tgt = bg.cpu.rasterize(pos, idx, mvp, res)
+    img_tgt = bg.cpu.antialias(pos, idx, mvp, g_tgt, bg.cpu.interpolate(pos, idx, mvp, g_tgt, attr))
+
+    # 2. Validation and callbacks for Optimizer.update_substeps
+    opt = bg.d3d12.Optimizer(ctx, res, 3)
+    assert opt.update_substeps() == 1
+    with pytest.raises(ValueError):
+        opt.set_update_substeps(0)
+
+    cfg = opt.pipeline_config()
+    cfg.update_substeps = 0
+    with pytest.raises(ValueError):
+        opt.set_pipeline_config(cfg)
+
+    cfg.update_substeps = 2
+    cfg.optimizer_kind = bg.OptimizerKind.ADAM
+    cfg.elastic_filter.enabled = True
+    cfg.elastic_filter.method = bg.ElasticFilterMethod.BRUTE_FORCE
+    cfg.elastic_filter.fixed_radius = 0.15
+    opt.set_pipeline_config(cfg)
+    assert opt.update_substeps() == 2
+    assert opt.pipeline_config().update_substeps == 2
+
+    opt.set_scene(init_pos, idx, attr, mvp)
+    opt.set_target_image(img_tgt)
+
+    seen_post = []
+    seen_upd = []
+    opt.set_gpu_stage_callback(
+        bg.d3d12.GpuStageSlot.POST_BACKWARD,
+        lambda _c, b, it: seen_post.append((it, b.substep, b.num_substeps)),
+    )
+    opt.set_gpu_stage_callback(
+        bg.d3d12.GpuStageSlot.PARAMETER_UPDATE,
+        lambda _c, b, it: seen_upd.append((it, b.substep, b.num_substeps)),
+    )
+    opt.run(2, 0.02)
+    assert seen_post == [(0, 0, 2), (1, 0, 2)]
+    assert seen_upd == [(0, 0, 2), (0, 1, 2), (1, 0, 2), (1, 1, 2)]
+    opt.clear_all_gpu_stage_callbacks()
+
+    # 3. DepthMapping.ZERO_TO_ONE + custom background_depth -> 0 loss with extract_depth at target
+    ropts = bg.RasterizeOptions(depth_mapping=bg.DepthMapping.ZERO_TO_ONE, background_depth=1.0)
+    g_z01 = bg.cpu.rasterize(pos, idx, mvp, res, ropts)
+    dep_z01 = bg.cpu.extract_depth(g_z01)
+
+    opt_d = bg.d3d12.Optimizer(ctx, res, 3)
+    dcfg = bg.d3d12.OptimizerPipelineConfig()
+    dcfg.loss.image.enabled = False
+    dcfg.loss.image.weight = 0.0
+    dcfg.loss.depth.enabled = True
+    dcfg.loss.depth.weight = 1.0
+    dcfg.loss.depth.foreground_only = False
+    opt_d.set_pipeline_config(dcfg)
+    opt_d.set_scene(pos, idx, attr, mvp, opts=ropts)
+    opt_d.set_target_depth(dep_z01, 1.0)
+    assert abs(opt_d.run(1, 0.0)) < 1e-6
+
+

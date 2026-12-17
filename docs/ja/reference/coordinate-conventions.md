@@ -118,7 +118,7 @@ $$
 |---:|---|---|---|
 | `0` | `float` | `u` | 頂点 1 の重心重み（背景ピクセルでは `0.0f`） |
 | `4` | `float` | `v` | 頂点 2 の重心重み（背景ピクセルでは `0.0f`） |
-| `8` | `float` | `depth` | 補間された深度値 $\text{ndc}_z$（背景ピクセルでは `RasterizeOptions::clear_depth`） |
+| `8` | `float` | `depth` | 補間された深度値（`RasterizeOptions::depth_mapping` 適用後：`Ndc` 時は $\text{ndc}_z$、`ZeroToOne` 時は $(\text{ndc}_z + 1)/2$、背景ピクセルでは `RasterizeOptions::effective_background_depth()`） |
 | `12` | `uint32_t` | `tri_id` | **1 始まりの三角形 ID**（`0` は背景、`1..T` はメッシュの `tri_id - 1` 番目の三角形） |
 
 `GeometryBuffer` のピクセル配列は行優先で `index = py * width + px` に格納されます。

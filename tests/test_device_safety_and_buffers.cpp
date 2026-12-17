@@ -175,20 +175,23 @@ TEST(D3D12DeviceAndSafetyTest, AdapterEnumAndSelection)
   const d3d12::AdapterInfo *sm66_adapter = nullptr;
   for (const auto &a : adapters)
   {
-    if (a.supports_shader_model_6_6)
-    {
+    if (a.is_software)
+      EXPECT_FALSE(a.driver_version.has_value());
+    else
+      EXPECT_TRUE(a.driver_version.has_value());
+    if (a.supports_shader_model_6_6 && sm66_adapter == nullptr)
       sm66_adapter = &a;
-      break;
-    }
   }
   ASSERT_NE(sm66_adapter, nullptr);
 
-  // ForceWarp must select WARP
+  // ForceWarp must select WARP and report driver_version as std::nullopt
   d3d12::ContextOptions warp_opts{};
   warp_opts.preference = d3d12::AdapterPreference::ForceWarp;
   auto warp_ctx = d3d12::Context::create(warp_opts);
   ASSERT_TRUE(warp_ctx.has_value()) << warp_ctx.error().message;
   EXPECT_TRUE(warp_ctx->is_warp());
+  EXPECT_TRUE(warp_ctx->adapter_info().is_software);
+  EXPECT_FALSE(warp_ctx->adapter_info().driver_version.has_value());
 
   // Conflict: ForceWarp + Forbid must fail
   d3d12::ContextOptions bad_warp_opts{};
@@ -206,6 +209,13 @@ TEST(D3D12DeviceAndSafetyTest, AdapterEnumAndSelection)
   ASSERT_TRUE(idx_ctx.has_value()) << idx_ctx.error().message;
   EXPECT_EQ(idx_ctx->adapter_info().luid, sm66_adapter->luid);
   EXPECT_EQ(idx_ctx->adapter_info().name, sm66_adapter->name);
+  EXPECT_EQ(idx_ctx->adapter_info().driver_version, sm66_adapter->driver_version);
+  if (!idx_ctx->is_warp())
+  {
+    ASSERT_TRUE(idx_ctx->adapter_info().driver_version.has_value());
+    const auto &dv = *idx_ctx->adapter_info().driver_version;
+    EXPECT_TRUE(dv[0] != 0 || dv[1] != 0 || dv[2] != 0 || dv[3] != 0);
+  }
 
   // ByLuid must match adapter_info
   d3d12::ContextOptions by_luid{};

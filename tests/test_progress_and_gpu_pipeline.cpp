@@ -484,6 +484,425 @@ TEST(ProgressAndGpuPipelineTest, GpuBufferAccessAndCustomGpuStages)
   }
 }
 
+TEST(ProgressAndGpuPipelineTest, UpdateSubstepsValidationAndParityAtOne)
+{
+  const QuadScene s = make_quad_scene();
+  auto ctx_res = d3d12::Context::create();
+  ASSERT_TRUE(ctx_res.has_value()) << ctx_res.error().message;
+  auto &ctx = *ctx_res;
+
+  auto opt_chk = d3d12::Optimizer::create(ctx, s.res, s.channels);
+  ASSERT_TRUE(opt_chk.has_value());
+  EXPECT_EQ(opt_chk->update_substeps(), 1u);
+  EXPECT_EQ(opt_chk->pipeline_config().update_substeps, 1u);
+
+  auto bad_set = opt_chk->set_update_substeps(0u);
+  ASSERT_FALSE(bad_set.has_value());
+  EXPECT_EQ(bad_set.error().code, ErrorCode::InvalidArgument);
+
+  d3d12::OptimizerPipelineConfig bad_cfg{};
+  bad_cfg.update_substeps = 0u;
+  auto bad_cfg_res = opt_chk->set_pipeline_config(bad_cfg);
+  ASSERT_FALSE(bad_cfg_res.has_value());
+  EXPECT_EQ(bad_cfg_res.error().code, ErrorCode::InvalidArgument);
+
+  // update_substeps = 1 must produce identical results on both Fast Path and General Path
+  for (bool use_general : {false, true})
+  {
+    auto opt_a = d3d12::Optimizer::create(ctx, s.res, s.channels);
+    auto opt_b = d3d12::Optimizer::create(ctx, s.res, s.channels);
+    ASSERT_TRUE(opt_a && opt_b);
+
+    d3d12::OptimizerPipelineConfig cfg{};
+    cfg.adam = AdamOptions{0.02f, 0.9f, 0.999f, 1e-8f};
+    if (use_general)
+    {
+      cfg.optimizer_kind = OptimizerKind::UniformAdam;
+      cfg.uniform_adam.lr = 0.02f;
+      cfg.elastic_filter.enabled = true;
+      cfg.elastic_filter.method = ElasticFilterMethod::BruteForce;
+      cfg.elastic_filter.fixed_radius = 0.1f;
+      cfg.laplacian.weight = 0.02f;
+    }
+
+    ASSERT_TRUE(opt_a->set_pipeline_config(cfg).has_value());
+    cfg.update_substeps = 1u;
+    ASSERT_TRUE(opt_b->set_pipeline_config(cfg).has_value());
+    ASSERT_TRUE(opt_b->set_update_substeps(1u).has_value());
+
+    ASSERT_TRUE(opt_a->set_scene(MeshView{s.init_pos, s.indices}, {s.vtx_attr, s.channels}, s.mvp).has_value());
+    ASSERT_TRUE(opt_b->set_scene(MeshView{s.init_pos, s.indices}, {s.vtx_attr, s.channels}, s.mvp).has_value());
+    ASSERT_TRUE(opt_a->set_target_image(s.tgt_img).has_value());
+    ASSERT_TRUE(opt_b->set_target_image(s.tgt_img).has_value());
+
+    d3d12::RunOptions ropts{};
+    ropts.record_loss_history = true;
+    auto ra = opt_a->run(5, ropts);
+    auto rb = opt_b->run(5, ropts);
+    ASSERT_TRUE(ra && rb);
+    ASSERT_EQ(ra->loss_history.size(), 5u);
+    ASSERT_EQ(rb->loss_history.size(), 5u);
+    for (std::size_t i = 0; i < 5; ++i)
+      EXPECT_NEAR(ra->loss_history[i], rb->loss_history[i], 1e-5f);
+
+    std::vector<float> pa(s.init_pos.size()), pb(s.init_pos.size());
+    ASSERT_TRUE(opt_a->read_positions(pa).has_value());
+    ASSERT_TRUE(opt_b->read_positions(pb).has_value());
+    for (std::size_t k = 0; k < pa.size(); ++k)
+      EXPECT_NEAR(pa[k], pb[k], 1e-5f);
+  }
+}
+
+TEST(ProgressAndGpuPipelineTest, UpdateSubstepsCpuReferenceParityAndTimings)
+{
+  auto ctx_res = d3d12::Context::create();
+  ASSERT_TRUE(ctx_res.has_value()) << ctx_res.error().message;
+  auto &ctx = *ctx_res;
+
+  // Build a 7x7 grid mesh (49 vertices, 72 triangles -> >=2 LBVH leaves for BarnesHut & PerVertex radii)
+  constexpr int kGrid = 7;
+  std::vector<float> tgt_pos, init_pos, vtx_attr;
+  std::vector<uint32_t> indices;
+  for (int y = 0; y < kGrid; ++y)
+  {
+    for (int x = 0; x < kGrid; ++x)
+    {
+      float fx = -0.45f + 0.90f * (static_cast<float>(x) / (kGrid - 1));
+      float fy = -0.45f + 0.90f * (static_cast<float>(y) / (kGrid - 1));
+      tgt_pos.push_back(fx);
+      tgt_pos.push_back(fy);
+      tgt_pos.push_back(-2.0f);
+      float dx = 0.06f * std::sin(fx * 3.1f + fy * 1.7f);
+      float dy = 0.06f * std::cos(fy * 2.5f - fx * 1.3f);
+      init_pos.push_back(fx + dx);
+      init_pos.push_back(fy + dy);
+      init_pos.push_back(-2.0f);
+      vtx_attr.push_back(0.2f + 0.7f * (static_cast<float>(x) / (kGrid - 1)));
+      vtx_attr.push_back(0.2f + 0.7f * (static_cast<float>(y) / (kGrid - 1)));
+      vtx_attr.push_back(0.6f);
+    }
+  }
+  for (int y = 0; y < kGrid - 1; ++y)
+  {
+    for (int x = 0; x < kGrid - 1; ++x)
+    {
+      uint32_t i0 = static_cast<uint32_t>(y * kGrid + x);
+      uint32_t i1 = i0 + 1u;
+      uint32_t i2 = i0 + static_cast<uint32_t>(kGrid);
+      uint32_t i3 = i2 + 1u;
+      indices.insert(indices.end(), {i0, i1, i3, i0, i3, i2});
+    }
+  }
+
+  constexpr Resolution res{32, 32};
+  constexpr int C = 3;
+  const Mat4 mvp = make_perspective(0.8f, 1.0f, 0.1f, 10.0f);
+  GeometryBuffer tgt_g;
+  ImageBuffer tgt_i, tgt_a;
+  ASSERT_TRUE(cpu::rasterize(MeshView{tgt_pos, indices}, mvp, res, tgt_g).has_value());
+  ASSERT_TRUE(cpu::interpolate(MeshView{tgt_pos, indices}, mvp, tgt_g, {vtx_attr, C}, tgt_i).has_value());
+  ASSERT_TRUE(cpu::antialias(MeshView{tgt_pos, indices}, mvp, tgt_g, tgt_i, tgt_a).has_value());
+
+  struct CaseCfg
+  {
+    ElasticFilterMethod method;
+    ElasticRadiusMode radius_mode;
+    uint32_t substeps;
+    uint32_t rebuild_interval;
+  };
+  const std::array<CaseCfg, 3> cases = {{
+      {ElasticFilterMethod::BruteForce, ElasticRadiusMode::Fixed, 2u, 1u},
+      {ElasticFilterMethod::BarnesHut, ElasticRadiusMode::Fixed, 3u, 1u},
+      {ElasticFilterMethod::BarnesHut, ElasticRadiusMode::PerVertex, 2u, 2u},
+  }};
+
+  constexpr int kIters = 3;
+  for (const CaseCfg &cc : cases)
+  {
+    d3d12::OptimizerPipelineConfig cfg{};
+    cfg.optimizer_kind = OptimizerKind::UniformAdam;
+    cfg.uniform_adam.lr = 0.025f;
+    cfg.uniform_adam.vector_dim = 3u;
+    cfg.laplacian.weight = 0.02f;
+    cfg.normal.weight = 0.01f;
+    cfg.elastic_filter.enabled = true;
+    cfg.elastic_filter.method = cc.method;
+    cfg.elastic_filter.nu = 0.25f;
+    cfg.elastic_filter.radius_mode = cc.radius_mode;
+    cfg.elastic_filter.fixed_radius = 0.15f;
+    cfg.elastic_filter.adaptive_scale = 1.0f;
+    cfg.elastic_filter.min_radius = 1e-4f;
+    cfg.elastic_filter.theta = 0.4f;
+    cfg.elastic_filter.rebuild_interval = cc.rebuild_interval;
+    cfg.update_substeps = cc.substeps;
+
+    // 1. CPU reference loop following exact Issue #30 substep semantics
+    std::vector<float> cpu_pos = init_pos;
+    std::vector<float> cpu_losses;
+    const std::size_t nv = cpu_pos.size() / 3;
+    auto cpu_lap = cpu::LaplacianRegularizer::create(MeshView{init_pos, indices});
+    auto cpu_norm = cpu::NormalRegularizer::create(MeshView{init_pos, indices}, cfg.normal.eps);
+    ASSERT_TRUE(cpu_lap && cpu_norm);
+    cpu::ElasticFilter cpu_ef_accel;
+    UniformAdam cpu_opt(cpu_pos.size(), cfg.uniform_adam);
+
+    GeometryBuffer cg;
+    ImageBuffer ci, ca;
+    std::vector<float> dL_aa(res.num_pixels() * C), dL_img(res.num_pixels() * C);
+    std::vector<float> dL_uv(res.num_pixels() * 2), dL_cw(nv, 0.0f);
+    std::vector<float> grad(cpu_pos.size()), rhs(cpu_pos.size()), lhs(cpu_pos.size()), radii(nv);
+
+    for (int it = 0; it < kIters; ++it)
+    {
+      ASSERT_TRUE(cpu::rasterize(MeshView{cpu_pos, indices}, mvp, res, cg).has_value());
+      ASSERT_TRUE(cpu::interpolate(MeshView{cpu_pos, indices}, mvp, cg, {vtx_attr, C}, ci).has_value());
+      ASSERT_TRUE(cpu::antialias(MeshView{cpu_pos, indices}, mvp, cg, ci, ca).has_value());
+
+      cpu::CompositeLossInput lin{};
+      lin.resolution = res;
+      lin.image_channels = C;
+      lin.pred_image = ca.span();
+      lin.target_image = tgt_a.span();
+      lin.geom = &cg;
+      cpu::CompositeLossGradOutput lgout{};
+      lgout.dL_d_image = dL_aa;
+      auto r_limg = cpu::composite_loss(lin, cfg.loss, lgout);
+      ASSERT_TRUE(r_limg.has_value());
+
+      std::fill(grad.begin(), grad.end(), 0.0f);
+      std::fill(dL_img.begin(), dL_img.end(), 0.0f);
+      std::fill(dL_uv.begin(), dL_uv.end(), 0.0f);
+      ASSERT_TRUE(cpu::antialias_backward(MeshView{cpu_pos, indices}, mvp, cg, ci, dL_aa, dL_img, grad).has_value());
+      ASSERT_TRUE(cpu::interpolate_backward(MeshView{cpu_pos, indices}, mvp, cg, {vtx_attr, C}, dL_img, {}, dL_uv, dL_cw).has_value());
+      RasterizeBackwardInput rbin{};
+      rbin.dL_d_uv = dL_uv;
+      ASSERT_TRUE(cpu::rasterize_backward(MeshView{cpu_pos, indices}, mvp, cg, rbin, grad).has_value());
+
+      auto l_lap = cpu_lap->forward_backward(cpu_pos, grad, cfg.laplacian);
+      auto l_nrm = cpu_norm->forward_backward(cpu_pos, grad, cfg.normal);
+      ASSERT_TRUE(l_lap && l_nrm);
+      cpu_losses.push_back(*r_limg + *l_lap + *l_nrm);
+
+      const float inv_s = 1.0f / static_cast<float>(cc.substeps);
+      for (std::size_t k = 0; k < grad.size(); ++k)
+        rhs[k] = grad[k] * inv_s;
+
+      for (uint32_t s_idx = 0; s_idx < cc.substeps; ++s_idx)
+      {
+        std::span<const float> rad_span{};
+        if (cc.radius_mode == ElasticRadiusMode::PerVertex)
+        {
+          ASSERT_TRUE(cpu::adaptive_vertex_radii(
+                          MeshView{cpu_pos, indices}, cfg.elastic_filter.adaptive_scale,
+                          radii, cfg.elastic_filter.min_radius)
+                          .has_value());
+          rad_span = radii;
+        }
+        if (cc.method == ElasticFilterMethod::BruteForce)
+        {
+          ASSERT_TRUE(cpu::elastic_filter(cpu_pos, rhs, lhs, cfg.elastic_filter, rad_span).has_value());
+        }
+        else
+        {
+          ASSERT_TRUE(cpu_ef_accel.apply(cpu_pos, rhs, lhs, cfg.elastic_filter, rad_span).has_value());
+        }
+        ASSERT_TRUE(cpu_opt.step(cpu_pos, lhs).has_value());
+      }
+    }
+
+    // 2. D3D12 Optimizer with update_substeps = cc.substeps
+    auto dopt = d3d12::Optimizer::create(ctx, res, C);
+    ASSERT_TRUE(dopt.has_value());
+    ASSERT_TRUE(dopt->set_pipeline_config(cfg).has_value());
+    ASSERT_TRUE(dopt->set_scene(MeshView{init_pos, indices}, {vtx_attr, C}, mvp).has_value());
+    ASSERT_TRUE(dopt->set_target_image(tgt_a.span()).has_value());
+
+    d3d12::RunOptions ropts{};
+    ropts.record_loss_history = true;
+    ropts.measure_stage_timings = true;
+    auto rr = dopt->run(kIters, ropts);
+    ASSERT_TRUE(rr.has_value()) << rr.error().message;
+
+    auto step_cnt = dopt->read_step_count();
+    ASSERT_TRUE(step_cnt.has_value());
+    EXPECT_EQ(*step_cnt, static_cast<uint64_t>(kIters) * cc.substeps);
+    EXPECT_EQ(*step_cnt, cpu_opt.step_count());
+
+    ASSERT_EQ(rr->loss_history.size(), cpu_losses.size());
+    for (int it = 0; it < kIters; ++it)
+      EXPECT_NEAR(rr->loss_history[static_cast<std::size_t>(it)], cpu_losses[static_cast<std::size_t>(it)], 2e-3f);
+
+    std::vector<float> gpu_pos(init_pos.size());
+    ASSERT_TRUE(dopt->read_positions(gpu_pos).has_value());
+    for (std::size_t k = 0; k < gpu_pos.size(); ++k)
+      EXPECT_NEAR(gpu_pos[k], cpu_pos[k], 5e-3f);
+
+    // Check stage_timings: filter & update are summed over all S substeps
+    bool saw_ef = false, saw_ua = false;
+    double sum_totals = 0.0;
+    for (const auto &pt : rr->stage_timings)
+    {
+      sum_totals += pt.total_gpu_ms;
+      if (pt.name == "ElasticFilter")
+        saw_ef = true;
+      if (pt.name == "UniformAdam")
+        saw_ua = true;
+    }
+    EXPECT_TRUE(saw_ef);
+    EXPECT_TRUE(saw_ua);
+    EXPECT_NEAR(sum_totals, rr->total_gpu_ms, 1e-6);
+  }
+}
+
+TEST(ProgressAndGpuPipelineTest, UpdateSubstepsCallbacksAndCoordinateDrift)
+{
+  const QuadScene s = make_quad_scene();
+  auto ctx_res = d3d12::Context::create();
+  ASSERT_TRUE(ctx_res.has_value()) << ctx_res.error().message;
+  auto &ctx = *ctx_res;
+
+  constexpr uint32_t kS = 3u;
+  constexpr int kIters = 2;
+
+  auto opt = d3d12::Optimizer::create(ctx, s.res, s.channels);
+  ASSERT_TRUE(opt.has_value());
+
+  d3d12::OptimizerPipelineConfig cfg{};
+  cfg.optimizer_kind = OptimizerKind::Adam;
+  cfg.adam = AdamOptions{0.15f, 0.9f, 0.999f, 1e-8f};
+  cfg.update_substeps = kS;
+  ASSERT_TRUE(opt->set_pipeline_config(cfg).has_value());
+  ASSERT_TRUE(opt->set_scene(MeshView{s.init_pos, s.indices}, {s.vtx_attr, s.channels}, s.mvp).has_value());
+  ASSERT_TRUE(opt->set_target_image(s.tgt_img).has_value());
+
+  std::vector<std::pair<int, uint32_t>> post_calls;
+  std::vector<std::pair<int, uint32_t>> filter_calls;
+  std::vector<std::pair<int, uint32_t>> update_calls;
+  const std::size_t nv = 4;
+  auto d_filt_out = d3d12::DeviceBuffer::create(ctx, nv * 3 * sizeof(float));
+  auto d_m = d3d12::DeviceBuffer::create(ctx, nv * 3 * sizeof(float));
+  auto d_v = d3d12::DeviceBuffer::create(ctx, nv * 3 * sizeof(float));
+  auto d_sub0_filt = d3d12::DeviceBuffer::create(ctx, nv * 3 * sizeof(float));
+  auto d_sub1_filt = d3d12::DeviceBuffer::create(ctx, nv * 3 * sizeof(float));
+  ASSERT_TRUE(d_filt_out && d_m && d_v && d_sub0_filt && d_sub1_filt);
+
+  ElasticFilterOptions ef_opts{};
+  ef_opts.enabled = true;
+  ef_opts.method = ElasticFilterMethod::BruteForce;
+  ef_opts.fixed_radius = 0.08f;
+
+  opt->set_gpu_stage_callback(d3d12::GpuStageSlot::PostBackward, [&](d3d12::Context &, d3d12::OptimizerGpuBuffers &b, int it) -> Result<void>
+  {
+    EXPECT_EQ(b.substep, 0u);
+    EXPECT_EQ(b.num_substeps, kS);
+    post_calls.emplace_back(it, b.substep);
+    return {};
+  });
+  opt->set_gpu_stage_callback(d3d12::GpuStageSlot::GradientFilter, [&](d3d12::Context &c, d3d12::OptimizerGpuBuffers &b, int it) -> Result<void>
+  {
+    EXPECT_EQ(b.num_substeps, kS);
+    filter_calls.emplace_back(it, b.substep);
+    if (auto ok = d3d12::elastic_filter_gpu(c, b.num_vertices, *b.positions, b.num_vertices, *b.positions, *b.position_gradients, *d_filt_out, ef_opts); !ok)
+      return ok;
+    if (it == 0 && b.substep == 0u)
+      return d3d12::elastic_filter_gpu(c, b.num_vertices, *b.positions, b.num_vertices, *b.positions, *b.position_gradients, *d_sub0_filt, ef_opts);
+    if (it == 0 && b.substep == 1u)
+      return d3d12::elastic_filter_gpu(c, b.num_vertices, *b.positions, b.num_vertices, *b.positions, *b.position_gradients, *d_sub1_filt, ef_opts);
+    return {};
+  });
+  uint64_t custom_step = 0;
+  opt->set_gpu_stage_callback(d3d12::GpuStageSlot::ParameterUpdate, [&](d3d12::Context &c, d3d12::OptimizerGpuBuffers &b, int it) -> Result<void>
+  {
+    EXPECT_EQ(b.num_substeps, kS);
+    update_calls.emplace_back(it, b.substep);
+    ++custom_step;
+    return d3d12::adam_step_gpu(c, *b.positions, *d_filt_out, *d_m, *d_v, b.num_vertices * 3ULL, custom_step, cfg.adam, -1.0f, true);
+  });
+
+  d3d12::RunOptions ropts{};
+  ropts.record_loss_history = true;
+  auto rr = opt->run(kIters, ropts);
+  ASSERT_TRUE(rr.has_value()) << rr.error().message;
+
+  const std::vector<std::pair<int, uint32_t>> expected_post{{0, 0u}, {1, 0u}};
+  const std::vector<std::pair<int, uint32_t>> expected_sub{{0, 0u}, {0, 1u}, {0, 2u}, {1, 0u}, {1, 1u}, {1, 2u}};
+  EXPECT_EQ(post_calls, expected_post);
+  EXPECT_EQ(filter_calls, expected_sub);
+  EXPECT_EQ(update_calls, expected_sub);
+
+  // Confirm positions changed and 2nd filter evaluated at updated coords differs from initial coords
+  std::vector<float> p_end(12), f0(12), f1(12);
+  ASSERT_TRUE(opt->read_positions(p_end).has_value());
+  ASSERT_TRUE(d_sub0_filt->download(ctx, std::span<float>(f0)).has_value());
+  ASSERT_TRUE(d_sub1_filt->download(ctx, std::span<float>(f1)).has_value());
+
+  float max_pos_diff = 0.0f;
+  float max_filt_diff = 0.0f;
+  for (std::size_t i = 0; i < 12; ++i)
+  {
+    max_pos_diff = std::max(max_pos_diff, std::fabs(p_end[i] - s.init_pos[i]));
+    max_filt_diff = std::max(max_filt_diff, std::fabs(f1[i] - f0[i]));
+  }
+  EXPECT_GT(max_pos_diff, 1e-2f);
+  EXPECT_GT(max_filt_diff, 1e-4f);
+}
+
+TEST(ProgressAndGpuPipelineTest, ZeroToOneTargetDepthAndBackgroundConvention)
+{
+  const QuadScene s = make_quad_scene();
+  auto ctx_res = d3d12::Context::create();
+  ASSERT_TRUE(ctx_res.has_value()) << ctx_res.error().message;
+  auto &ctx = *ctx_res;
+
+  for (float bg : {1.0f, 2.5f})
+  {
+    RasterizeOptions ropts{};
+    ropts.depth_mapping = DepthMapping::ZeroToOne;
+    ropts.background_depth = bg;
+
+    GeometryBuffer tgt_g;
+    ScalarBuffer<float> tgt_dep;
+    ASSERT_TRUE(cpu::rasterize(MeshView{s.tgt_pos, s.indices}, s.mvp, s.res, tgt_g, ropts).has_value());
+    ASSERT_TRUE(cpu::extract_depth(tgt_g, tgt_dep).has_value());
+
+    // Verify extracted background pixels match effective_background_depth() and foreground is in [0, 1]
+    bool saw_fg = false, saw_bg = false;
+    for (std::size_t i = 0; i < s.res.num_pixels(); ++i)
+    {
+      if (tgt_g.pixels[i].tri_id == 0u)
+      {
+        saw_bg = true;
+        EXPECT_FLOAT_EQ(tgt_dep.data[i], bg);
+      }
+      else
+      {
+        saw_fg = true;
+        EXPECT_GE(tgt_dep.data[i], 0.0f);
+        EXPECT_LE(tgt_dep.data[i], 1.0f);
+      }
+    }
+    EXPECT_TRUE(saw_fg && saw_bg);
+
+    auto opt = d3d12::Optimizer::create(ctx, s.res, s.channels);
+    ASSERT_TRUE(opt.has_value());
+    d3d12::OptimizerPipelineConfig cfg{};
+    cfg.loss.image.enabled = false;
+    cfg.loss.image.weight = 0.0f;
+    cfg.loss.depth.enabled = true;
+    cfg.loss.depth.kind = LossKind::L2;
+    cfg.loss.depth.weight = 1.0f;
+    cfg.loss.depth.foreground_only = false;
+    cfg.adam.lr = 0.02f;
+    ASSERT_TRUE(opt->set_pipeline_config(cfg).has_value());
+    ASSERT_TRUE(opt->set_scene(MeshView{s.tgt_pos, s.indices}, {s.vtx_attr, s.channels}, s.mvp, ropts).has_value());
+    ASSERT_TRUE(opt->set_target_depth(tgt_dep.data, 1.0f).has_value());
+
+    auto loss_at_tgt = opt->run(1, 0.0f);
+    ASSERT_TRUE(loss_at_tgt.has_value()) << loss_at_tgt.error().message;
+    EXPECT_NEAR(*loss_at_tgt, 0.0f, 1e-6f);
+  }
+}
+
 #endif // BARYGRAD_HAS_D3D12
 
 } // namespace

@@ -23,6 +23,9 @@ namespace barygrad::d3d12
 {
 
     /// @brief D3D12 GPU タイムスタンプクエリで計測した 1 パスあたりの実行時間。
+    /// @note `update_substeps >= 2` のとき、`GradientFilter`（`ElasticFilter` / `CustomGradientFilter`）および
+    /// `ParameterUpdate`（`VertexUpdate` / `UniformAdam` / `CustomParameterUpdate`）の各項目は
+    /// 1 イテレーション内の全サブステップ分を合計した GPU 実行時間 [ms] を報告する。
     struct PassTiming
     {
         std::string name;         ///< コンピュートパス名（例: `"RasterizeGeomInterp"`）。
@@ -103,6 +106,8 @@ namespace barygrad::d3d12
         OptimizerKind optimizer_kind = OptimizerKind::Adam;
         AdamOptions adam{};
         UniformAdamOptions uniform_adam{};
+        /// @brief 1 イテレーションあたりの勾配フィルタ＋パラメータ更新のサブステップ数（`>= 1`, `0` はエラー）。
+        uint32_t update_substeps = 1;
     };
 
     /// @brief `Optimizer` が GPU メモリ上に保持するバッファ群への公開参照。
@@ -120,6 +125,8 @@ namespace barygrad::d3d12
         int attr_channels = 0;
         std::size_t num_vertices = 0;
         std::size_t num_triangles = 0;
+        uint32_t substep = 0;       ///< 現在実行中の 0 始まりサブステップ番号（`PostBackward` 時は `0`）。
+        uint32_t num_substeps = 1;  ///< 1 イテレーションあたりの総サブステップ数（`update_substeps`）。
     };
 
     /// @brief 差し替え可能な `Optimizer` 内の GPU ステージスロット。
@@ -163,6 +170,12 @@ namespace barygrad::d3d12
 
         /// @brief 現在のパイプライン構成スナップショットを取得する。
         [[nodiscard]] OptimizerPipelineConfig pipeline_config() const noexcept;
+
+        /// @brief 1 イテレーションあたりの勾配フィルタ＋パラメータ更新のサブステップ数（`>= 1`）を設定する。
+        [[nodiscard]] Result<void> set_update_substeps(uint32_t substeps);
+
+        /// @brief 現在設定されているサブステップ数を取得する。
+        [[nodiscard]] uint32_t update_substeps() const noexcept;
 
         /// @brief 指定スロットに GPU ステージ差し替えコールバックを登録する（`ctx` は自動バッチ状態）。
         void set_gpu_stage_callback(GpuStageSlot slot, GpuStageCallback callback);
@@ -262,7 +275,9 @@ namespace barygrad::d3d12
         [[nodiscard]] Result<void> set_target_image(std::span<const float> target_image);
 
         /// @brief 教師データとなるターゲット深度マップおよび損失重みを設定する。
-        /// @param[in] target_depth ターゲット NDC 深度配列（要素数は `H * W`）。
+        /// @param[in] target_depth `RasterizeOptions::depth_mapping` 適用後の深度マップ（要素数は `H * W`）。
+        /// `DepthMapping::ZeroToOne` 時は `[0, 1]`、`DepthMapping::Ndc` 時は `[-1, 1]` の値域で渡し、
+        /// 背景画素は `RasterizeOptions::effective_background_depth()` と同じ値に揃えること（例: `extract_depth` の出力）。
         /// @param[in] depth_weight 深度損失の重み係数（`0.0f` で深度損失を無効化）。
         /// @return 成功時は空の値、サイズ不一致や転送失敗時は `barygrad::Error`。
         [[nodiscard]] Result<void> set_target_depth(std::span<const float> target_depth, float depth_weight = 1.0f);
