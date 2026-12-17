@@ -172,12 +172,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
   else
   {
     uint lane = WaveGetLaneIndex();
-    uint nbr = lane ^ 1u;
-    uint4 act_m = WaveActiveBallot(true);
-    bool nbr_act = (act_m[nbr >> 5] & (1u << (nbr & 31u))) != 0u;
-    uint nbr_tri = WaveReadLaneAt(tri, nbr);
-    uint4 same_m = WaveActiveBallot(nbr_act && (tri == nbr_tri));
-    bool do_peel = (countbits4(same_m) * 2u >= countbits4(act_m));
+    bool do_peel = should_wave_peel(tri);
 
     bool do_emit = !do_peel;
     if (do_peel)

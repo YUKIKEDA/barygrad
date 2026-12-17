@@ -94,8 +94,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
   float v = gp.v;
   float b0 = 1.0f - u - v;
 
-  uint num_pos_floats = num_vertices * 3u;
-  uint num_attr_floats = num_vertices * num_channels;
   uint base0 = i0 * num_channels;
   uint base1 = i1 * num_channels;
   uint base2 = i2 * num_channels;
@@ -108,9 +106,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
   float4 vp0 = float4(0.0f, 0.0f, 0.0f, 0.0f);
   float4 vp1 = float4(0.0f, 0.0f, 0.0f, 0.0f);
   float4 vp2 = float4(0.0f, 0.0f, 0.0f, 0.0f);
-  float4 ga0 = float4(0.0f, 0.0f, 0.0f, 0.0f);
-  float4 ga1 = float4(0.0f, 0.0f, 0.0f, 0.0f);
-  float4 ga2 = float4(0.0f, 0.0f, 0.0f, 0.0f);
   float attr_w0 = b0, attr_w1 = u, attr_w2 = v;
 
   float3 p0 = load_pos(i0);
@@ -131,12 +126,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
         dL_du = dot(g_rgb, a1 - a0);
         dL_dv = dot(g_rgb, a2 - a0);
       }
-      if (write_attr)
-      {
-        ga0.xyz = g_rgb * b0;
-        ga1.xyz = g_rgb * u;
-        ga2.xyz = g_rgb * v;
-      }
     }
     else
     {
@@ -148,12 +137,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
           float A0 = vtx_attr[base0 + c];
           dL_du += g_c * (vtx_attr[base1 + c] - A0);
           dL_dv += g_c * (vtx_attr[base2 + c] - A0);
-        }
-        if (coalesce_attr)
-        {
-          ga0[c] = g_c * b0;
-          ga1[c] = g_c * u;
-          ga2[c] = g_c * v;
         }
       }
     }
@@ -244,12 +227,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
         sum_dLdN_A1 = dot(dN, a1);
         sum_dLdN_A2 = dot(dN, a2);
       }
-      if (write_attr)
-      {
-        ga0.xyz = g_rgb * attr_w0;
-        ga1.xyz = g_rgb * attr_w1;
-        ga2.xyz = g_rgb * attr_w2;
-      }
     }
     else
     {
@@ -275,12 +252,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
           sum_dLdN_A0 += dN * A0;
           sum_dLdN_A1 += dN * A1;
           sum_dLdN_A2 += dN * A2;
-        }
-        if (coalesce_attr)
-        {
-          ga0[c] = g_c * attr_w0;
-          ga1[c] = g_c * attr_w1;
-          ga2[c] = g_c * attr_w2;
         }
       }
     }
@@ -377,13 +348,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
     for (uint c = 0; c < num_channels; ++c)
     {
       float g_c = dL_d_image[img_base + c];
-      uint idxs[3] = {base0 + c, base1 + c, base2 + c};
-      float vals[3] = {g_c * attr_w0, g_c * attr_w1, g_c * attr_w2};
-      [loop] for (uint m = 0; m < 3u; ++m)
+      [loop] for (uint m = 0u; m < 3u; ++m)
       {
-        float rem = addGradFixed64Rem(attr_accum_i64, num_attr_floats, idxs[m], vals[m]);
+        uint aidx = (m == 0u) ? (base0 + c) : ((m == 1u) ? (base1 + c) : (base2 + c));
+        float aval = g_c * ((m == 0u) ? attr_w0 : ((m == 1u) ? attr_w1 : attr_w2));
+        float rem = addGradFixed64Rem(attr_accum_i64, aidx, aval);
         if (rem != 0.0f)
-          atomicAddFloat(dL_d_vtx_attr_u32, idxs[m], rem);
+          atomicAddFloat(dL_d_vtx_attr_u32, aidx, rem);
       }
     }
   }
@@ -391,69 +362,57 @@ void main(uint3 dtid : SV_DispatchThreadID)
   if (!write_pos && !coalesce_attr)
     return;
 
-  // Shared top-level wave coalescing & adaptive 3-stage deferred-emit peel
+  float4 ga0 = float4(0.0f, 0.0f, 0.0f, 0.0f);
+  float4 ga1 = float4(0.0f, 0.0f, 0.0f, 0.0f);
+  float4 ga2 = float4(0.0f, 0.0f, 0.0f, 0.0f);
+  if (coalesce_attr)
+  {
+    float4 g_rgba = is_rgb
+        ? float4(g_rgb, 0.0f)
+        : float4(
+              dL_d_image[img_base + 0u],
+              (num_channels > 1u) ? dL_d_image[img_base + 1u] : 0.0f,
+              (num_channels > 2u) ? dL_d_image[img_base + 2u] : 0.0f,
+              (num_channels > 3u) ? dL_d_image[img_base + 3u] : 0.0f);
+    ga0 = g_rgba * attr_w0;
+    ga1 = g_rgba * attr_w1;
+    ga2 = g_rgba * attr_w2;
+  }
+
+  // Unified 3-stage ballot-peel wave reduction (Stage 0 handles uniform-triangle waves in 1 pass
+  // and breaks at Stage 1 without creating a 3-predecessor phi join).
+  uint lane = WaveGetLaneIndex();
   bool do_emit = false;
-  if (WaveActiveAllEqual(tri))
+  bool pending = true;
+  [loop] for (int stage = 0; stage < 3; ++stage)
   {
-    if (write_pos)
-    {
-      vp0 = WaveActiveSum(vp0);
-      vp1 = WaveActiveSum(vp1);
-      vp2 = WaveActiveSum(vp2);
-    }
-    if (coalesce_attr)
-    {
-      ga0 = WaveActiveSum(ga0);
-      ga1 = WaveActiveSum(ga1);
-      ga2 = WaveActiveSum(ga2);
-    }
-    do_emit = WaveIsFirstLane();
-  }
-  else
-  {
-    uint lane = WaveGetLaneIndex();
-    uint nbr = lane ^ 1u;
-    uint4 act_m = WaveActiveBallot(true);
-    bool nbr_act = (act_m[nbr >> 5] & (1u << (nbr & 31u))) != 0u;
-    uint nbr_tri = WaveReadLaneAt(tri, nbr);
-    uint4 same_m = WaveActiveBallot(nbr_act && (tri == nbr_tri));
-    bool do_peel = (countbits4(same_m) * 2u >= countbits4(act_m));
+    uint4 pmask = WaveActiveBallot(pending);
+    if ((pmask.x | pmask.y | pmask.z | pmask.w) == 0u)
+      break;
+    uint leader = ballot_first_bit(pmask);
+    uint target_tri = WaveReadLaneAt(tri, leader);
+    bool match = pending && (tri == target_tri);
 
-    do_emit = !do_peel;
-    if (do_peel)
+    float4 s_vp0 = write_pos ? WaveActiveSum(match ? vp0 : float4(0.0f, 0.0f, 0.0f, 0.0f)) : float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 s_vp1 = write_pos ? WaveActiveSum(match ? vp1 : float4(0.0f, 0.0f, 0.0f, 0.0f)) : float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 s_vp2 = write_pos ? WaveActiveSum(match ? vp2 : float4(0.0f, 0.0f, 0.0f, 0.0f)) : float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 s_ga0 = coalesce_attr ? WaveActiveSum(match ? ga0 : float4(0.0f, 0.0f, 0.0f, 0.0f)) : float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 s_ga1 = coalesce_attr ? WaveActiveSum(match ? ga1 : float4(0.0f, 0.0f, 0.0f, 0.0f)) : float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 s_ga2 = coalesce_attr ? WaveActiveSum(match ? ga2 : float4(0.0f, 0.0f, 0.0f, 0.0f)) : float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (lane == leader)
     {
-      bool pending = true;
-      [loop] for (int stage = 0; stage < 3; ++stage)
-      {
-        uint4 pmask = WaveActiveBallot(pending);
-        if ((pmask.x | pmask.y | pmask.z | pmask.w) == 0u)
-          break;
-        uint leader = ballot_first_bit(pmask);
-        uint target_tri = WaveReadLaneAt(tri, leader);
-        bool match = pending && (tri == target_tri);
-
-        float4 s_vp0 = write_pos ? WaveActiveSum(match ? vp0 : float4(0.0f, 0.0f, 0.0f, 0.0f)) : float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float4 s_vp1 = write_pos ? WaveActiveSum(match ? vp1 : float4(0.0f, 0.0f, 0.0f, 0.0f)) : float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float4 s_vp2 = write_pos ? WaveActiveSum(match ? vp2 : float4(0.0f, 0.0f, 0.0f, 0.0f)) : float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float4 s_ga0 = coalesce_attr ? WaveActiveSum(match ? ga0 : float4(0.0f, 0.0f, 0.0f, 0.0f)) : float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float4 s_ga1 = coalesce_attr ? WaveActiveSum(match ? ga1 : float4(0.0f, 0.0f, 0.0f, 0.0f)) : float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float4 s_ga2 = coalesce_attr ? WaveActiveSum(match ? ga2 : float4(0.0f, 0.0f, 0.0f, 0.0f)) : float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if (lane == leader)
-        {
-          vp0 = s_vp0;
-          vp1 = s_vp1;
-          vp2 = s_vp2;
-          ga0 = s_ga0;
-          ga1 = s_ga1;
-          ga2 = s_ga2;
-          do_emit = true;
-        }
-        pending = pending && !match;
-      }
-      if (pending)
-        do_emit = true;
+      vp0 = s_vp0;
+      vp1 = s_vp1;
+      vp2 = s_vp2;
+      ga0 = s_ga0;
+      ga1 = s_ga1;
+      ga2 = s_ga2;
+      do_emit = true;
     }
+    pending = pending && !match;
   }
+  if (pending)
+    do_emit = true;
 
   if (do_emit)
   {
@@ -462,19 +421,19 @@ void main(uint3 dtid : SV_DispatchThreadID)
       float3 g0 = ray_plane ? vp0.xyz : mul(model_view_proj, vp0).xyz;
       float3 g1 = ray_plane ? vp1.xyz : mul(model_view_proj, vp1).xyz;
       float3 g2 = ray_plane ? vp2.xyz : mul(model_view_proj, vp2).xyz;
-      atomicAddGradFixed64_Tri3(pos_accum_i64, dL_d_positions_u32, num_pos_floats, i0, i1, i2, g0, g1, g2);
+      atomicAddGradFixed64_Tri3(pos_accum_i64, dL_d_positions_u32, i0, i1, i2, g0, g1, g2);
     }
     if (coalesce_attr)
     {
-      float4 gas[3] = {ga0, ga1, ga2};
-      uint abases[3] = {base0, base1, base2};
-      [loop] for (uint c = 0; c < num_channels; ++c)
+      [loop] for (uint c = 0u; c < num_channels; ++c)
       {
-        [loop] for (uint v_i = 0; v_i < 3u; ++v_i)
+        [loop] for (uint v_i = 0u; v_i < 3u; ++v_i)
         {
-          float rem = addGradFixed64Rem(attr_accum_i64, num_attr_floats, abases[v_i] + c, gas[v_i][c]);
+          uint abase = (v_i == 0u) ? base0 : ((v_i == 1u) ? base1 : base2);
+          float aval = vec4_at((v_i == 0u) ? ga0 : ((v_i == 1u) ? ga1 : ga2), c);
+          float rem = addGradFixed64Rem(attr_accum_i64, abase + c, aval);
           if (rem != 0.0f)
-            atomicAddFloat(dL_d_vtx_attr_u32, abases[v_i] + c, rem);
+            atomicAddFloat(dL_d_vtx_attr_u32, abase + c, rem);
         }
       }
     }

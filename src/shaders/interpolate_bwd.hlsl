@@ -98,9 +98,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
         dL_dv += g_c * (A2 - A0);
         if (write_attr)
         {
-          ga0[c] = g_c * b0;
-          ga1[c] = g_c * u;
-          ga2[c] = g_c * v;
+          vec4_set(ga0, c, g_c * b0);
+          vec4_set(ga1, c, g_c * u);
+          vec4_set(ga2, c, g_c * v);
         }
       }
     }
@@ -186,9 +186,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
         }
         if (write_attr)
         {
-          ga0[c] = dN * bw0;
-          ga1[c] = dN * uw1;
-          ga2[c] = dN * vw2;
+          vec4_set(ga0, c, dN * bw0);
+          vec4_set(ga1, c, dN * uw1);
+          vec4_set(ga2, c, dN * vw2);
         }
       }
     }
@@ -244,44 +244,26 @@ void main(uint3 dtid : SV_DispatchThreadID)
   if (!coalesce_vec4)
     return;
 
+  bool do_emit = false;
   if (WaveActiveAllEqual(tri))
   {
-    float4 sa0 = WaveActiveSum(ga0);
-    float4 sa1 = WaveActiveSum(ga1);
-    float4 sa2 = WaveActiveSum(ga2);
-    float sw0 = write_w && !ray_plane ? WaveActiveSum(gw0) : 0.0f;
-    float sw1 = write_w && !ray_plane ? WaveActiveSum(gw1) : 0.0f;
-    float sw2 = write_w && !ray_plane ? WaveActiveSum(gw2) : 0.0f;
-    if (WaveIsFirstLane())
+    ga0 = WaveActiveSum(ga0);
+    ga1 = WaveActiveSum(ga1);
+    ga2 = WaveActiveSum(ga2);
+    if (write_w && !ray_plane)
     {
-      if (write_attr)
-      {
-        for (uint c = 0; c < num_channels; ++c)
-        {
-          atomicAddFloat(dL_d_vtx_attr_u32, base0 + c, sa0[c]);
-          atomicAddFloat(dL_d_vtx_attr_u32, base1 + c, sa1[c]);
-          atomicAddFloat(dL_d_vtx_attr_u32, base2 + c, sa2[c]);
-        }
-      }
-      if (write_w && !ray_plane)
-      {
-        atomicAddFloat(dL_d_clip_w_u32, w_offset + i0, sw0);
-        atomicAddFloat(dL_d_clip_w_u32, w_offset + i1, sw1);
-        atomicAddFloat(dL_d_clip_w_u32, w_offset + i2, sw2);
-      }
+      gw0 = WaveActiveSum(gw0);
+      gw1 = WaveActiveSum(gw1);
+      gw2 = WaveActiveSum(gw2);
     }
+    do_emit = WaveIsFirstLane();
   }
   else
   {
     uint lane = WaveGetLaneIndex();
-    uint nbr = lane ^ 1u;
-    uint4 act_m = WaveActiveBallot(true);
-    bool nbr_act = (act_m[nbr >> 5] & (1u << (nbr & 31u))) != 0u;
-    uint nbr_tri = WaveReadLaneAt(tri, nbr);
-    uint4 same_m = WaveActiveBallot(nbr_act && (tri == nbr_tri));
-    bool do_peel = (countbits4(same_m) * 2u >= countbits4(act_m));
+    bool do_peel = should_wave_peel(tri);
 
-    bool do_emit = !do_peel;
+    do_emit = !do_peel;
     if (do_peel)
     {
       bool pending = true;
@@ -317,24 +299,24 @@ void main(uint3 dtid : SV_DispatchThreadID)
       if (pending)
         do_emit = true;
     }
+  }
 
-    if (do_emit)
+  if (do_emit)
+  {
+    if (write_attr)
     {
-      if (write_attr)
+      [loop] for (uint c = 0u; c < num_channels; ++c)
       {
-        for (uint c = 0; c < num_channels; ++c)
-        {
-          atomicAddFloat(dL_d_vtx_attr_u32, base0 + c, ga0[c]);
-          atomicAddFloat(dL_d_vtx_attr_u32, base1 + c, ga1[c]);
-          atomicAddFloat(dL_d_vtx_attr_u32, base2 + c, ga2[c]);
-        }
+        atomicAddFloat(dL_d_vtx_attr_u32, base0 + c, vec4_at(ga0, c));
+        atomicAddFloat(dL_d_vtx_attr_u32, base1 + c, vec4_at(ga1, c));
+        atomicAddFloat(dL_d_vtx_attr_u32, base2 + c, vec4_at(ga2, c));
       }
-      if (write_w && !ray_plane)
-      {
-        atomicAddFloat(dL_d_clip_w_u32, w_offset + i0, gw0);
-        atomicAddFloat(dL_d_clip_w_u32, w_offset + i1, gw1);
-        atomicAddFloat(dL_d_clip_w_u32, w_offset + i2, gw2);
-      }
+    }
+    if (write_w && !ray_plane)
+    {
+      atomicAddFloat(dL_d_clip_w_u32, w_offset + i0, gw0);
+      atomicAddFloat(dL_d_clip_w_u32, w_offset + i1, gw1);
+      atomicAddFloat(dL_d_clip_w_u32, w_offset + i2, gw2);
     }
   }
 }

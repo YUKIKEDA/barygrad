@@ -94,3 +94,72 @@ TEST(BarygradCpu, ArbitraryChannelInterpolate)
   EXPECT_FLOAT_EQ(uv_img.data[0], -1.0f);
   EXPECT_FLOAT_EQ(uv_img.data[1], -1.0f);
 }
+
+TEST(BarygradCpu, FusedInterpolateRasterizeBackwardMatchesSeparate)
+{
+  const Resolution res{24, 24};
+  Mat4 mvp{};
+  mvp[0] = 1.5f;
+  mvp[5] = 1.5f;
+  mvp[10] = 0.5f;
+  mvp[11] = 1.0f;
+  mvp[14] = 0.2f;
+  mvp[15] = 2.0f;
+
+  const std::vector<float> pos = {
+      -0.6f, -0.5f, 0.2f,
+       0.6f, -0.4f, 0.35f,
+       0.5f,  0.6f, 0.45f,
+      -0.5f,  0.5f, 0.25f,
+  };
+  const std::vector<uint32_t> indices = {0, 1, 2, 0, 2, 3};
+  const MeshView mesh{pos, indices};
+  const std::size_t n_pix = res.num_pixels();
+
+  for (GeometryMode gmode : {GeometryMode::ScreenBarycentric, GeometryMode::RayPlane})
+  {
+    for (int ch : {3, 5})
+    {
+      RasterizeOptions ropts{};
+      ropts.geometry_mode = gmode;
+      GeometryBuffer geom;
+      ASSERT_TRUE(cpu::rasterize(mesh, mvp, res, geom, ropts).has_value());
+
+      std::vector<float> attr(4u * static_cast<std::size_t>(ch), 0.0f);
+      for (std::size_t i = 0; i < attr.size(); ++i)
+        attr[i] = 0.2f + 0.13f * static_cast<float>((i * 5u + 1u) % 11u);
+
+      std::vector<float> dL_img(n_pix * static_cast<std::size_t>(ch), 0.0f);
+      std::vector<float> dL_depth(n_pix, 0.0f);
+      for (std::size_t p = 0; p < n_pix; ++p)
+      {
+        dL_depth[p] = 0.05f * static_cast<float>((p % 5u) + 1u);
+        for (int c = 0; c < ch; ++c)
+          dL_img[p * static_cast<std::size_t>(ch) + static_cast<std::size_t>(c)] =
+              0.1f * static_cast<float>(((p + static_cast<std::size_t>(c)) % 7u) + 1u);
+      }
+
+      std::vector<float> dL_pos_fused(pos.size(), 0.0f);
+      std::vector<float> dL_attr_fused(attr.size(), 0.0f);
+      ASSERT_TRUE(cpu::interpolate_rasterize_backward(
+          mesh, mvp, geom, {attr, ch}, dL_img, dL_pos_fused, {dL_attr_fused, ch}, dL_depth).has_value());
+
+      std::vector<float> dL_attr_sep(attr.size(), 0.0f);
+      std::vector<float> dL_uv_sep(n_pix * 2u, 0.0f);
+      std::vector<float> dL_w_sep(4u, 0.0f);
+      std::vector<float> dL_pos_sep(pos.size(), 0.0f);
+      ASSERT_TRUE(cpu::interpolate_backward(
+          mesh, mvp, geom, {attr, ch}, dL_img, {dL_attr_sep, ch}, dL_uv_sep, dL_w_sep).has_value());
+      RasterizeBackwardInput rbin{};
+      rbin.dL_d_uv = dL_uv_sep;
+      rbin.dL_d_depth = dL_depth;
+      rbin.dL_d_clip_w = dL_w_sep;
+      ASSERT_TRUE(cpu::rasterize_backward(mesh, mvp, geom, rbin, dL_pos_sep).has_value());
+
+      for (std::size_t i = 0; i < dL_pos_fused.size(); ++i)
+        EXPECT_NEAR(dL_pos_fused[i], dL_pos_sep[i], 1e-5f);
+      for (std::size_t i = 0; i < dL_attr_fused.size(); ++i)
+        EXPECT_NEAR(dL_attr_fused[i], dL_attr_sep[i], 1e-5f);
+    }
+  }
+}

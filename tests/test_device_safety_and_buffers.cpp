@@ -75,6 +75,59 @@ TEST(InputValidationTest, CpuInvalidInputsRejected)
   auto r_adam = adam.step(params, grads);
   ASSERT_FALSE(r_adam.has_value());
   EXPECT_EQ(r_adam.error().code, ErrorCode::InvalidArgument);
+
+  // Regularizer and interpolation validation checks (<512 and >=512 triangles)
+  std::vector<float> lap_in(pos.size(), 1.0f);
+  std::vector<float> lap_out(pos.size(), 0.0f);
+  GraphLaplacianCsr bad_csr_start{3, {1, 2, 2, 2}, {1, 0}};
+  auto r_lap_start = cpu::multiply_graph_laplacian(bad_csr_start, lap_in, lap_out);
+  ASSERT_FALSE(r_lap_start.has_value());
+  EXPECT_EQ(r_lap_start.error().code, ErrorCode::InvalidArgument);
+
+  GraphLaplacianCsr bad_csr_mono{3, {0, 2, 1, 2}, {1, 0}};
+  auto r_lap_mono = cpu::multiply_graph_laplacian(bad_csr_mono, lap_in, lap_out);
+  ASSERT_FALSE(r_lap_mono.has_value());
+  EXPECT_EQ(r_lap_mono.error().code, ErrorCode::InvalidArgument);
+
+  GraphLaplacianCsr bad_csr_oob{3, {0, 1, 1, 1}, {9}};
+  auto r_lap_oob = cpu::multiply_graph_laplacian(bad_csr_oob, lap_in, lap_out);
+  ASSERT_FALSE(r_lap_oob.has_value());
+  EXPECT_EQ(r_lap_oob.error().code, ErrorCode::InvalidArgument);
+
+  std::vector<float> small_normals(3, 0.0f);
+  auto r_tn_small = cpu::tri_normals(MeshView{pos, bad_idx}, small_normals);
+  ASSERT_FALSE(r_tn_small.has_value());
+  EXPECT_EQ(r_tn_small.error().code, ErrorCode::InvalidArgument);
+
+  std::vector<float> small_gn(3, 1.0f), small_gp(pos.size(), 0.0f);
+  auto r_tnb_small = cpu::tri_normals_backward(MeshView{pos, bad_idx}, small_gn, small_gp);
+  ASSERT_FALSE(r_tnb_small.has_value());
+  EXPECT_EQ(r_tnb_small.error().code, ErrorCode::InvalidArgument);
+
+  std::vector<uint32_t> large_bad_idx(600u * 3u, 0u);
+  for (std::size_t t = 0; t < 600u; ++t)
+  {
+    large_bad_idx[3u * t + 0u] = 0u;
+    large_bad_idx[3u * t + 1u] = 1u;
+    large_bad_idx[3u * t + 2u] = (t == 599u) ? 999u : 2u;
+  }
+  std::vector<float> large_normals(600u * 3u, 0.0f);
+  auto r_tn_large = cpu::tri_normals(MeshView{pos, large_bad_idx}, large_normals);
+  ASSERT_FALSE(r_tn_large.has_value());
+  EXPECT_EQ(r_tn_large.error().code, ErrorCode::InvalidArgument);
+
+  std::vector<float> large_gn(600u * 3u, 1.0f), large_gp(pos.size(), 0.0f);
+  auto r_tnb_large = cpu::tri_normals_backward(MeshView{pos, large_bad_idx}, large_gn, large_gp);
+  ASSERT_FALSE(r_tnb_large.has_value());
+  EXPECT_EQ(r_tnb_large.error().code, ErrorCode::InvalidArgument);
+
+  GeometryBuffer ok_geom;
+  ASSERT_TRUE(cpu::rasterize(MeshView{pos, ok_idx}, identity_mat4(), {16, 16}, ok_geom).has_value());
+  std::vector<float> attr9(9, 1.0f);
+  ImageBuffer bad_img;
+  auto r_interp_bad = cpu::interpolate(MeshView{pos, bad_idx}, identity_mat4(), ok_geom, {attr9, 3}, bad_img);
+  ASSERT_FALSE(r_interp_bad.has_value());
+  EXPECT_EQ(r_interp_bad.error().code, ErrorCode::InvalidArgument);
 }
 
 #ifdef BARYGRAD_HAS_D3D12

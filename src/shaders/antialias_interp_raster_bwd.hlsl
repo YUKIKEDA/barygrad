@@ -193,7 +193,7 @@ void process_pair_bwd(
         0.0f,
         dL_dsx[k] * half_w * (-clips[k].x * inv_cw2) + dL_dsy[k] * half_h * (-clips[k].y * inv_cw2));
     float3 gm = mul(model_view_proj, dL_dclip).xyz;
-    atomicAddGradFixed64_3(pos_accum_i64, dL_d_positions_u32, num_vertices * 3u, vi, gm);
+    atomicAddGradFixed64_3(pos_accum_i64, dL_d_positions_u32, vi, gm);
   }
 }
 
@@ -379,7 +379,6 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3
 
   // Fast wave-coalesced path + adaptive deferred-emit peel reduction (<=3 stages)
   // in clip-gradient space so transpose MVP multiply + 64-bit hardware InterlockedAdd emit once per leader.
-  uint num_pos_floats = num_vertices * 3u;
   bool do_emit = false;
   if (WaveActiveAllEqual(tri))
   {
@@ -391,12 +390,7 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3
   else
   {
     uint lane = WaveGetLaneIndex();
-    uint nbr = lane ^ 1u;
-    uint4 act_m = WaveActiveBallot(true);
-    bool nbr_act = (act_m[nbr >> 5] & (1u << (nbr & 31u))) != 0u;
-    uint nbr_tri = WaveReadLaneAt(tri, nbr);
-    uint4 same_m = WaveActiveBallot(nbr_act && (tri == nbr_tri));
-    bool do_peel = (countbits4(same_m) * 2u >= countbits4(act_m));
+    bool do_peel = should_wave_peel(tri);
 
     do_emit = !do_peel;
     if (do_peel)
@@ -432,6 +426,6 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3
     float3 g0 = mul(model_view_proj, float4(dclip[0].x, dclip[0].y, 0.0f, dclip[0].z)).xyz;
     float3 g1 = mul(model_view_proj, float4(dclip[1].x, dclip[1].y, 0.0f, dclip[1].z)).xyz;
     float3 g2 = mul(model_view_proj, float4(dclip[2].x, dclip[2].y, 0.0f, dclip[2].z)).xyz;
-    atomicAddGradFixed64_Tri3(pos_accum_i64, dL_d_positions_u32, num_pos_floats, i0, i1, i2, g0, g1, g2);
+    atomicAddGradFixed64_Tri3(pos_accum_i64, dL_d_positions_u32, i0, i1, i2, g0, g1, g2);
   }
 }

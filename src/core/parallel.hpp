@@ -27,7 +27,7 @@ public:
     [[nodiscard]] std::size_t num_threads() const noexcept { return num_threads_; }
 
     template <typename Fn>
-    void run(std::size_t count, std::size_t min_chunk, Fn &&fn)
+    void run(std::size_t count, std::size_t min_chunk, Fn &&fn, bool dynamic = false)
     {
         if (count == 0)
             return;
@@ -63,13 +63,12 @@ public:
         in_parallel = true;
         ScopeGuard guard{in_parallel};
 
-        const std::size_t chunk = (count + active - 1) / active;
-        std::size_t worker_count = 0;
-        for (std::size_t t = 1; t < active; ++t)
-        {
-            if (t * chunk < count)
-                ++worker_count;
-        }
+        const std::size_t static_chunk = (count + active - 1) / active;
+        const std::size_t dyn_tile = std::max<std::size_t>(
+            min_chunk, (count + active * 4 - 1) / (active * 4));
+        const std::size_t total_units = dynamic ? ((count + dyn_tile - 1) / dyn_tile) : ((count + static_chunk - 1) / static_chunk);
+        const std::size_t participants = std::min<std::size_t>(active, total_units);
+        const std::size_t worker_count = (participants > 1) ? (participants - 1) : 0;
 
         if (worker_count == 0)
         {
@@ -77,14 +76,30 @@ public:
             return;
         }
 
-        current_fn_ = [&](std::size_t tid)
+        std::atomic<std::size_t> next_offset{0};
+        auto exec_worker = [&](std::size_t tid)
         {
-            const std::size_t begin = tid * chunk;
-            if (begin >= count)
-                return;
-            const std::size_t end = std::min(begin + chunk, count);
-            fn(begin, end, tid);
+            if (dynamic)
+            {
+                for (;;)
+                {
+                    const std::size_t begin = next_offset.fetch_add(dyn_tile, std::memory_order_relaxed);
+                    if (begin >= count)
+                        break;
+                    const std::size_t end = std::min(begin + dyn_tile, count);
+                    fn(begin, end, tid);
+                }
+            }
+            else
+            {
+                const std::size_t begin = tid * static_chunk;
+                if (begin >= count)
+                    return;
+                const std::size_t end = std::min(begin + static_chunk, count);
+                fn(begin, end, tid);
+            }
         };
+        current_fn_ = exec_worker;
 
         {
             std::lock_guard<std::mutex> lk(mtx_);
@@ -94,8 +109,7 @@ public:
         }
         cv_work_.notify_all();
 
-        // Execute chunk 0 on the calling thread
-        fn(std::size_t{0}, std::min(chunk, count), std::size_t{0});
+        exec_worker(std::size_t{0});
 
         // Wait for all worker chunks to complete
         if (remaining_.load(std::memory_order_acquire) > 0)
@@ -174,14 +188,14 @@ private:
     bool stop_ = false;
 };
 
-/// Parallel loop over [0, count) calling fn(begin, end).
+/// Parallel loop over [0, count) calling fn(begin, end) with dynamic tile scheduling.
 template <typename Fn>
 inline void parallel_for(std::size_t count, Fn &&fn, std::size_t min_chunk = 4096)
 {
     ThreadPool::instance().run(count, min_chunk, [&](std::size_t begin, std::size_t end, std::size_t)
     {
         fn(begin, end);
-    });
+    }, true);
 }
 
 /// Parallel loop over [0, count) calling fn(begin, end, thread_idx) where

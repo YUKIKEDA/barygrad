@@ -1,4 +1,4 @@
-// resolve_grad_i64.hlsl — Resolves 2-tier 64-bit fixed-point gradient accumulators into float UAVs (preserving +=)
+// resolve_grad_i64.hlsl — Resolves single-tier (2^43) 64-bit fixed-point gradient accumulators into float UAVs (preserving +=)
 #include "common.hlsli"
 
 cbuffer Constants : register(b0)
@@ -33,22 +33,17 @@ float i64_to_f32_scaled(int64_t x, float inv_scale)
 
 void resolve_slot(
     uint idx,
-    uint count,
     RWStructuredBuffer<uint> dst_u32,
     RWStructuredBuffer<int64_t> accum_i64)
 {
-  int64_t lo = accum_i64[idx];
-  int64_t hi = accum_i64[count + idx];
-  if ((lo | hi) == 0)
+  int64_t acc = accum_i64[idx];
+  if (acc == (int64_t)0)
     return;
 
-  if (lo != 0)
-    accum_i64[idx] = (int64_t)0;
-  if (hi != 0)
-    accum_i64[count + idx] = (int64_t)0;
+  accum_i64[idx] = (int64_t)0;
 
-  float delta = i64_to_f32_scaled(hi, 2.384185791015625e-07f) +
-                i64_to_f32_scaled(lo, 5.6843418860808015e-14f);
+  // 2^-43 = 1.1368683772161603e-13f
+  float delta = i64_to_f32_scaled(acc, 1.1368683772161603e-13f);
   if (delta != 0.0f)
   {
     uint cur = dst_u32[idx];
@@ -64,9 +59,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
   while (i < max_n)
   {
     if (i < count0)
-      resolve_slot(i, count0, dst0_u32, accum0_i64);
+      resolve_slot(i, dst0_u32, accum0_i64);
     if (i < count1)
-      resolve_slot(i, count1, dst1_u32, accum1_i64);
+      resolve_slot(i, dst1_u32, accum1_i64);
 
     if (kGridStride1D > max_n - i)
       break;

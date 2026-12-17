@@ -3,6 +3,7 @@
 #include "core/validation_internal.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <mutex>
@@ -39,25 +40,6 @@ namespace
 [[nodiscard]] inline float dot3(const Vec3 &a, const Vec3 &b) noexcept
 {
   return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
-
-[[nodiscard]] Result<void> validate_csr(const GraphLaplacianCsr &csr)
-{
-  if (csr.vtx2idx_offset.size() != csr.num_vertices + 1)
-    return std::unexpected(Error{ErrorCode::DimensionMismatch, "GraphLaplacianCsr offset size mismatch"});
-  if (csr.vtx2idx_offset[0] != 0 || csr.vtx2idx_offset.back() != csr.idx2vtx.size())
-    return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid GraphLaplacianCsr offset bounds"});
-  for (std::size_t i = 0; i < csr.num_vertices; ++i)
-  {
-    if (csr.vtx2idx_offset[i + 1] < csr.vtx2idx_offset[i])
-      return std::unexpected(Error{ErrorCode::InvalidArgument, "GraphLaplacianCsr offsets must be non-decreasing"});
-  }
-  for (const uint32_t nbr : csr.idx2vtx)
-  {
-    if (static_cast<std::size_t>(nbr) >= csr.num_vertices)
-      return std::unexpected(Error{ErrorCode::InvalidArgument, "GraphLaplacianCsr neighbor index out of range"});
-  }
-  return {};
 }
 
 } // namespace
@@ -151,35 +133,59 @@ Result<void> multiply_graph_laplacian(
     std::span<const float> in_vec3,
     std::span<float> out_vec3)
 {
-  if (auto ok = validate_csr(csr); !ok)
-    return ok;
   const std::size_t nv = csr.num_vertices;
+  if (csr.vtx2idx_offset.size() != nv + 1)
+    return std::unexpected(Error{ErrorCode::DimensionMismatch, "GraphLaplacianCsr offset size mismatch"});
+  if (csr.vtx2idx_offset[0] != 0 || csr.vtx2idx_offset.back() != csr.idx2vtx.size())
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid GraphLaplacianCsr offset bounds"});
   if (in_vec3.size() < nv * 3 || out_vec3.size() < nv * 3)
     return std::unexpected(Error{ErrorCode::DimensionMismatch, "multiply_graph_laplacian vector span too small"});
   if (nv == 0)
     return {};
 
+  const uint32_t *offsets = csr.vtx2idx_offset.data();
+  const uint32_t *nbrs = csr.idx2vtx.data();
+  const float *in_ptr = in_vec3.data();
+  float *out_ptr = out_vec3.data();
+  const std::size_t n_edges = csr.idx2vtx.size();
+  const std::size_t nv_max = nv;
+  std::atomic<bool> bad_csr{false};
+
   parallel_for(nv, [&](std::size_t v_begin, std::size_t v_end) {
     for (std::size_t i = v_begin; i < v_end; ++i)
     {
-      const uint32_t row_beg = csr.vtx2idx_offset[i];
-      const uint32_t row_end = csr.vtx2idx_offset[i + 1];
+      const uint32_t row_beg = offsets[i];
+      const uint32_t row_end = offsets[i + 1];
+      if (row_end < row_beg || static_cast<std::size_t>(row_end) > n_edges)
+      {
+        bad_csr.store(true, std::memory_order_relaxed);
+        return;
+      }
       const float deg = static_cast<float>(row_end - row_beg);
-      float ox = deg * in_vec3[3 * i + 0];
-      float oy = deg * in_vec3[3 * i + 1];
-      float oz = deg * in_vec3[3 * i + 2];
+      float ox = deg * in_ptr[3 * i + 0];
+      float oy = deg * in_ptr[3 * i + 1];
+      float oz = deg * in_ptr[3 * i + 2];
       for (uint32_t k = row_beg; k < row_end; ++k)
       {
-        const uint32_t j = csr.idx2vtx[k];
-        ox -= in_vec3[3 * j + 0];
-        oy -= in_vec3[3 * j + 1];
-        oz -= in_vec3[3 * j + 2];
+        const uint32_t j = nbrs[k];
+        if (static_cast<std::size_t>(j) >= nv_max)
+        {
+          bad_csr.store(true, std::memory_order_relaxed);
+          return;
+        }
+        const float *pj = in_ptr + static_cast<std::size_t>(j) * 3ULL;
+        ox -= pj[0];
+        oy -= pj[1];
+        oz -= pj[2];
       }
-      out_vec3[3 * i + 0] = ox;
-      out_vec3[3 * i + 1] = oy;
-      out_vec3[3 * i + 2] = oz;
+      float *dst = out_ptr + i * 3ULL;
+      dst[0] = ox;
+      dst[1] = oy;
+      dst[2] = oz;
     }
   });
+  if (bad_csr.load(std::memory_order_relaxed))
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid GraphLaplacianCsr offsets or neighbor index"});
   return {};
 }
 
@@ -255,29 +261,48 @@ Result<void> tri_normals(
     const MeshView &mesh,
     std::span<float> out_normals)
 {
-  if (auto ok = validate_mesh_indices(mesh); !ok)
+  if (auto ok = validate_mesh_counts(mesh); !ok)
     return ok;
   const std::size_t T = mesh.num_triangles();
+  const std::size_t V = mesh.num_vertices();
+  if (T > 0 && V == 0)
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "MeshView has triangles but zero vertices"});
   if (out_normals.size() < T * 3)
     return std::unexpected(Error{ErrorCode::DimensionMismatch, "out_normals span too small"});
   if (T == 0)
     return {};
 
+  const uint32_t *idx_ptr = mesh.indices.data();
+  const float *pos_ptr = mesh.positions.data();
+  float *out_ptr = out_normals.data();
+  std::atomic<bool> bad_idx{false};
+
   parallel_for(T, [&](std::size_t t_begin, std::size_t t_end) {
     for (std::size_t t = t_begin; t < t_end; ++t)
     {
-      const uint32_t i0 = mesh.indices[3 * t + 0];
-      const uint32_t i1 = mesh.indices[3 * t + 1];
-      const uint32_t i2 = mesh.indices[3 * t + 2];
+      const uint32_t i0 = idx_ptr[3 * t + 0];
+      const uint32_t i1 = idx_ptr[3 * t + 1];
+      const uint32_t i2 = idx_ptr[3 * t + 2];
+      if ((static_cast<std::size_t>(i0) >= V) |
+          (static_cast<std::size_t>(i1) >= V) |
+          (static_cast<std::size_t>(i2) >= V))
+      {
+        bad_idx.store(true, std::memory_order_relaxed);
+        return;
+      }
       const Vec3 p0 = load_v3(mesh.positions, i0);
       const Vec3 p1 = load_v3(mesh.positions, i1);
       const Vec3 p2 = load_v3(mesh.positions, i2);
       const Vec3 n = cross3(sub3(p1, p0), sub3(p2, p0));
-      out_normals[3 * t + 0] = n[0];
-      out_normals[3 * t + 1] = n[1];
-      out_normals[3 * t + 2] = n[2];
+      float *dst = out_ptr + t * 3ULL;
+      dst[0] = n[0];
+      dst[1] = n[1];
+      dst[2] = n[2];
     }
   });
+  (void)pos_ptr;
+  if (bad_idx.load(std::memory_order_relaxed))
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "MeshView contains out-of-range vertex index"});
   return {};
 }
 
@@ -286,10 +311,12 @@ Result<void> tri_normals_backward(
     std::span<const float> dL_d_normals,
     std::span<float> dL_d_positions)
 {
-  if (auto ok = validate_mesh_indices(mesh); !ok)
+  if (auto ok = validate_mesh_counts(mesh); !ok)
     return ok;
   const std::size_t T = mesh.num_triangles();
   const std::size_t V = mesh.num_vertices();
+  if (T > 0 && V == 0)
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "MeshView has triangles but zero vertices"});
   if (dL_d_normals.size() < T * 3)
     return std::unexpected(Error{ErrorCode::DimensionMismatch, "dL_d_normals span too small"});
   if (dL_d_positions.size() < V * 3)
@@ -300,6 +327,11 @@ Result<void> tri_normals_backward(
   const std::size_t n_threads = parallel_num_threads();
   if (n_threads <= 1 || T < 512)
   {
+    for (std::size_t i = 0; i < mesh.indices.size(); ++i)
+    {
+      if (static_cast<std::size_t>(mesh.indices[i]) >= V)
+        return std::unexpected(Error{ErrorCode::InvalidArgument, "MeshView contains out-of-range vertex index"});
+    }
     for (std::size_t t = 0; t < T; ++t)
     {
       const uint32_t i0 = mesh.indices[3 * t + 0];
@@ -362,6 +394,7 @@ Result<void> tri_normals_backward(
   std::vector<uint32_t> v_mins(n_threads, 0u);
   std::vector<uint32_t> v_maxs(n_threads, 0u);
   std::vector<uint8_t> has_work(n_threads, 0u);
+  std::atomic<bool> bad_idx{false};
 
   parallel_for_indexed(T, [&](std::size_t t_begin, std::size_t t_end, std::size_t tid) {
     if (t_begin >= t_end)
@@ -375,6 +408,11 @@ Result<void> tri_normals_backward(
       const uint32_t i2 = mesh.indices[3 * t + 2];
       vmin = std::min(vmin, std::min(i0, std::min(i1, i2)));
       vmax = std::max(vmax, std::max(i0, std::max(i1, i2)));
+    }
+    if (static_cast<std::size_t>(vmax) >= V)
+    {
+      bad_idx.store(true, std::memory_order_relaxed);
+      return;
     }
     if (vmin > vmax)
       return;
@@ -409,6 +447,9 @@ Result<void> tri_normals_backward(
       acc[o2 + 0] += g2[0]; acc[o2 + 1] += g2[1]; acc[o2 + 2] += g2[2];
     }
   });
+
+  if (bad_idx.load(std::memory_order_relaxed))
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "MeshView contains out-of-range vertex index"});
 
   parallel_for(V, [&](std::size_t v_begin, std::size_t v_end) {
     if (v_begin >= v_end)

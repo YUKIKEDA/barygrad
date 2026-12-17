@@ -771,15 +771,32 @@ def test_progress_and_gpu_pipeline():
 
 
 def test_fused_backward_and_direct_raster_ops():
+    pos, idx, attr, mvp = _sample_triangle()
+    mvp_persp = mvp.copy()
+    mvp_persp[2, 3] = 1.0
+    mvp_persp[3, 3] = 2.0
+    res = (32, 32)
+    dL_img = np.ones((32, 32, 3), dtype=np.float32) * 0.25
+    dL_dep = np.ones((32, 32), dtype=np.float32) * 0.1
+
+    for gmode in (bg.GeometryMode.SCREEN_BARYCENTRIC, bg.GeometryMode.RAY_PLANE):
+        ropts_cpu = bg.RasterizeOptions(geometry_mode=gmode)
+        geom_cpu = bg.cpu.rasterize(pos, idx, mvp_persp, res, ropts_cpu)
+        gp_fused, ga_fused = bg.cpu.interpolate_rasterize_backward(
+            pos, idx, mvp_persp, geom_cpu, attr, dL_img, dL_dep, return_attr_grad=True
+        )
+        ga_sep, g_uv, g_w = bg.cpu.interpolate_backward(pos, idx, mvp_persp, geom_cpu, attr, dL_img)
+        gp_sep = bg.cpu.rasterize_backward(
+            pos, idx, mvp_persp, geom_cpu, dL_d_uv=g_uv, dL_d_depth=dL_dep, dL_d_clip_w=g_w
+        )
+        np.testing.assert_allclose(gp_fused, gp_sep, atol=1e-5)
+        np.testing.assert_allclose(ga_fused, ga_sep, atol=1e-5)
+
     if not bg.HAS_D3D12:
         pytest.skip("D3D12 backend not available")
 
     ctx = bg.d3d12.Context()
-    pos, idx, attr, mvp = _sample_triangle()
-    res = (32, 32)
     geom = bg.cpu.rasterize(pos, idx, mvp, res)
-    dL_img = np.ones((32, 32, 3), dtype=np.float32) * 0.25
-    dL_dep = np.ones((32, 32), dtype=np.float32) * 0.1
 
     gp_c, ga_c = bg.cpu.interpolate_rasterize_backward(pos, idx, mvp, geom, attr, dL_img, dL_dep, return_attr_grad=True)
     gp_g, ga_g = bg.d3d12.interpolate_rasterize_backward(ctx, pos, idx, mvp, geom, attr, dL_img, dL_dep, return_attr_grad=True)
