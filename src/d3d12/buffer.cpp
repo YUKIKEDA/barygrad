@@ -268,7 +268,6 @@ Result<void> DeviceBuffer::download_bytes(
     cimpl->batch_work_units = 0;
     return ok;
   }
-  impl_->gpu.generation = next_gpu_buffer_generation();
 
   auto rb_ok = readback_copy(*rb_ptr, out_bytes.data(), copy_bytes);
   if (was_in_batch)
