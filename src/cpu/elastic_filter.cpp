@@ -1409,8 +1409,8 @@ Result<void> ElasticFilter::apply(
   const std::size_t num_leaves = (nv + B - 1) / B;
   const std::size_t num_nodes = 2 * num_leaves - 1;
 
-  const bool src_use32 = (nv <= 1'048'576ULL);
-  const bool qry_use32 = (nw <= 1'048'576ULL);
+  const bool src_use32 = (nv <= 16'777'216ULL);
+  const bool qry_use32 = (nw <= 16'777'216ULL);
   const bool use_avx2 = cpu_has_avx2_fma();
 
   float bmin[3]{std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()};

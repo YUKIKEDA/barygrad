@@ -33,6 +33,7 @@
 #include "loss_mse_dxil.h"
 #include "normal_reg_fwd_bwd_dxil.h"
 #include "normal_reg_gather_bwd_dxil.h"
+#include "project_clip_vertices_dxil.h"
 #include "project_vertices_dxil.h"
 #include "project_vertices_general_dxil.h"
 #include "radix_histogram_dxil.h"
@@ -519,6 +520,7 @@ Result<Context> Context::create(const ContextOptions &opts)
   const std::array<ShaderEntry, static_cast<std::size_t>(ShaderId::Count)> shaders = {{
       {ShaderId::ProjectVertices, g_project_vertices_dxil, sizeof(g_project_vertices_dxil), "project_vertices"},
       {ShaderId::ProjectVerticesGeneral, g_project_vertices_general_dxil, sizeof(g_project_vertices_general_dxil), "project_vertices_general"},
+      {ShaderId::ProjectClipVertices, g_project_clip_vertices_dxil, sizeof(g_project_clip_vertices_dxil), "project_clip_vertices"},
       {ShaderId::RasterizeDepthId, g_rasterize_depth_id_dxil, sizeof(g_rasterize_depth_id_dxil), "rasterize_depth_id"},
       {ShaderId::RasterizeDepthIdClip, g_rasterize_depth_id_clip_dxil, sizeof(g_rasterize_depth_id_clip_dxil), "rasterize_depth_id_clip"},
       {ShaderId::RasterizeDepthIdRay, g_rasterize_depth_id_ray_dxil, sizeof(g_rasterize_depth_id_ray_dxil), "rasterize_depth_id_ray"},

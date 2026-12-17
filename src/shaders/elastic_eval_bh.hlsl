@@ -34,9 +34,10 @@ float3 eval_m2p(float3 w, uint nb)
   float3 c = 0.5f * (d0.xyz + d1.xyz);
   float3 r = w - c;
   float dist2 = dot(r, r) + d0.w;
-  float inv_d = 1.0f / sqrt(dist2);
-  float inv_d3 = inv_d / dist2;
-  float inv_d5 = inv_d3 / dist2;
+  float inv_d = rsqrt(dist2);
+  float inv_d2 = inv_d * inv_d;
+  float inv_d3 = inv_d * inv_d2;
+  float inv_d5 = inv_d3 * inv_d2;
 
   float3 q = d2.xyz;
   float3 h = d3.xyz;
@@ -88,8 +89,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
           float3 r = w - pe.xyz;
           float e2 = pe.w * pe.w;
           float r2e = dot(r, r) + e2;
-          float ir = 1.0f / sqrt(r2e);
-          float ir3 = ir / r2e;
+          float ir = rsqrt(r2e);
+          float ir3 = ir * (ir * ir);
           float nrm = pe.w * inv_denom;
           float ci = nrm * (a_minus_b * ir + half_a * e2 * ir3);
           float crr = nrm * b_val * ir3;

@@ -640,6 +640,7 @@ struct Optimizer::Impl
     const UINT64 sil_bytes = n_pixels * sizeof(float);
 
     const bool fast_path = is_fast_path(&run_opts);
+    const bool bypass_i64_fast = fast_path && (num_vertices >= (n_pixels * 3ULL) / 2ULL);
     const bool covers_full = viewports_cover_canvas(viewports, res);
     const float effective_lr =
         (run_opts.learning_rate > 0.0f)
@@ -779,7 +780,7 @@ struct Optimizer::Impl
     GpuBuffer cb_proj, cb_depth_fast, cb_geom_interp, cb_aa_fast, cb_aa_loss_skip, cb_aa_loss_final;
     GpuBuffer cb_resolve_pos;
     // General path & snapshot helper CBVs
-    std::vector<GpuBuffer> cb_projs, cb_depths, cb_geoms, cb_interps, cb_aas, cb_edgegrads, cb_irbwds, cb_rbwds;
+    std::vector<GpuBuffer> cb_projs, cb_clip_projs, cb_depths, cb_geoms, cb_interps, cb_aas, cb_edgegrads, cb_irbwds, cb_rbwds;
     std::vector<GpuBuffer> cb_sil_aas, cb_sil_edgegrads;
     GpuBuffer cb_ext_sil, cb_fg_cnt, cb_loss_skip, cb_loss_final;
     GpuBuffer cb_lap1_skip, cb_lap1_final, cb_lap2;
@@ -796,6 +797,14 @@ struct Optimizer::Impl
         return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate snapshot depth CBV"});
       cb_ext_depth = std::move(*r_ed);
     }
+
+    const bool gen_use_proj_clip =
+        !fast_path &&
+        use_img_loss &&
+        ((encode_raster_flags(opts) & kRasterFlagRayPlane) == 0u) &&
+        num_triangles >= 64 &&
+        num_vertices > 0 &&
+        num_vertices <= n_pixels * 2ULL;
 
     if (fast_path)
     {
@@ -832,7 +841,7 @@ struct Optimizer::Impl
       aa_cb.res_x = w;
       aa_cb.res_y = h;
       aa_cb.num_channels = static_cast<uint32_t>(attr_channels);
-      aa_cb.flags = 0u;
+      aa_cb.flags = bypass_i64_fast ? 1u : 0u;
       aa_cb.num_vertices = static_cast<uint32_t>(num_vertices);
       aa_cb.num_triangles = static_cast<uint32_t>(num_triangles);
 
@@ -1072,13 +1081,24 @@ struct Optimizer::Impl
 
         if (use_img_loss)
         {
+          if (gen_use_proj_clip && cb_clip_projs.empty())
+            cb_clip_projs.resize(n_cams);
+          if (gen_use_proj_clip)
+          {
+            ProjectClipVertsCb pccb{to_hlsl_mat4(mvp), static_cast<uint32_t>(num_vertices), {0u, 0u, 0u}};
+            auto r_pc = create_cbv_buffer(dev, &pccb, sizeof(pccb));
+            if (!r_pc)
+              return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer ProjectClipVertices CBV"});
+            cb_clip_projs[cam] = std::move(*r_pc);
+          }
+
           InterpRastBwdCb ircb{};
           ircb.mvp = to_hlsl_mat4(mvp);
           ircb.ndc_to_world = ndc_to_worlds[cam];
           ircb.res_x = w;
           ircb.res_y = h;
           ircb.num_channels = static_cast<uint32_t>(attr_channels);
-          ircb.flags = 1u | (use_depth_loss ? 4u : 0u) | 8u;
+          ircb.flags = 1u | (use_depth_loss ? 4u : 0u) | 8u | (gen_use_proj_clip ? 16u : 0u);
           ircb.num_vertices = static_cast<uint32_t>(num_vertices);
           ircb.num_triangles = static_cast<uint32_t>(num_triangles);
           ircb.raster_flags = rflags;
@@ -1419,7 +1439,7 @@ struct Optimizer::Impl
           VertexUpdateCb upd{};
           upd.num_floats = static_cast<uint32_t>(num_vertices * 3);
           upd.learning_rate = effective_lr;
-          upd.mode_flags = 1u | (fast_path ? 2u : 0u);
+          upd.mode_flags = 1u | ((fast_path && !bypass_i64_fast) ? 2u : 0u);
           upd.eps = adam_opts.eps;
           upd.beta1 = adam_opts.beta1;
           upd.beta2 = adam_opts.beta2;
@@ -1436,9 +1456,9 @@ struct Optimizer::Impl
       if (auto ok = cimpl->begin_commands(); !ok)
         return std::unexpected(ok.error());
       auto *cmd = cimpl->cmd_list.Get();
-      if (fast_path || (enable_render_loss && use_img_loss) || (!pass_plan.uniform_adam && pass_plan.builtin_update))
+      if ((fast_path && !bypass_i64_fast) || (enable_render_loss && use_img_loss) || (!pass_plan.uniform_adam && pass_plan.builtin_update))
       {
-        const UINT64 accum_words = (fast_path || (enable_render_loss && use_img_loss)) ? (num_vertices * 3ULL) : 1ULL;
+        const UINT64 accum_words = ((fast_path && !bypass_i64_fast) || (enable_render_loss && use_img_loss)) ? (num_vertices * 3ULL) : 1ULL;
         if (auto ok = cimpl->prepare_grad_accum(accum_words, 0ULL); !ok)
           return std::unexpected(ok.error());
         cimpl->grad_accum_dirty = false;
@@ -1563,8 +1583,11 @@ struct Optimizer::Impl
           // 5. AntialiasInterpRasterBwd
           transition(cmd, d_dL_d_aa, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
           transition_uav(cmd, d_dL_d_pos);
-          transition_uav(cmd, cimpl->grad_accum_0);
-          cimpl->grad_accum_dirty = true;
+          if (!bypass_i64_fast)
+          {
+            transition_uav(cmd, cimpl->grad_accum_0);
+            cimpl->grad_accum_dirty = true;
+          }
           cmd->SetPipelineState(cimpl->pso(ShaderId::AntialiasInterpRasterBwd));
           cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_aa_fast.gpu_va());
           cmd->SetComputeRootShaderResourceView(kRootSrv0, d_proj.gpu_va());
@@ -1860,12 +1883,22 @@ struct Optimizer::Impl
               transition_uav(cmd, d_dL_d_attr);
               transition_uav(cmd, cimpl->grad_accum_0);
               cimpl->grad_accum_dirty = true;
-              cmd->SetPipelineState(cimpl->pso(ShaderId::InterpolateRasterizeBwd));
               for (std::size_t cam = 0; cam < mvps.size(); ++cam)
               {
+                if (gen_use_proj_clip)
+                {
+                  transition_uav(cmd, d_proj);
+                  cmd->SetPipelineState(cimpl->pso(ShaderId::ProjectClipVertices));
+                  cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_clip_projs[cam].gpu_va());
+                  cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
+                  cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_proj.gpu_va());
+                  cmd->Dispatch(dispatch_groups_1d(num_vertices), 1, 1);
+                  transition(cmd, d_proj, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                }
                 const Viewport &vp = viewports[cam];
+                cmd->SetPipelineState(cimpl->pso(ShaderId::InterpolateRasterizeBwd));
                 cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_irbwds[cam].gpu_va());
-                cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
+                cmd->SetComputeRootShaderResourceView(kRootSrv0, gen_use_proj_clip ? d_proj.gpu_va() : d_pos.gpu_va());
                 cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
                 cmd->SetComputeRootShaderResourceView(kRootSrv2, d_geom.gpu_va());
                 cmd->SetComputeRootShaderResourceView(kRootSrv3, d_attr.gpu_va());

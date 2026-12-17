@@ -56,6 +56,7 @@ enum class ShaderId : std::size_t
 {
   ProjectVertices = 0,
   ProjectVerticesGeneral,
+  ProjectClipVertices,
   RasterizeDepthId,
   RasterizeDepthIdClip,
   RasterizeDepthIdRay,
@@ -1336,6 +1337,14 @@ struct alignas(16) ProjectVertsGeneralCb
   float m11;
 };
 static_assert(sizeof(ProjectVertsGeneralCb) == 112);
+
+struct alignas(16) ProjectClipVertsCb
+{
+  HlslMat4 mvp;
+  uint32_t num_vertices;
+  uint32_t pad[3];
+};
+static_assert(sizeof(ProjectClipVertsCb) == 80);
 
 struct alignas(16) InterpRastBwdCb
 {

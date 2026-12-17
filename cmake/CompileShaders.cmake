@@ -14,6 +14,7 @@ function(barygrad_compile_shaders TARGET_NAME OUT_HEADER_DIR)
   set(_shader_list
     project_vertices
     project_vertices_general
+    project_clip_vertices
     rasterize_depth_id
     rasterize_depth_id_clip
     rasterize_depth_id_ray
