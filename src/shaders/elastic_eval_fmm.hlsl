@@ -20,7 +20,7 @@ cbuffer Constants : register(b0)
 StructuredBuffer<float> qry_pos : register(t0);
 StructuredBuffer<uint> qry_perm : register(t1);
 StructuredBuffer<float4> sorted_pos_eps : register(t2);
-StructuredBuffer<float4> sorted_rhs : register(t3);
+StructuredBuffer<uint4> sorted_rhs : register(t3);
 StructuredBuffer<uint> node_topo : register(t4);
 StructuredBuffer<float4> node_data : register(t5);
 RWStructuredBuffer<float> out_lhs : register(u0);
@@ -35,6 +35,7 @@ groupshared float3 gs_wmin[2];
 groupshared float3 gs_wmax[2];
 groupshared uint gs_wcomp_min[2];
 groupshared uint gs_wcomp_max[2];
+groupshared uint2 gs_qcomp[64];
 groupshared uint gs_m2l_q[64];
 groupshared uint gs_m2p_q[16];
 groupshared uint gs_m2p_comp[16];
@@ -153,7 +154,7 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
                    ? float3(qry_pos[3u * qi + 0u], qry_pos[3u * qi + 1u], qry_pos[3u * qi + 2u])
                    : float3(0.0f, 0.0f, 0.0f);
     uint my_comp = (use_components != 0u && valid_q)
-                       ? ((self_queries != 0u) ? asuint(sorted_rhs[query_offset + k].w) : sorted_qkeys[query_offset + k].y)
+                       ? ((self_queries != 0u) ? sorted_rhs[query_offset + k].w : sorted_qkeys[query_offset + k].y)
                        : 0u;
 
     float3 qmin = valid_q ? w : float3(kBigF, kBigF, kBigF);
@@ -200,7 +201,7 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
     {
       gs_l0[gtid.x] = qmin;
       gs_j0[gtid.x] = qmax;
-      gs_j1[gtid.x] = asfloat(uint3(qc_lo, qc_hi, 0u));
+      gs_qcomp[gtid.x] = uint2(qc_lo, qc_hi);
       GroupMemoryBarrierWithGroupSync();
 
       [unroll]
@@ -210,15 +211,15 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
         {
           gs_l0[gtid.x] = min(gs_l0[gtid.x], gs_l0[gtid.x + s]);
           gs_j0[gtid.x] = max(gs_j0[gtid.x], gs_j0[gtid.x + s]);
-          uint3 a_c = asuint(gs_j1[gtid.x]);
-          uint3 b_c = asuint(gs_j1[gtid.x + s]);
-          gs_j1[gtid.x] = asfloat(uint3(min(a_c.x, b_c.x), max(a_c.y, b_c.y), 0u));
+          uint2 a_c = gs_qcomp[gtid.x];
+          uint2 b_c = gs_qcomp[gtid.x + s];
+          gs_qcomp[gtid.x] = uint2(min(a_c.x, b_c.x), max(a_c.y, b_c.y));
         }
         GroupMemoryBarrierWithGroupSync();
       }
       tmin = gs_l0[0];
       tmax = gs_j0[0];
-      uint3 res_c = asuint(gs_j1[0]);
+      uint2 res_c = gs_qcomp[0];
       if (use_components != 0u)
       {
         q_cmin = res_c.x;
@@ -261,11 +262,11 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
         if (gtid.x < right_or_cnt)
         {
           float4 pe = sorted_pos_eps[left_or_start + gtid.x];
-          float4 rh = sorted_rhs[left_or_start + gtid.x];
+          uint4 rh_u = sorted_rhs[left_or_start + gtid.x];
           float eps = pe.w;
           gs_leaf_pos[gtid.x] = float4(pe.xyz, eps * eps);
-          gs_leaf_rhs[gtid.x] = float4(rh.xyz, eps * inv_denom);
-          gs_leaf_comp[gtid.x] = (use_components != 0u) ? asuint(rh.w) : 0u;
+          gs_leaf_rhs[gtid.x] = float4(asfloat(rh_u.xyz), eps * inv_denom);
+          gs_leaf_comp[gtid.x] = (use_components != 0u) ? rh_u.w : 0u;
         }
         GroupMemoryBarrierWithGroupSync();
 

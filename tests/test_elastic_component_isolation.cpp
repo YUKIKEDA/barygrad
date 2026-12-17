@@ -560,6 +560,120 @@ TEST(ElasticComponentIsolationTest, ConcentricShellCavityConvergenceWithZeroOute
       EXPECT_FLOAT_EQ(pos_after_reset[i], pos_after_merge[i]);
   }
 }
+
+TEST(ElasticComponentIsolationTest, SubnormalAndSnanComponentIdsAndInPlaceMutationRebuild)
+{
+  // Build 3 concentric patches (64 vertices each = 192 total) with bit-exact component IDs
+  // spanning FP32 subnormal (1u, 0x007FFFFFu) and quiet/signaling NaN bit patterns (0x7F800001u, 0xFFFFFFFFu).
+  std::vector<float> pos;
+  std::vector<uint32_t> idx;
+  append_grid_patch(pos, idx, {0.0f, 0.0f, 0.00f}, 1.0f, 0.0f, 8);
+  const std::size_t nv0 = pos.size() / 3;
+  append_grid_patch(pos, idx, {0.02f, -0.01f, 0.04f}, 1.0f, 0.5f, 8);
+  const std::size_t nv1 = pos.size() / 3 - nv0;
+  append_grid_patch(pos, idx, {-0.02f, 0.02f, 0.08f}, 1.0f, 1.0f, 8);
+  const std::size_t nv = pos.size() / 3;
+
+  std::vector<float> rhs(nv * 3, 0.0f);
+  std::vector<float> radii(nv, 0.25f);
+  for (std::size_t i = 0; i < nv; ++i)
+  {
+    rhs[3 * i + 0] = 0.7f * std::sin(0.23f * static_cast<float>(i));
+    rhs[3 * i + 1] = 0.6f * std::cos(0.37f * static_cast<float>(i));
+    rhs[3 * i + 2] = 0.4f * std::sin(0.51f * static_cast<float>(i));
+  }
+  // Zero RHS on component A (ID = 0u) so any FTZ flush of subnormal IDs (1u / 0x007FFFFFu)
+  // or collision of sNaN-pattern IDs would visibly leak into component A.
+  std::fill_n(rhs.data(), nv0 * 3, 0.0f);
+
+  std::vector<uint32_t> special_comp(nv, 0u);
+  for (std::size_t i = nv0; i < nv0 + nv1; ++i)
+    special_comp[i] = (i & 1u) ? 1u : 0x007FFFFFu; // FP32 subnormal patterns
+  for (std::size_t i = nv0 + nv1; i < nv; ++i)
+    special_comp[i] = (i & 1u) ? 0x7F800001u : 0xFFFFFFFFu; // FP32 sNaN/NaN bit patterns
+
+  auto ctx = d3d12::Context::create();
+  ASSERT_TRUE(ctx.has_value()) << ctx.error().message;
+
+  // 1. Subnormal & sNaN bit-pattern component isolation across BruteForce, BarnesHut, FastMultipole
+  for (ElasticFilterMethod m : {ElasticFilterMethod::BruteForce, ElasticFilterMethod::BarnesHut, ElasticFilterMethod::FastMultipole})
+  {
+    ElasticFilterOptions opts{};
+    opts.nu = 0.25f;
+    opts.radius_mode = ElasticRadiusMode::PerVertex;
+    opts.method = m;
+    opts.theta = 0.45f;
+    opts.multipole_order = 2;
+    opts.leaf_size = 32;
+    opts.rebuild_interval = 1;
+    opts.isolate_connected_components = true;
+
+    std::vector<float> cpu_ref(nv * 3, 0.0f);
+    std::vector<float> gpu_got(nv * 3, 0.0f);
+    ASSERT_TRUE(cpu::elastic_filter(pos, rhs, cpu_ref, opts, radii, special_comp).has_value());
+    ASSERT_TRUE(d3d12::elastic_filter(*ctx, pos, rhs, gpu_got, opts, radii, special_comp).has_value());
+
+    for (std::size_t i = 0; i < nv0 * 3; ++i)
+    {
+      EXPECT_FLOAT_EQ(cpu_ref[i], 0.0f);
+      EXPECT_FLOAT_EQ(gpu_got[i], 0.0f) << "Component leakage for method=" << static_cast<int>(m);
+    }
+    for (std::size_t i = nv0 * 3; i < nv * 3; ++i)
+      EXPECT_NEAR(gpu_got[i], cpu_ref[i], 2e-3f) << "method=" << static_cast<int>(m) << " i=" << i;
+  }
+
+  // 2. apply_gpu with rebuild_interval = 8: in-place DeviceBuffer::upload mutation must trigger rebuild immediately
+  auto gf = d3d12::GpuElasticFilter::create(*ctx);
+  ASSERT_TRUE(gf.has_value()) << gf.error().message;
+  auto d_pos = d3d12::DeviceBuffer::from_span(*ctx, std::span<const float>(pos));
+  auto d_rhs = d3d12::DeviceBuffer::from_span(*ctx, std::span<const float>(rhs));
+  auto d_rad = d3d12::DeviceBuffer::from_span(*ctx, std::span<const float>(radii));
+  auto d_lhs = d3d12::DeviceBuffer::create(*ctx, nv * 3 * sizeof(float));
+  std::vector<uint32_t> merged_comp(nv, 0u);
+  auto d_comp = d3d12::DeviceBuffer::from_span(*ctx, std::span<const uint32_t>(merged_comp));
+  ASSERT_TRUE(d_pos && d_rhs && d_rad && d_lhs && d_comp);
+
+  ElasticFilterOptions fmm_opts{};
+  fmm_opts.nu = 0.25f;
+  fmm_opts.radius_mode = ElasticRadiusMode::PerVertex;
+  fmm_opts.method = ElasticFilterMethod::FastMultipole;
+  fmm_opts.theta = 0.45f;
+  fmm_opts.multipole_order = 2;
+  fmm_opts.leaf_size = 32;
+  fmm_opts.rebuild_interval = 8;
+  fmm_opts.isolate_connected_components = true;
+
+  ASSERT_TRUE(gf->apply_gpu(*ctx, nv, *d_pos, *d_rhs, *d_lhs, fmm_opts, &(*d_rad), &(*d_comp)).has_value());
+  const uint64_t builds_after_first = gf->stats().topology_builds;
+  EXPECT_EQ(builds_after_first, 1u);
+  std::vector<float> out_merged(nv * 3, 0.0f);
+  ASSERT_TRUE(d_lhs->download(*ctx, std::span<float>(out_merged)).has_value());
+  double merged_comp0_norm = 0.0;
+  for (std::size_t i = 0; i < nv0 * 3; ++i)
+    merged_comp0_norm += static_cast<double>(out_merged[i]) * static_cast<double>(out_merged[i]);
+  EXPECT_GT(merged_comp0_norm, 1e-4);
+
+  // Overwrite the SAME DeviceBuffer in-place before rebuild_interval expires.
+  ASSERT_TRUE(d_comp->upload(*ctx, std::span<const uint32_t>(special_comp)).has_value());
+  ASSERT_TRUE(gf->apply_gpu(*ctx, nv, *d_pos, *d_rhs, *d_lhs, fmm_opts, &(*d_rad), &(*d_comp)).has_value());
+  EXPECT_EQ(gf->stats().topology_builds, builds_after_first + 1u);
+  std::vector<float> out_isolated(nv * 3, 0.0f);
+  ASSERT_TRUE(d_lhs->download(*ctx, std::span<float>(out_isolated)).has_value());
+  for (std::size_t i = 0; i < nv0 * 3; ++i)
+    EXPECT_FLOAT_EQ(out_isolated[i], 0.0f);
+
+  // 3. Consecutive host apply() calls under rebuild_interval = 8 must not reuse transient ID3D12Resource* ABA pointer
+  auto gf_host = d3d12::GpuElasticFilter::create(*ctx);
+  ASSERT_TRUE(gf_host.has_value()) << gf_host.error().message;
+  std::vector<float> host_out0(nv * 3, 0.0f);
+  std::vector<float> host_out1(nv * 3, 0.0f);
+  ASSERT_TRUE(gf_host->apply(*ctx, pos, rhs, host_out0, fmm_opts, radii, merged_comp).has_value());
+  const uint64_t host_builds_0 = gf_host->stats().topology_builds;
+  ASSERT_TRUE(gf_host->apply(*ctx, pos, rhs, host_out1, fmm_opts, radii, special_comp).has_value());
+  EXPECT_EQ(gf_host->stats().topology_builds, host_builds_0 + 1u);
+  for (std::size_t i = 0; i < nv0 * 3; ++i)
+    EXPECT_FLOAT_EQ(host_out1[i], 0.0f);
+}
 #endif // BARYGRAD_HAS_D3D12
 
 } // namespace

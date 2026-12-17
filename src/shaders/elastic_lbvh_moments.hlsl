@@ -10,7 +10,7 @@ cbuffer Constants : register(b0)
 };
 
 StructuredBuffer<float4> sorted_pos_eps : register(t0);
-StructuredBuffer<float4> sorted_rhs : register(t1);
+StructuredBuffer<uint4> sorted_rhs : register(t1);
 StructuredBuffer<uint> node_topo : register(t2);
 
 globallycoherent RWStructuredBuffer<float4> node_data : register(u0); // 6 float4s per node
@@ -42,11 +42,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
     for (uint i = 0u; i < count; ++i)
     {
       float4 pe = sorted_pos_eps[start + i];
-      float4 rhs4 = sorted_rhs[start + i];
-      float3 rhs = rhs4.xyz;
+      uint4 rhs_u = sorted_rhs[start + i];
+      float3 rhs = asfloat(rhs_u.xyz);
       if (use_components != 0u)
       {
-        uint ci = asuint(rhs4.w);
+        uint ci = rhs_u.w;
         cmin = min(cmin, ci);
         cmax = max(cmax, ci);
       }
@@ -74,7 +74,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
       {
         float4 pe = sorted_pos_eps[start + i];
         float3 d = pe.xyz - center;
-        float3 qi = pe.w * sorted_rhs[start + i].xyz;
+        float3 qi = pe.w * asfloat(sorted_rhs[start + i].xyz);
         r0 += qi.x * d;
         r1 += qi.y * d;
         r2 += qi.z * d;

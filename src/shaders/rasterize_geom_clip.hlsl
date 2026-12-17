@@ -39,9 +39,10 @@ bool eval_clipped_subtri_bary(
 {
   float4 ca, cb, cc;
   float3 ba, bb, bc;
+  uint3 tl_ids;
   bool sub_ok = clip_triangle_sub_branchless(
-      c0, c1, c2, d0_near, d1_near, d2_near, sub_idx,
-      ca, cb, cc, ba, bb, bc);
+      c0, c1, c2, uint3(va, vb, vc), d0_near, d1_near, d2_near, sub_idx,
+      ca, cb, cc, ba, bb, bc, tl_ids);
 
   float iw0 = safe_rcp(ca.w);
   float iw1 = safe_rcp(cb.w);
@@ -63,9 +64,9 @@ bool eval_clipped_subtri_bary(
   float sv = e01 * inv_two_a;
   float sb0 = 1.0f - su - sv;
 
-  bool tl_ok = top_left_edge_ok(vc, va, s2, s0, qx, qy, sgn, y_sign) &
-               top_left_edge_ok(va, vb, s0, s1, qx, qy, sgn, y_sign) &
-               top_left_edge_ok(vb, vc, s1, s2, qx, qy, sgn, y_sign);
+  bool tl_ok = top_left_edge_ok(tl_ids.z, tl_ids.x, s2, s0, qx, qy, sgn, y_sign) &
+               top_left_edge_ok(tl_ids.x, tl_ids.y, s0, s1, qx, qy, sgn, y_sign) &
+               top_left_edge_ok(tl_ids.y, tl_ids.z, s1, s2, qx, qy, sgn, y_sign);
   bool eps_ok = (su >= -edge_epsilon) & (sv >= -edge_epsilon) & (sb0 >= -edge_epsilon);
   bool inside = top_left ? tl_ok : eps_ok;
 

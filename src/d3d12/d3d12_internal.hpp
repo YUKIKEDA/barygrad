@@ -20,6 +20,7 @@
 #include <wrl/client.h>
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstdint>
@@ -198,11 +199,18 @@ inline constexpr uint32_t kRasterFlagPeelPrevKey = 1u << 10;
   return area == static_cast<uint64_t>(res.num_pixels());
 }
 
+[[nodiscard]] inline uint64_t next_gpu_buffer_generation() noexcept
+{
+  static std::atomic<uint64_t> g{1ULL};
+  return g.fetch_add(1ULL, std::memory_order_relaxed);
+}
+
 struct GpuBuffer
 {
   ComPtr<ID3D12Resource> resource;
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
   UINT64 size_bytes = 0;
+  uint64_t generation = 0;
   void *mapped = nullptr;
 
   [[nodiscard]] D3D12_GPU_VIRTUAL_ADDRESS gpu_va() const noexcept
@@ -248,6 +256,7 @@ struct GpuBuffer
   GpuBuffer buf{};
   buf.state = initial_state;
   buf.size_bytes = alloc_size;
+  buf.generation = next_gpu_buffer_generation();
 
   const HRESULT hr = device->CreateCommittedResource(
       &heap_props,

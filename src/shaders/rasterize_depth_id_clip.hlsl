@@ -336,16 +336,17 @@ void main(uint3 dtid : SV_DispatchThreadID)
         {
           float4 ca, cb, cc;
           float3 ba, bb, bc;
+          uint3 tl_ids;
           bool sub_ok = clip_triangle_sub_branchless(
-              c0, c1, c2, d0_near, d1_near, d2_near, sp,
-              ca, cb, cc, ba, bb, bc);
+              c0, c1, c2, uint3(i0, i1, i2), d0_near, d1_near, d2_near, sp,
+              ca, cb, cc, ba, bb, bc, tl_ids);
           if (!sub_ok)
             break;
           float inv_w0 = 1.0f / ca.w;
           float inv_w1 = 1.0f / cb.w;
           float inv_w2 = 1.0f / cc.w;
           emit_subtri_clip(
-              tri, i0, i1, i2,
+              tri, tl_ids.x, tl_ids.y, tl_ids.z,
               ndc_to_viewport_screen(ca.xy * inv_w0, viewport, sample_offset, y_down),
               ndc_to_viewport_screen(cb.xy * inv_w1, viewport, sample_offset, y_down),
               ndc_to_viewport_screen(cc.xy * inv_w2, viewport, sample_offset, y_down),

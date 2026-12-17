@@ -118,7 +118,7 @@ if (auto r = opt.read_positions(optimized_pos); !r) return 1;
 内部空洞を含む多層構造の深度監督や半透明メッシュの合成画像最適化を GPU 上だけで反復実行できます。
 
 - **多層ターゲット深度**: `opt.set_target_depth_layers(target_depths, layer_weights)` に `[K, H, W]` の深度配列と任意の層別重み `layer_weights`（空時は全層 `1.0f`）を設定すると、各反復で手前から `K` 層（`1 <= K <= 32`）を剥離し、層ごとに AA 付き深度損失・逆伝播を合算します（現在の設定層数は `opt.target_depth_layer_count()`、読み戻しは `opt.read_depth_layers(num_layers, out)`、`RunOptions::capture_depth = true` のスナップショットでは `IterationSnapshot::{num_depth_layers, depth_layers}` に格納）。既定の `loss.depth.foreground_only` は多層設定時に自動では背景も含む全画素評価（`false`）になります。
-- **半透明 Front-to-Back Over 合成**: `OverCompositingOptions`（または `opt.set_over_compositing_options(opts)`）で `enabled = true`・`num_layers = K` を設定すると、各層 $k = 0 \dots K-1$ を乗算済み $\alpha$ 空間へ変換して境界アンチエイリアス後に Front-to-Back で合成し（$\alpha$ は `layer_alphas` / `default_alpha` または `alpha_from_vertex_attr = true` の第 4 属性チャンネルから取得）、除算なしの逆順漸化式で全層の勾配を逆伝播します。多層深度監督と同時に使用することも可能です。
+- **半透明 Front-to-Back Over 合成**: `OverCompositingOptions`（または `opt.set_over_compositing_options(opts)`）で `enabled = true`・`num_layers = K` を設定すると、各層 $k = 0 \dots K-1$ を乗算済み $\alpha$ 空間へ変換して境界アンチエイリアス後に Front-to-Back で合成し（$\alpha$ は `layer_alphas` / `default_alpha` または `alpha_from_vertex_attr = true` の第 4 属性チャンネルから取得）、除算なしの逆順漸化式で全層の勾配を逆伝播します。多層深度監督と同時に使用することも可能です。なお `over_compositing.enabled == true` の場合、画像損失の有効／無効にかかわらず、`Optimizer::read_image()` およびスナップショットの `IterationSnapshot::image`（`capture_image = true`）はともに `K` 層の Over 合成画像を出力します。
 
 ## 4. GPU タイムスタンプによるパス別プロファイリング
 

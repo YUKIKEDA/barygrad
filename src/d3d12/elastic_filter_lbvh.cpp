@@ -27,7 +27,8 @@ struct GpuElasticFilter::Impl
 
   std::size_t active_nv = 0;
   bool cached_has_comp = false;
-  ID3D12Resource *cached_src_comp_res = nullptr;
+  const ID3D12Resource *cached_src_comp_res = nullptr;
+  uint64_t cached_src_comp_gen = 0;
   uint64_t call_count = 0;
   uint64_t topology_builds = 0;
   uint64_t moment_refits = 0;
@@ -293,10 +294,13 @@ Result<void> elastic_filter_accel_record(
   const std::size_t num_leaves = (num_sources + 31ULL) / 32ULL;
   const std::size_t num_nodes = 2ULL * num_leaves - 1ULL;
 
+  const ID3D12Resource *cur_comp_res = has_comp ? b_src_comp->resource.Get() : nullptr;
+  const uint64_t cur_comp_gen = has_comp ? b_src_comp->generation : 0ULL;
   const bool need_rebuild =
       (ws.active_nv != num_sources) ||
       (ws.cached_has_comp != has_comp) ||
-      (has_comp && ws.cached_src_comp_res != b_src_comp->resource.Get()) ||
+      (ws.cached_src_comp_res != cur_comp_res) ||
+      (has_comp && (ws.cached_src_comp_gen != cur_comp_gen || cur_comp_gen == 0ULL)) ||
       ((ws.call_count % opts.rebuild_interval) == 0ULL);
 
   GpuBuffer *rad_srv = b_rad;
@@ -313,7 +317,8 @@ Result<void> elastic_filter_accel_record(
     {
       ws.active_nv = num_sources;
       ws.cached_has_comp = has_comp;
-      ws.cached_src_comp_res = has_comp ? b_src_comp->resource.Get() : nullptr;
+      ws.cached_src_comp_res = cur_comp_res;
+      ws.cached_src_comp_gen = cur_comp_gen;
 
       const std::size_t total_pts = num_sources + (self_queries ? 0ULL : num_queries);
       const UINT partial_groups = static_cast<UINT>(std::min<std::size_t>((total_pts + 255ULL) / 256ULL, 1024ULL));
@@ -608,6 +613,7 @@ void GpuElasticFilter::invalidate_topology() noexcept
     impl_->active_nv = 0;
     impl_->cached_has_comp = false;
     impl_->cached_src_comp_res = nullptr;
+    impl_->cached_src_comp_gen = 0;
     impl_->call_count = 0;
   }
 }
@@ -929,12 +935,17 @@ Result<void> GpuElasticFilter::apply(
   }
 
   const DeviceBuffer &qry_buf = self_queries ? *d_src : d_qry;
-  if (auto ok = apply_gpu(
-          ctx, nv, *d_src, nw, qry_buf, *d_rhs, *d_lhs, opts, rad_ptr, src_comp_ptr, qry_comp_ptr);
-      !ok)
+  auto apply_res = apply_gpu(
+      ctx, nv, *d_src, nw, qry_buf, *d_rhs, *d_lhs, opts, rad_ptr, src_comp_ptr, qry_comp_ptr);
+  if (!source_component_ids.empty())
   {
-    return ok;
+    // Transient DeviceBuffers d_src_comp/d_qry_comp are destroyed at return; clear cached raw pointer
+    // so subsequent calls cannot suffer ABA address reuse.
+    impl_->cached_src_comp_res = nullptr;
+    impl_->cached_src_comp_gen = 0;
   }
+  if (!apply_res)
+    return apply_res;
   return d_lhs->download(ctx, out_lhs.subspan(0, nw * 3));
 }
 

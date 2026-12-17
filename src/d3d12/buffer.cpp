@@ -179,6 +179,7 @@ Result<void> DeviceBuffer::upload_bytes(
     cimpl->batch_work_units = 0;
     return ok;
   }
+  impl_->gpu.generation = next_gpu_buffer_generation();
 
   if (was_in_batch)
   {
@@ -267,6 +268,7 @@ Result<void> DeviceBuffer::download_bytes(
     cimpl->batch_work_units = 0;
     return ok;
   }
+  impl_->gpu.generation = next_gpu_buffer_generation();
 
   auto rb_ok = readback_copy(*rb_ptr, out_bytes.data(), copy_bytes);
   if (was_in_batch)
@@ -301,7 +303,10 @@ Result<void> DeviceBuffer::fill_u32(Context &ctx, uint32_t value)
   {
     if (auto ok = cimpl->maybe_flush_batch_for_tdr(actual_words); !ok)
       return ok;
-    return cimpl->fill_u32(impl_->gpu, actual_words, value);
+    if (auto ok = cimpl->fill_u32(impl_->gpu, actual_words, value); !ok)
+      return ok;
+    impl_->gpu.generation = next_gpu_buffer_generation();
+    return {};
   }
 
   cimpl->scratch.reset_cursors();
@@ -309,7 +314,10 @@ Result<void> DeviceBuffer::fill_u32(Context &ctx, uint32_t value)
     return ok;
   if (auto ok = cimpl->fill_u32(impl_->gpu, actual_words, value); !ok)
     return ok;
-  return cimpl->submit_and_wait();
+  if (auto ok = cimpl->submit_and_wait(); !ok)
+    return ok;
+  impl_->gpu.generation = next_gpu_buffer_generation();
+  return {};
 }
 
 namespace detail

@@ -712,6 +712,309 @@ TEST(OptimizerMultilayerTest, HollowShellInternalCavityConvergenceSnapshotsAndTi
   EXPECT_TRUE(saw_update);
 }
 
+TEST(OptimizerMultilayerTest, MultilayerDepthPlusSingleLayerRgbImageLossParity)
+{
+  auto ctx_res = d3d12::Context::create();
+  ASSERT_TRUE(ctx_res.has_value()) << ctx_res.error().message;
+  auto &ctx = *ctx_res;
+
+  const Resolution res{32, 32};
+  const std::size_t n_pixels = res.num_pixels();
+  const RasterizeOptions opts = make_peel_rasterize_options();
+  const Mat4 mvp = mul_mat4(make_perspective(1.0f, 1.0f, 0.5f, 10.0f), make_look_at_z_cam(3.0f));
+
+  std::vector<float> init_pos;
+  std::vector<uint32_t> indices;
+  append_quad(init_pos, indices, -0.78f, -0.74f, 0.76f, 0.80f, 0.30f);
+  append_quad(init_pos, indices, -0.58f, -0.62f, 0.61f, 0.55f, -0.35f);
+  const std::size_t nv = init_pos.size() / 3;
+  const std::vector<float> attrs = {
+      0.9f, 0.2f, 0.1f,  0.2f, 0.8f, 0.3f,  0.1f, 0.4f, 0.9f,  0.8f, 0.7f, 0.2f,
+      0.3f, 0.9f, 0.6f,  0.7f, 0.3f, 0.8f,  0.9f, 0.7f, 0.4f,  0.2f, 0.4f, 0.7f};
+
+  std::vector<float> target_pos = init_pos;
+  for (std::size_t v = 0; v < nv; ++v)
+  {
+    target_pos[v * 3 + 0] *= 0.94f;
+    target_pos[v * 3 + 2] += 0.06f * static_cast<float>((v % 3) + 1);
+  }
+
+  constexpr uint32_t kLayers = 2u;
+  const std::vector<float> layer_weights{1.0f, 0.5f};
+
+  std::vector<GeometryBuffer> target_geoms(kLayers);
+  ASSERT_TRUE(cpu::rasterize_layers(MeshView{target_pos, indices}, mvp, res, kLayers, target_geoms, opts).has_value());
+  std::vector<float> target_depths(static_cast<std::size_t>(kLayers) * n_pixels, 0.0f);
+  for (uint32_t k = 0; k < kLayers; ++k)
+  {
+    ScalarBuffer<float> d_raw;
+    ASSERT_TRUE(cpu::extract_depth(target_geoms[k], d_raw).has_value());
+    ImageBuffer d_img;
+    d_img.resolution = res;
+    d_img.num_channels = 1;
+    d_img.data = std::move(d_raw.data);
+    ImageBuffer d_aa;
+    ASSERT_TRUE(cpu::antialias(MeshView{target_pos, indices}, mvp, target_geoms[k], d_img, d_aa, AntialiasMode::AnalyticalBlend).has_value());
+    std::copy(d_aa.data.begin(), d_aa.data.end(), target_depths.begin() + static_cast<std::size_t>(k) * n_pixels);
+  }
+
+  ImageBuffer tgt_raw_rgb, tgt_aa_rgb;
+  ASSERT_TRUE(cpu::interpolate(MeshView{target_pos, indices}, mvp, target_geoms[0], VertexAttrView{attrs, 3}, tgt_raw_rgb, 0.0f).has_value());
+  ASSERT_TRUE(cpu::antialias(MeshView{target_pos, indices}, mvp, target_geoms[0], tgt_raw_rgb, tgt_aa_rgb, AntialiasMode::AnalyticalBlend).has_value());
+
+  auto opt_res = d3d12::Optimizer::create(ctx, res, 3);
+  ASSERT_TRUE(opt_res.has_value());
+  auto &opt = *opt_res;
+  ASSERT_TRUE(opt.set_scene(MeshView{init_pos, indices}, VertexAttrView{attrs, 3}, mvp, opts).has_value());
+  ASSERT_TRUE(opt.set_target_depth_layers(target_depths, layer_weights).has_value());
+  ASSERT_TRUE(opt.set_target_image(tgt_aa_rgb.data).has_value());
+
+  d3d12::OptimizerPipelineConfig cfg = opt.pipeline_config();
+  cfg.loss.image.enabled = true;
+  cfg.loss.image.kind = LossKind::L2;
+  cfg.loss.image.weight = 0.75f;
+  cfg.loss.image.denominator = LossDenominator::AllPixels;
+  cfg.loss.depth.enabled = true;
+  cfg.loss.depth.kind = LossKind::L2;
+  cfg.loss.depth.weight = 1.0f;
+  cfg.loss.depth.denominator = LossDenominator::AllPixels;
+  cfg.loss.depth.foreground_only = false;
+  cfg.over_compositing.enabled = false;
+  cfg.adam = AdamOptions{};
+  cfg.enable_parameter_update = true;
+  ASSERT_TRUE(opt.set_pipeline_config(cfg).has_value());
+
+  d3d12::RunOptions rops{};
+  rops.learning_rate = 0.05f;
+  rops.record_loss_history = true;
+  rops.record_loss_breakdown = true;
+  auto run_res = opt.run(1, rops);
+  ASSERT_TRUE(run_res.has_value()) << run_res.error().message;
+  std::vector<float> gpu_pos(init_pos.size(), 0.0f);
+  ASSERT_TRUE(opt.read_positions(gpu_pos).has_value());
+
+  // Manual host reference: K=2 depth loss + Layer-0 RGB image loss + combined gradients -> 1 Adam step.
+  std::vector<GeometryBuffer> host_geoms(kLayers);
+  ASSERT_TRUE(cpu::rasterize_layers(MeshView{init_pos, indices}, mvp, res, kLayers, host_geoms, opts).has_value());
+  double manual_depth_loss = 0.0;
+  std::vector<float> manual_grad(init_pos.size(), 0.0f);
+  for (uint32_t k = 0; k < kLayers; ++k)
+  {
+    ScalarBuffer<float> d_raw;
+    ASSERT_TRUE(cpu::extract_depth(host_geoms[k], d_raw).has_value());
+    ImageBuffer d_img{res, 1, d_raw.data};
+    ImageBuffer d_aa;
+    ASSERT_TRUE(cpu::antialias(MeshView{init_pos, indices}, mvp, host_geoms[k], d_img, d_aa, AntialiasMode::AnalyticalBlend).has_value());
+    const float *tgt_ptr = target_depths.data() + static_cast<std::size_t>(k) * n_pixels;
+    std::vector<float> dL_d_aa(n_pixels, 0.0f);
+    const double inv_n = 1.0 / static_cast<double>(n_pixels);
+    const double w = static_cast<double>(layer_weights[k]);
+    double layer_mse = 0.0;
+    for (std::size_t p = 0; p < n_pixels; ++p)
+    {
+      const double diff = static_cast<double>(d_aa.data[p]) - static_cast<double>(tgt_ptr[p]);
+      layer_mse += diff * diff * inv_n;
+      dL_d_aa[p] = static_cast<float>(w * 2.0 * inv_n * diff);
+    }
+    manual_depth_loss += w * layer_mse;
+
+    std::vector<float> dL_d_d_raw(n_pixels, 0.0f);
+    ASSERT_TRUE(cpu::antialias_backward(
+        MeshView{init_pos, indices}, mvp, host_geoms[k], d_img, dL_d_aa, dL_d_d_raw, manual_grad, AntialiasMode::AnalyticalBlend).has_value());
+    RasterizeBackwardInput rbi{};
+    rbi.dL_d_depth = dL_d_d_raw;
+    ASSERT_TRUE(cpu::rasterize_backward(MeshView{init_pos, indices}, mvp, host_geoms[k], rbi, manual_grad).has_value());
+  }
+
+  ImageBuffer pred_raw_rgb, pred_aa_rgb;
+  ASSERT_TRUE(cpu::interpolate(MeshView{init_pos, indices}, mvp, host_geoms[0], VertexAttrView{attrs, 3}, pred_raw_rgb, 0.0f).has_value());
+  ASSERT_TRUE(cpu::antialias(MeshView{init_pos, indices}, mvp, host_geoms[0], pred_raw_rgb, pred_aa_rgb, AntialiasMode::AnalyticalBlend).has_value());
+
+  double manual_img_loss = 0.0;
+  const std::size_t n_elem = n_pixels * 3u;
+  const double inv_pix = 1.0 / static_cast<double>(n_pixels);
+  std::vector<float> dL_d_aa_rgb(n_elem, 0.0f);
+  for (std::size_t e = 0; e < n_elem; ++e)
+  {
+    const double diff = static_cast<double>(pred_aa_rgb.data[e]) - static_cast<double>(tgt_aa_rgb.data[e]);
+    manual_img_loss += 0.75 * diff * diff * inv_pix;
+    dL_d_aa_rgb[e] = static_cast<float>(0.75 * 2.0 * inv_pix * diff);
+  }
+  std::vector<float> dL_d_raw_rgb(n_elem, 0.0f);
+  ASSERT_TRUE(cpu::antialias_backward(
+      MeshView{init_pos, indices}, mvp, host_geoms[0], pred_raw_rgb, dL_d_aa_rgb, dL_d_raw_rgb, manual_grad, AntialiasMode::AnalyticalBlend).has_value());
+  std::vector<float> grad_attr_dummy(attrs.size(), 0.0f);
+  ASSERT_TRUE(cpu::interpolate_rasterize_backward(
+      MeshView{init_pos, indices}, mvp, host_geoms[0], VertexAttrView{attrs, 3},
+      dL_d_raw_rgb, manual_grad, VertexAttrGradView{grad_attr_dummy, 3}).has_value());
+
+  std::vector<float> host_pos = init_pos;
+  AdamOptions host_adam_opts{};
+  host_adam_opts.lr = 0.05f;
+  Adam host_adam(init_pos.size(), host_adam_opts);
+  ASSERT_TRUE(host_adam.step(host_pos, manual_grad).has_value());
+
+  EXPECT_NEAR(run_res->final_loss, static_cast<float>(manual_depth_loss + manual_img_loss), 1e-4f);
+  ASSERT_EQ(run_res->loss_breakdown_history.size(), 1u);
+  EXPECT_NEAR(run_res->loss_breakdown_history[0].depth, static_cast<float>(manual_depth_loss), 1e-4f);
+  EXPECT_NEAR(run_res->loss_breakdown_history[0].image, static_cast<float>(manual_img_loss), 1e-4f);
+
+  float max_pos_diff = 0.0f;
+  for (std::size_t i = 0; i < init_pos.size(); ++i)
+    max_pos_diff = std::max(max_pos_diff, std::fabs(gpu_pos[i] - host_pos[i]));
+  EXPECT_LT(max_pos_diff, 5e-4f);
+}
+
+TEST(OptimizerMultilayerTest, OverOnlyWithZeroWeightMultilayerDepthSnapshotCapture)
+{
+  auto ctx_res = d3d12::Context::create();
+  ASSERT_TRUE(ctx_res.has_value()) << ctx_res.error().message;
+  auto &ctx = *ctx_res;
+
+  const Resolution res{32, 32};
+  const std::size_t n_pixels = res.num_pixels();
+  const RasterizeOptions opts = make_peel_rasterize_options();
+  const Mat4 mvp = mul_mat4(make_perspective(1.0f, 1.0f, 0.5f, 10.0f), make_look_at_z_cam(3.0f));
+
+  // Subdivided 3-sheet mesh (>= 64 triangles so snap_use_proj == true and large_tile_args transitions run for sk >= 2).
+  auto build_sheet = [](std::vector<float> &p, std::vector<uint32_t> &ind, float z_plane, int n)
+  {
+    const uint32_t base = static_cast<uint32_t>(p.size() / 3);
+    const int stride = n + 1;
+    for (int r = 0; r <= n; ++r)
+    {
+      const float y = -0.8f + 1.6f * static_cast<float>(r) / static_cast<float>(n);
+      for (int c = 0; c <= n; ++c)
+      {
+        const float x = -0.8f + 1.6f * static_cast<float>(c) / static_cast<float>(n);
+        p.insert(p.end(), {x, y, z_plane});
+      }
+    }
+    for (int r = 0; r < n; ++r)
+    {
+      for (int c = 0; c < n; ++c)
+      {
+        const uint32_t a = base + static_cast<uint32_t>(r * stride + c);
+        const uint32_t b = a + 1u;
+        const uint32_t d = a + static_cast<uint32_t>(stride);
+        const uint32_t e = d + 1u;
+        ind.insert(ind.end(), {a, b, e, a, e, d});
+      }
+    }
+  };
+  std::vector<float> pos;
+  std::vector<uint32_t> indices;
+  build_sheet(pos, indices, 0.35f, 4);
+  build_sheet(pos, indices, 0.00f, 4);
+  build_sheet(pos, indices, -0.35f, 4);
+  ASSERT_GE(indices.size() / 3u, 64u);
+  const std::size_t nv = pos.size() / 3;
+  std::vector<float> attrs(nv * 3, 0.6f);
+
+  constexpr uint32_t kLayers = 3u;
+  auto opt_res = d3d12::Optimizer::create(ctx, res, 3);
+  ASSERT_TRUE(opt_res.has_value());
+  auto &opt = *opt_res;
+  ASSERT_TRUE(opt.set_scene(MeshView{pos, indices}, VertexAttrView{attrs, 3}, mvp, opts).has_value());
+
+  std::vector<float> dummy_depth_layers(static_cast<std::size_t>(kLayers) * n_pixels, 0.5f);
+  ASSERT_TRUE(opt.set_target_depth_layers(dummy_depth_layers).has_value());
+  std::vector<float> tgt_img(n_pixels * 3, 0.3f);
+  ASSERT_TRUE(opt.set_target_image(tgt_img).has_value());
+
+  d3d12::OptimizerPipelineConfig cfg = opt.pipeline_config();
+  cfg.loss.depth.enabled = false;
+  cfg.loss.depth.weight = 0.0f;
+  cfg.loss.image.enabled = true;
+  cfg.loss.image.kind = LossKind::L2;
+  cfg.loss.image.weight = 1.0f;
+  cfg.over_compositing.enabled = true;
+  cfg.over_compositing.num_layers = kLayers;
+  cfg.over_compositing.default_alpha = 0.5f;
+  ASSERT_TRUE(opt.set_pipeline_config(cfg).has_value());
+
+  d3d12::RunOptions rops{};
+  rops.learning_rate = 0.05f;
+  rops.snapshot_iterations = {0, 1};
+  rops.capture_depth = true;
+  rops.capture_positions = true;
+  rops.measure_stage_timings = true;
+  auto run_res = opt.run(2, rops);
+  ASSERT_TRUE(run_res.has_value()) << run_res.error().message;
+  ASSERT_EQ(run_res->snapshots.size(), 2u);
+  const auto &snap0 = run_res->snapshots[0];
+  const auto &snap1 = run_res->snapshots[1];
+  EXPECT_EQ(snap1.num_depth_layers, kLayers);
+  ASSERT_EQ(snap1.depth_layers.size(), static_cast<std::size_t>(kLayers) * n_pixels);
+
+  ASSERT_TRUE(opt.write_positions(snap0.positions).has_value());
+  std::vector<float> expected_layers(static_cast<std::size_t>(kLayers) * n_pixels, 0.0f);
+  ASSERT_TRUE(opt.read_depth_layers(kLayers, expected_layers).has_value());
+  for (std::size_t i = 0; i < expected_layers.size(); ++i)
+    EXPECT_NEAR(snap1.depth_layers[i], expected_layers[i], 1e-5f) << "layer elem " << i;
+}
+
+TEST(OptimizerMultilayerTest, MultilayerDepthOnlyWithOverEnabledSnapshotImageMatchesReadImage)
+{
+  auto ctx_res = d3d12::Context::create();
+  ASSERT_TRUE(ctx_res.has_value()) << ctx_res.error().message;
+  auto &ctx = *ctx_res;
+
+  const Resolution res{32, 32};
+  const std::size_t n_pixels = res.num_pixels();
+  const RasterizeOptions opts = make_peel_rasterize_options();
+  const Mat4 mvp = mul_mat4(make_perspective(1.0f, 1.0f, 0.5f, 10.0f), make_look_at_z_cam(3.0f));
+
+  std::vector<float> init_pos;
+  std::vector<uint32_t> indices;
+  append_quad(init_pos, indices, -0.78f, -0.75f, 0.78f, 0.75f, 0.35f);
+  append_quad(init_pos, indices, -0.55f, -0.55f, 0.55f, 0.55f, -0.35f);
+  const std::vector<float> attrs = {
+      0.9f, 0.1f, 0.1f,  0.9f, 0.1f, 0.1f,  0.9f, 0.1f, 0.1f,  0.9f, 0.1f, 0.1f,
+      0.1f, 0.9f, 0.2f,  0.1f, 0.9f, 0.2f,  0.1f, 0.9f, 0.2f,  0.1f, 0.9f, 0.2f};
+
+  constexpr uint32_t kLayers = 2u;
+  auto opt_res = d3d12::Optimizer::create(ctx, res, 3);
+  ASSERT_TRUE(opt_res.has_value());
+  auto &opt = *opt_res;
+  ASSERT_TRUE(opt.set_scene(MeshView{init_pos, indices}, VertexAttrView{attrs, 3}, mvp, opts).has_value());
+
+  std::vector<float> tgt_depths(static_cast<std::size_t>(kLayers) * n_pixels, 0.5f);
+  ASSERT_TRUE(opt.set_target_depth_layers(tgt_depths).has_value());
+
+  d3d12::OptimizerPipelineConfig cfg = opt.pipeline_config();
+  cfg.loss.image.enabled = false;
+  cfg.loss.image.weight = 0.0f;
+  cfg.loss.depth.enabled = true;
+  cfg.loss.depth.kind = LossKind::L2;
+  cfg.loss.depth.weight = 1.0f;
+  cfg.over_compositing.enabled = true;
+  cfg.over_compositing.num_layers = kLayers;
+  cfg.over_compositing.default_alpha = 0.45f;
+  ASSERT_TRUE(opt.set_pipeline_config(cfg).has_value());
+
+  d3d12::RunOptions rops{};
+  rops.learning_rate = 0.05f;
+  rops.snapshot_iterations = {0, 1};
+  rops.capture_image = true;
+  rops.capture_positions = true;
+  auto run_res = opt.run(2, rops);
+  ASSERT_TRUE(run_res.has_value()) << run_res.error().message;
+  ASSERT_EQ(run_res->snapshots.size(), 2u);
+  const auto &snap0 = run_res->snapshots[0];
+  const auto &snap1 = run_res->snapshots[1];
+  ASSERT_EQ(snap1.image.size(), n_pixels * 3u);
+
+  ASSERT_TRUE(opt.write_positions(snap0.positions).has_value());
+  std::vector<float> expected_img(n_pixels * 3u, 0.0f);
+  ASSERT_TRUE(opt.read_image(expected_img).has_value());
+  for (std::size_t i = 0; i < expected_img.size(); ++i)
+    EXPECT_NEAR(snap1.image[i], expected_img[i], 1e-5f) << "image elem " << i;
+  // Center pixel should show green layer 1 blended through semi-transparent red layer 0 (G > 0.1).
+  const std::size_t mid = (res.height / 2) * res.width + (res.width / 2);
+  EXPECT_GT(snap1.image[mid * 3u + 1u], 0.15f);
+}
+
 } // namespace
 
 #endif // BARYGRAD_HAS_D3D12
