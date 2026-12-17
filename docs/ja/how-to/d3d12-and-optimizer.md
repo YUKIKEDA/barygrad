@@ -28,6 +28,8 @@ int main()
 
 CI ランナーやリモートデスクトップ等のヘッドレス環境では、`BARYGRAD_D3D12_WARP=1` を指定することでハードウェア GPU なしでも D3D12 パス全体をテストできます。
 
+利用可能なアダプタや選択されたデバイスの情報は `barygrad::d3d12::enumerate_adapters()` および `ctx.adapter_info()` で取得できます。`AdapterInfo::driver_version` には UMD ドライバーバージョン（`a.b.c.d` の 4 要素配列、Python では 4 要素タプル）が格納され、WARP 等のソフトウェアアダプタや取得できない環境では `std::nullopt`（Python では `None`）になります。
+
 ## 2. 単体オペレータの呼び出し
 
 `barygrad::d3d12` の各関数は、先頭引数に `Context&` を取る点を除いて `barygrad::cpu` と同一のシグネチャです。
@@ -82,9 +84,26 @@ if (auto r = opt.read_positions(optimized_pos); !r) return 1;
 
 学習率を途中で減衰させたい場合は、`opt.run(50, 0.02f)` のあとに `opt.run(50, 0.005f)` のように呼び出せます。Adam の 1 次・2 次モーメントとステップカウンタは維持されます。最初からやり直す場合は `opt.reset_state()` を呼び出してください。
 
+### `set_target_depth` に渡す深度データの規約
+
+`Optimizer::set_target_depth`（および `CompositeLossInput::target_depth` / `GpuCompositeLossInput::target_depth` / `loss_mse_gpu` の `target_depth`）には、**`RasterizeOptions::depth_mapping` 適用後の深度値** を渡してください。
+
+- `DepthMapping::ZeroToOne` の場合は `[0, 1]`（例: `extract_depth` で抽出した目標シーンの深度マップをそのまま使用可能）
+- `DepthMapping::Ndc` の場合は `[-1, 1]`
+- 背景画素は `RasterizeOptions::effective_background_depth()`（`background_depth` 未指定時は `clear_depth`）と同じ値に揃えてください。
+
+### サブステップ更新（`update_substeps`）
+
+弾性グリーン関数フィルタ等で大きな変形を行う場合、`OptimizerPipelineConfig::update_substeps` または `opt.set_update_substeps(S)` に `S >= 1`（`0` は `ErrorCode::InvalidArgument`）を指定すると、1 イテレーション分の勾配 $g$ を $S$ 等分した $\text{rhs} = g / S$ を保持し、以下を $S$ 回繰り返します。
+
+1. その時点の更新後頂点座標で勾配フィルタ（組み込み弾性フィルタ、または `GpuStageSlot::GradientFilter` コールバック）を $\text{rhs}$ に対して評価（`ElasticRadiusMode::PerVertex` の半径再計算および `ElasticFilterOptions::rebuild_interval` はフィルタ呼び出し回数基準で適用）
+2. フィルタ結果でパラメータ更新（`Adam` / `UniformAdam` または `GpuStageSlot::ParameterUpdate` コールバック）を実行し、`step_count` を 1 増加（`UniformAdamOptions::non_finite_policy` もサブステップ単位で適用）
+
+`GpuStageSlot::GradientFilter` / `ParameterUpdate` コールバック内では `OptimizerGpuBuffers::substep`（`0 .. S-1`）と `num_substeps`（`S`）で現在のサブステップ番号を参照できます（`PostBackward` はイテレーションにつき 1 回のみ呼ばれ、`substep == 0` になります）。
+
 ## 4. GPU タイムスタンプによるパス別プロファイリング
 
-`opt.profile(num_iterations, learning_rate)` を呼び出すと、D3D12 の `D3D12_QUERY_HEAP_TYPE_TIMESTAMP` を用いて各コンピュートパスの実 GPU 実行時間（ms）を取得できます（通常の `opt.run()` には計測オーバーヘッドが一切入りません）。
+`opt.profile(num_iterations, learning_rate)`（または `RunOptions::measure_stage_timings = true`）を呼び出すと、D3D12 の `D3D12_QUERY_HEAP_TYPE_TIMESTAMP` を用いて各コンピュートパスの実 GPU 実行時間（ms）を取得できます（通常の `opt.run()` には計測オーバーヘッドが一切入りません）。なお `update_substeps >= 2` のとき、`GradientFilter`（`ElasticFilter` / `CustomGradientFilter`）および `ParameterUpdate`（`VertexUpdate` / `UniformAdam` / `CustomParameterUpdate`）の各 `PassTiming` には 1 イテレーション内の全サブステップ分の合計時間が報告されます。
 
 ```cpp
 auto timings = opt.profile(/*num_iterations=*/10, /*learning_rate=*/1e-4f);

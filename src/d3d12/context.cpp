@@ -52,6 +52,7 @@
 #include "rasterize_geom_interp_dxil.h"
 #include "rasterize_geom_ray_dxil.h"
 #include "resolve_grad_i64_dxil.h"
+#include "scale_copy_f32_dxil.h"
 #include "texture_bwd_dxil.h"
 #include "texture_fwd_dxil.h"
 #include "tri_normals_bwd_dxil.h"
@@ -107,6 +108,21 @@ namespace
     info.is_software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
   }
 
+  if (!info.is_software)
+  {
+    LARGE_INTEGER umd_version{};
+    if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd_version)) &&
+        umd_version.QuadPart != 0)
+    {
+      const uint64_t q = static_cast<uint64_t>(umd_version.QuadPart);
+      info.driver_version = std::array<uint16_t, 4>{
+          static_cast<uint16_t>((q >> 48) & 0xFFFFULL),
+          static_cast<uint16_t>((q >> 32) & 0xFFFFULL),
+          static_cast<uint16_t>((q >> 16) & 0xFFFFULL),
+          static_cast<uint16_t>(q & 0xFFFFULL)};
+    }
+  }
+
   ComPtr<ID3D12Device> dev;
   if (SUCCEEDED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev))))
   {
@@ -135,6 +151,7 @@ namespace
 
   out_info = inspect_adapter(warp_adapter.Get(), adapter_index, &out_device);
   out_info.is_software = true;
+  out_info.driver_version.reset();
   if (!out_device)
   {
     // Re-run explicit device creation to capture exact error details
@@ -576,6 +593,7 @@ Result<Context> Context::create(const ContextOptions &opts)
       {ShaderId::ElasticLbvhMoments, g_elastic_lbvh_moments_dxil, sizeof(g_elastic_lbvh_moments_dxil), "elastic_lbvh_moments"},
       {ShaderId::ElasticEvalBh, g_elastic_eval_bh_dxil, sizeof(g_elastic_eval_bh_dxil), "elastic_eval_bh"},
       {ShaderId::ElasticEvalFmm, g_elastic_eval_fmm_dxil, sizeof(g_elastic_eval_fmm_dxil), "elastic_eval_fmm"},
+      {ShaderId::ScaleCopyF32, g_scale_copy_f32_dxil, sizeof(g_scale_copy_f32_dxil), "scale_copy_f32"},
   }};
 
   for (const auto &s : shaders)

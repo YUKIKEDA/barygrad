@@ -7,8 +7,10 @@
 
 #include "barygrad/types.hpp"
 
+#include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -37,6 +39,8 @@ namespace barygrad::d3d12
         uint64_t shared_system_memory_bytes = 0;
         bool is_software = false;
         bool supports_shader_model_6_6 = false;
+        /// @brief UMD ドライバーバージョン（`a.b.c.d`）。WARP 等のソフトウェアアダプタや取得不可時は `std::nullopt`。
+        std::optional<std::array<uint16_t, 4>> driver_version{};
     };
 
     /// @brief GPU アダプタの選択ポリシー。

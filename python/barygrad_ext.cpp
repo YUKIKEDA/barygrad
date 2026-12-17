@@ -271,6 +271,16 @@ namespace
             return opt.pipeline_config();
         }
 
+        void set_update_substeps(uint32_t substeps)
+        {
+            unwrap_result(opt.set_update_substeps(substeps));
+        }
+
+        uint32_t update_substeps() const noexcept
+        {
+            return opt.update_substeps();
+        }
+
         void set_gpu_stage_callback(barygrad::d3d12::GpuStageSlot slot, nb::object fn)
         {
             if (fn.is_none())
@@ -1539,6 +1549,13 @@ NB_MODULE(_barygrad, m)
         .def_ro("shared_system_memory_bytes", &barygrad::d3d12::AdapterInfo::shared_system_memory_bytes)
         .def_ro("is_software", &barygrad::d3d12::AdapterInfo::is_software)
         .def_ro("supports_shader_model_6_6", &barygrad::d3d12::AdapterInfo::supports_shader_model_6_6)
+        .def_prop_ro("driver_version", [](const barygrad::d3d12::AdapterInfo &info) -> nb::object
+                     {
+                         if (!info.driver_version.has_value())
+                             return nb::none();
+                         const auto &v = *info.driver_version;
+                         return nb::make_tuple(v[0], v[1], v[2], v[3]);
+                     })
         .def("__repr__", [](const barygrad::d3d12::AdapterInfo &info)
              { return "AdapterInfo(index=" + std::to_string(info.index) + ", name='" + info.name + "', sm66=" + (info.supports_shader_model_6_6 ? "True" : "False") + ")"; });
 
@@ -1816,7 +1833,8 @@ NB_MODULE(_barygrad, m)
         .def_rw("elastic_filter", &barygrad::d3d12::OptimizerPipelineConfig::elastic_filter)
         .def_rw("optimizer_kind", &barygrad::d3d12::OptimizerPipelineConfig::optimizer_kind)
         .def_rw("adam", &barygrad::d3d12::OptimizerPipelineConfig::adam)
-        .def_rw("uniform_adam", &barygrad::d3d12::OptimizerPipelineConfig::uniform_adam);
+        .def_rw("uniform_adam", &barygrad::d3d12::OptimizerPipelineConfig::uniform_adam)
+        .def_rw("update_substeps", &barygrad::d3d12::OptimizerPipelineConfig::update_substeps);
 
     nb::enum_<barygrad::d3d12::GpuStageSlot>(d3d12, "GpuStageSlot")
         .value("POST_BACKWARD", barygrad::d3d12::GpuStageSlot::PostBackward)
@@ -1835,7 +1853,9 @@ NB_MODULE(_barygrad, m)
         .def_ro("resolution", &barygrad::d3d12::OptimizerGpuBuffers::resolution)
         .def_ro("attr_channels", &barygrad::d3d12::OptimizerGpuBuffers::attr_channels)
         .def_ro("num_vertices", &barygrad::d3d12::OptimizerGpuBuffers::num_vertices)
-        .def_ro("num_triangles", &barygrad::d3d12::OptimizerGpuBuffers::num_triangles);
+        .def_ro("num_triangles", &barygrad::d3d12::OptimizerGpuBuffers::num_triangles)
+        .def_ro("substep", &barygrad::d3d12::OptimizerGpuBuffers::substep)
+        .def_ro("num_substeps", &barygrad::d3d12::OptimizerGpuBuffers::num_substeps);
 
     nb::class_<PyD3D12Optimizer>(d3d12, "Optimizer")
         .def("__init__", [](PyD3D12Optimizer *self, barygrad::d3d12::Context &ctx, const ResolutionArg &res_arg, int attr_channels)
@@ -1844,6 +1864,8 @@ NB_MODULE(_barygrad, m)
              "ctx"_a, "resolution"_a, "attr_channels"_a = 3)
         .def("set_pipeline_config", &PyD3D12Optimizer::set_pipeline_config, "config"_a)
         .def("pipeline_config", &PyD3D12Optimizer::pipeline_config)
+        .def("set_update_substeps", &PyD3D12Optimizer::set_update_substeps, "substeps"_a)
+        .def("update_substeps", &PyD3D12Optimizer::update_substeps)
         .def("set_gpu_stage_callback", &PyD3D12Optimizer::set_gpu_stage_callback, "slot"_a, "callback"_a = nb::none())
         .def("clear_gpu_stage_callback", &PyD3D12Optimizer::clear_gpu_stage_callback, "slot"_a)
         .def("clear_all_gpu_stage_callbacks", &PyD3D12Optimizer::clear_all_gpu_stage_callbacks)

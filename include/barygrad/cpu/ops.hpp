@@ -316,7 +316,8 @@ namespace barygrad::cpu
         std::span<const float> target_image{};
         /// @brief ジオメトリバッファ（深度項、`foreground_only`、またはシルエット自動抽出時に使用）。
         const GeometryBuffer *geom = nullptr;
-        /// @brief 教師深度マップ（`H * W`）。深度項が無効な場合は空可。
+        /// @brief 教師深度マップ（`H * W`、`RasterizeOptions::depth_mapping` 適用後の値、`ZeroToOne` なら `[0, 1]`）。
+        /// 背景画素は `RasterizeOptions::effective_background_depth()` と同じ値にする。深度項が無効な場合は空可。
         std::span<const float> target_depth{};
         /// @brief 予測シルエットマップ（`H * W`）。空かつシルエット項が有効な場合は `geom` から `0/1` 抽出する。
         std::span<const float> pred_silhouette{};

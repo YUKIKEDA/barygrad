@@ -468,6 +468,8 @@ namespace barygrad::d3d12
         const RasterizeOptions &opts = {});
 
     /// @brief GPU 常駐バッファで RGB + 深度 MSE 損失および勾配を計算する。
+    /// @param[in] target_depth `RasterizeOptions::depth_mapping` 適用後の教師深度マップ（`ZeroToOne` なら `[0, 1]`、
+    /// 背景画素は `RasterizeOptions::effective_background_depth()` と同値にする）。
     [[nodiscard]] Result<void> loss_mse_gpu(
         Context &ctx,
         Resolution res,
@@ -730,6 +732,8 @@ namespace barygrad::d3d12
         const DeviceBuffer *pred_image = nullptr;
         const DeviceBuffer *target_image = nullptr;
         const DeviceBuffer *geom = nullptr;
+        /// @brief 教師深度マップ（`RasterizeOptions::depth_mapping` 適用後の値、`ZeroToOne` なら `[0, 1]`、
+        /// 背景画素は `RasterizeOptions::effective_background_depth()` と同値）。
         const DeviceBuffer *target_depth = nullptr;
         const DeviceBuffer *pred_silhouette = nullptr;
         const DeviceBuffer *target_silhouette = nullptr;

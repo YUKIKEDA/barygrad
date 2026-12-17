@@ -112,6 +112,7 @@ enum class ShaderId : std::size_t
   ElasticLbvhMoments,
   ElasticEvalBh,
   ElasticEvalFmm,
+  ScaleCopyF32,
   Count
 };
 
@@ -1345,6 +1346,14 @@ struct alignas(16) ProjectClipVertsCb
   uint32_t pad[3];
 };
 static_assert(sizeof(ProjectClipVertsCb) == 80);
+
+struct alignas(16) ScaleCopyF32Cb
+{
+  uint32_t count;
+  float scale;
+  uint32_t pad[2];
+};
+static_assert(sizeof(ScaleCopyF32Cb) == 16);
 
 struct alignas(16) InterpRastBwdCb
 {
