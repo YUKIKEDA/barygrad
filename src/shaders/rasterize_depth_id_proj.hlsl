@@ -12,10 +12,13 @@ cbuffer Constants : register(b0)
   float edge_epsilon;
   float min_depth;
   float max_depth;
+  uint raster_flags;
+  uint3 _pad;
 };
 
 StructuredBuffer<ProjectedVertex> proj_verts : register(t0);
 StructuredBuffer<uint> indices : register(t1);
+StructuredBuffer<uint64_t> prev_depth_id_buf : register(t4);
 RWStructuredBuffer<uint64_t> depth_id_buf : register(u0);
 
 static const uint kGridStride1D = 65535u * 256u;
@@ -23,6 +26,7 @@ static const uint kGridStride1D = 65535u * 256u;
 [numthreads(256, 1, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
 {
+  bool peel_prev = (raster_flags & kRasterFlagPeelPrevKey) != 0u;
   for (uint tri = dtid.x; tri < num_triangles; tri = (kGridStride1D <= num_triangles - tri) ? (tri + kGridStride1D) : num_triangles)
   {
     uint i0 = indices[3 * tri + 0];
@@ -96,6 +100,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
         uint pix = row + (uint)pi;
         uint64_t key = ((uint64_t)float_to_ordered_uint(depth) << 32) | tri_low;
+        if (peel_prev)
+        {
+          uint64_t prev_key = prev_depth_id_buf[pix];
+          if ((key <= prev_key) || (tri_low == (prev_key & 0xFFFFFFFFull)))
+            continue;
+        }
         if (key < depth_id_buf[pix])
         {
           InterlockedMin(depth_id_buf[pix], key);

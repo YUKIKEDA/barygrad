@@ -368,6 +368,17 @@ namespace barygrad
         }
     };
 
+    /// @brief 多層ラスタライズ（Depth Peeling）向けに共有エッジ重複やカリングを防ぐ推奨設定を返す。
+    /// @details `CullMode::None`・`edge_epsilon = 0.0f`・`FillRule::TopLeft` を設定する。
+    [[nodiscard]] constexpr RasterizeOptions make_peel_rasterize_options() noexcept
+    {
+        RasterizeOptions opts{};
+        opts.cull_mode = CullMode::None;
+        opts.edge_epsilon = 0.0f;
+        opts.fill_rule = FillRule::TopLeft;
+        return opts;
+    }
+
     /// @brief テクスチャサンプリング処理の動作を制御するオプション構造体。
     struct TextureOptions
     {

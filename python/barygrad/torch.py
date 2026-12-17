@@ -29,6 +29,7 @@ from . import (
     Resolution,
     TextureOptions,
     Viewport,
+    make_peel_rasterize_options,
 )
 from . import cpu as _cpu
 
@@ -411,6 +412,195 @@ def rasterize(
     return geom, depth
 
 
+class _RasterizeLayersDepthFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx_autograd: Any,
+        positions: torch.Tensor,
+        indices_np: np.ndarray,
+        mvp_np: np.ndarray,
+        layers: list[GeometryBuffer],
+        viewports: list[Viewport] | None,
+        d3d12_ctx: Any,
+    ) -> torch.Tensor:
+        ctx_autograd.pos_np = _to_f32_np(positions)
+        ctx_autograd.indices_np = indices_np
+        ctx_autograd.mvp_np = mvp_np
+        ctx_autograd.layers = layers
+        ctx_autograd.viewports = viewports
+        ctx_autograd.d3d12_ctx = d3d12_ctx
+        ctx_autograd.pos_ref = positions
+        if len(layers) == 0:
+            raise ValueError("layers must be non-empty")
+        stacked = np.stack([g.depth() for g in layers], axis=0)
+        return _from_np(stacked, positions)
+
+    @staticmethod
+    def backward(ctx_autograd: Any, grad_depths: torch.Tensor):
+        if grad_depths is None or not ctx_autograd.needs_input_grad[0]:
+            return None, None, None, None, None, None
+        g_depths_np = _to_f32_np(grad_depths)
+        g_pos_sum = np.zeros_like(ctx_autograd.pos_np, dtype=np.float32)
+        for k, geom in enumerate(ctx_autograd.layers):
+            tri = geom.tri_id()
+            if not np.any(tri):
+                continue
+            g_k = np.ascontiguousarray(g_depths_np[k])
+            if ctx_autograd.d3d12_ctx is not None:
+                g_pos_sum += _d3d12.rasterize_backward(
+                    ctx_autograd.d3d12_ctx,
+                    ctx_autograd.pos_np,
+                    ctx_autograd.indices_np,
+                    ctx_autograd.mvp_np,
+                    geom,
+                    dL_d_depth=g_k,
+                    viewports=ctx_autograd.viewports,
+                )
+            else:
+                g_pos_sum += _cpu.rasterize_backward(
+                    ctx_autograd.pos_np,
+                    ctx_autograd.indices_np,
+                    ctx_autograd.mvp_np,
+                    geom,
+                    dL_d_depth=g_k,
+                    viewports=ctx_autograd.viewports,
+                )
+        return _from_np(g_pos_sum, ctx_autograd.pos_ref), None, None, None, None, None
+
+
+def rasterize_layers(
+    positions: torch.Tensor,
+    indices: torch.Tensor | np.ndarray,
+    mvp: torch.Tensor | np.ndarray,
+    resolution: tuple[int, int] | Resolution,
+    num_layers: int,
+    opts: RasterizeOptions | None = None,
+    *,
+    viewports: Sequence[Viewport] | None = None,
+    ctx: Any = None,
+) -> tuple[list[GeometryBuffer], torch.Tensor]:
+    """Deterministically peel ``num_layers`` front-to-back geometry layers and return ``(layers, depths)`` with shape ``(K, H, W)``."""
+    pos_np = _to_f32_np(positions)
+    idx_np = _to_u32_np(indices) if isinstance(indices, torch.Tensor) else np.ascontiguousarray(indices, dtype=np.uint32)
+    mvp_np = _to_f32_np(mvp) if isinstance(mvp, torch.Tensor) else np.ascontiguousarray(mvp, dtype=np.float32)
+    r_opts = opts if opts is not None else make_peel_rasterize_options()
+    vp_list = list(viewports) if viewports is not None else None
+    k_int = int(num_layers)
+    if ctx is not None:
+        layers = _d3d12.rasterize_layers(ctx, pos_np, idx_np, mvp_np, resolution, k_int, r_opts, viewports=vp_list)
+    else:
+        layers = _cpu.rasterize_layers(pos_np, idx_np, mvp_np, resolution, k_int, r_opts, viewports=vp_list)
+    depths = _RasterizeLayersDepthFn.apply(positions, idx_np, mvp_np, layers, vp_list, ctx)
+    return layers, depths
+
+
+class DepthPeeler:
+    """Context manager for incremental front-to-back depth peeling in PyTorch."""
+
+    def __init__(
+        self,
+        positions: torch.Tensor,
+        indices: torch.Tensor | np.ndarray,
+        mvp: torch.Tensor | np.ndarray,
+        resolution: tuple[int, int] | Resolution,
+        opts: RasterizeOptions | None = None,
+        *,
+        viewports: Sequence[Viewport] | None = None,
+        ctx: Any = None,
+    ) -> None:
+        self._positions = positions
+        self._pos_np = _to_f32_np(positions)
+        self._idx_np = (
+            _to_u32_np(indices) if isinstance(indices, torch.Tensor) else np.ascontiguousarray(indices, dtype=np.uint32)
+        )
+        self._mvp_np = _to_f32_np(mvp) if isinstance(mvp, torch.Tensor) else np.ascontiguousarray(mvp, dtype=np.float32)
+        self._resolution = resolution
+        self._res_obj = (
+            resolution if isinstance(resolution, Resolution) else Resolution(int(resolution[0]), int(resolution[1]))
+        )
+        self._opts = opts if opts is not None else make_peel_rasterize_options()
+        self._viewports = list(viewports) if viewports is not None else None
+        self._ctx = ctx
+        self._entered = False
+        self._layer_idx = 0
+        self._cpu_peeler = None
+        self._d3d_pos = None
+        self._d3d_idx = None
+        self._d3d_gmesh = None
+        self._d3d_geom = None
+        self._d3d_ping = None
+
+    def __enter__(self) -> DepthPeeler:
+        if self._entered:
+            raise RuntimeError("DepthPeeler cannot be re-entered")
+        if self._ctx is not None:
+            if _d3d12 is None:
+                raise RuntimeError("Direct3D 12 backend is not available")
+            n_pix = max(1, int(self._res_obj.num_pixels()))
+            nv = int(self._pos_np.shape[0])
+            nt = int(self._idx_np.shape[0]) if self._idx_np.ndim == 2 else int(self._idx_np.size // 3)
+            self._d3d_pos = _d3d12.DeviceBuffer.from_f32(self._ctx, self._pos_np.reshape(-1))
+            self._d3d_idx = _d3d12.DeviceBuffer.from_u32(self._ctx, self._idx_np.reshape(-1))
+            self._d3d_gmesh = _d3d12.GpuMeshView(self._d3d_pos, self._d3d_idx, nv, nt)
+            self._d3d_geom = _d3d12.DeviceBuffer.create(self._ctx, n_pix * 16)
+            self._d3d_ping = [
+                _d3d12.DeviceBuffer.create(self._ctx, n_pix * 8),
+                _d3d12.DeviceBuffer.create(self._ctx, n_pix * 8),
+            ]
+        else:
+            self._cpu_peeler = _cpu.DepthPeeler.create(
+                self._pos_np,
+                self._idx_np,
+                self._mvp_np,
+                self._resolution,
+                self._opts,
+                viewports=self._viewports,
+            )
+        self._layer_idx = 0
+        self._entered = True
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._entered = False
+        self._cpu_peeler = None
+        self._d3d_gmesh = None
+        self._d3d_pos = None
+        self._d3d_idx = None
+        self._d3d_geom = None
+        self._d3d_ping = None
+
+    def rasterize_next_layer(self) -> tuple[GeometryBuffer, torch.Tensor]:
+        if not self._entered:
+            raise RuntimeError("DepthPeeler.rasterize_next_layer() must be called inside a `with` block")
+        if self._ctx is not None:
+            cur_di = self._d3d_ping[self._layer_idx & 1]
+            prev_di = self._d3d_ping[(self._layer_idx - 1) & 1] if self._layer_idx > 0 else None
+            _d3d12.rasterize_peel_layer_gpu(
+                self._ctx,
+                self._d3d_gmesh,
+                self._mvp_np,
+                self._resolution,
+                self._d3d_geom,
+                cur_di,
+                prev_depth_id=prev_di,
+                opts=self._opts,
+                viewports=self._viewports,
+            )
+            geom = self._d3d_geom.download_geometry(
+                self._ctx,
+                self._resolution,
+                opts=self._opts,
+                viewports=self._viewports,
+            )
+        else:
+            geom = self._cpu_peeler.next_layer()
+        self._layer_idx += 1
+        depth = _RasterizeDepthFn.apply(
+            self._positions, self._idx_np, self._mvp_np, geom, self._viewports, self._ctx
+        )
+        return geom, depth
+
+
 def interpolate(
     positions: torch.Tensor,
     indices: torch.Tensor | np.ndarray,
@@ -790,6 +980,7 @@ def elastic_grad_filter(
 
 
 __all__ = [
+    "DepthPeeler",
     "adaptive_vertex_radii",
     "antialias",
     "elastic_filter",
@@ -797,8 +988,10 @@ __all__ = [
     "graph_laplacian",
     "interpolate",
     "laplacian_loss",
+    "make_peel_rasterize_options",
     "normal_loss",
     "rasterize",
+    "rasterize_layers",
     "silhouette",
     "texture",
     "tri_normals",

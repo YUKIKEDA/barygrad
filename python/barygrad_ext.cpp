@@ -956,6 +956,8 @@ NB_MODULE(_barygrad, m)
              },
              "params"_a, "grads"_a);
 
+    m.def("make_peel_rasterize_options", &barygrad::make_peel_rasterize_options);
+
     m.def("identity_mat4", []()
           {
               const auto id = barygrad::identity_mat4();
@@ -981,6 +983,49 @@ NB_MODULE(_barygrad, m)
                 return out;
             },
             "positions"_a, "indices"_a, "mvp"_a, "resolution"_a, "opts"_a = barygrad::RasterizeOptions{}, "viewports"_a = nb::none());
+
+    cpu.def("rasterize_layers", [](const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, std::size_t num_layers, const barygrad::RasterizeOptions &opts, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
+            {
+                const auto mesh = to_mesh_view(positions, indices);
+                bool is_single = false;
+                const auto mvps = parse_mvps(mvp_arr, is_single);
+                const auto res = to_resolution(res_arg);
+                const auto vps = resolve_viewports(mvps, is_single, viewports_opt, res);
+                std::vector<barygrad::GeometryBuffer> layers(num_layers);
+                {
+                    nb::gil_scoped_release release;
+                    unwrap_result(barygrad::cpu::rasterize_layers(mesh, mvps, vps, res, num_layers, layers, opts));
+                }
+                return layers;
+            },
+            "positions"_a, "indices"_a, "mvp"_a, "resolution"_a, "num_layers"_a,
+            "opts"_a = barygrad::make_peel_rasterize_options(), "viewports"_a = nb::none());
+
+    nb::class_<barygrad::cpu::DepthPeeler>(cpu, "DepthPeeler")
+        .def_static("create", [](const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::RasterizeOptions &opts, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
+                    {
+                        const auto mesh = to_mesh_view(positions, indices);
+                        bool is_single = false;
+                        const auto mvps = parse_mvps(mvp_arr, is_single);
+                        const auto res = to_resolution(res_arg);
+                        const auto vps = resolve_viewports(mvps, is_single, viewports_opt, res);
+                        nb::gil_scoped_release release;
+                        return unwrap_result(barygrad::cpu::DepthPeeler::create(mesh, mvps, vps, res, opts));
+                    },
+                    "positions"_a, "indices"_a, "mvp"_a, "resolution"_a,
+                    "opts"_a = barygrad::make_peel_rasterize_options(), "viewports"_a = nb::none())
+        .def("valid", &barygrad::cpu::DepthPeeler::valid)
+        .def_prop_ro("resolution", &barygrad::cpu::DepthPeeler::resolution)
+        .def_prop_ro("layer_index", &barygrad::cpu::DepthPeeler::layer_index)
+        .def("next_layer", [](barygrad::cpu::DepthPeeler &self)
+             {
+                 barygrad::GeometryBuffer g;
+                 {
+                     nb::gil_scoped_release release;
+                     unwrap_result(self.next_layer(g));
+                 }
+                 return g;
+             });
 
     cpu.def("interpolate", [](const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const barygrad::GeometryBuffer &geom, const FloatArrayC &vtx_attr, float background_value, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
             {
@@ -1700,7 +1745,25 @@ NB_MODULE(_barygrad, m)
              },
              "ctx"_a, "value"_a)
         .def_prop_ro("size_bytes", &barygrad::d3d12::DeviceBuffer::size_bytes)
-        .def("valid", &barygrad::d3d12::DeviceBuffer::valid);
+        .def("valid", &barygrad::d3d12::DeviceBuffer::valid)
+        .def("download_geometry", [](const barygrad::d3d12::DeviceBuffer &self, barygrad::d3d12::Context &ctx, const ResolutionArg &res_arg, const barygrad::RasterizeOptions &opts, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
+             {
+                 const auto res = to_resolution(res_arg);
+                 const std::size_t expected_bytes = res.num_pixels() * sizeof(barygrad::GeometryPixel);
+                 if (self.size_bytes() < expected_bytes)
+                     throw nb::value_error("DeviceBuffer size_bytes too small for GeometryBuffer");
+                 barygrad::GeometryBuffer g;
+                 g.resize(res, opts.effective_background_depth());
+                 g.options = opts;
+                 if (viewports_opt.has_value())
+                     g.viewports = *viewports_opt;
+                 {
+                     nb::gil_scoped_release release;
+                     unwrap_result(self.download_bytes(ctx, std::as_writable_bytes(std::span<barygrad::GeometryPixel>(g.pixels))));
+                 }
+                 return g;
+             },
+             "ctx"_a, "resolution"_a, "opts"_a = barygrad::RasterizeOptions{}, "viewports"_a = nb::none());
 
     nb::class_<PyGpuMeshView>(d3d12, "GpuMeshView")
         .def("__init__", [](PyGpuMeshView *self, const nb::object &positions_obj, const nb::object &indices_obj, std::size_t num_vertices, std::size_t num_triangles)
@@ -1937,6 +2000,23 @@ NB_MODULE(_barygrad, m)
               "ctx"_a, "positions"_a, "indices"_a, "mvp"_a, "resolution"_a,
               "opts"_a = barygrad::RasterizeOptions{}, "viewports"_a = nb::none());
 
+    d3d12.def("rasterize_layers", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, std::size_t num_layers, const barygrad::RasterizeOptions &opts, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
+              {
+                  const auto mesh = to_mesh_view(positions, indices);
+                  bool is_single = false;
+                  const auto mvps = parse_mvps(mvp_arr, is_single);
+                  const auto res = to_resolution(res_arg);
+                  const auto vps = resolve_viewports(mvps, is_single, viewports_opt, res);
+                  std::vector<barygrad::GeometryBuffer> layers(num_layers);
+                  {
+                      nb::gil_scoped_release release;
+                      unwrap_result(barygrad::d3d12::rasterize_layers(ctx, mesh, mvps, vps, res, num_layers, layers, opts));
+                  }
+                  return layers;
+              },
+              "ctx"_a, "positions"_a, "indices"_a, "mvp"_a, "resolution"_a, "num_layers"_a,
+              "opts"_a = barygrad::make_peel_rasterize_options(), "viewports"_a = nb::none());
+
     d3d12.def("interpolate", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const barygrad::GeometryBuffer &geom, const FloatArrayC &vtx_attr, float background_value, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
               {
                   const auto mesh = to_mesh_view(positions, indices);
@@ -2149,6 +2229,23 @@ NB_MODULE(_barygrad, m)
               "ctx"_a, "positions"_a, "indices"_a, "mvp"_a, "resolution"_a,
               "opts"_a = barygrad::RasterizeOptions{}, "viewports"_a = nb::none());
 
+    d3d12.def("rasterize_layers", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, std::size_t num_layers, const barygrad::RasterizeOptions &opts, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
+              {
+                  const auto mesh = to_mesh_view(positions, indices);
+                  bool is_single = false;
+                  const auto mvps = parse_mvps(mvp_arr, is_single);
+                  const auto res = to_resolution(res_arg);
+                  const auto vps = resolve_viewports(mvps, is_single, viewports_opt, res);
+                  std::vector<barygrad::GeometryBuffer> layers(num_layers);
+                  {
+                      nb::gil_scoped_release release;
+                      unwrap_result(barygrad::d3d12::rasterize_layers(ctx, mesh, mvps, vps, res, num_layers, layers, opts));
+                  }
+                  return layers;
+              },
+              "ctx"_a, "positions"_a, "indices"_a, "mvp"_a, "resolution"_a, "num_layers"_a,
+              "opts"_a = barygrad::make_peel_rasterize_options(), "viewports"_a = nb::none());
+
     d3d12.def("pix2depth", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::RasterizeOptions &opts, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
               {
                   const auto mesh = to_mesh_view(positions, indices);
@@ -2165,6 +2262,23 @@ NB_MODULE(_barygrad, m)
               },
               "ctx"_a, "positions"_a, "indices"_a, "mvp"_a, "resolution"_a,
               "opts"_a = barygrad::RasterizeOptions{}, "viewports"_a = nb::none());
+
+    d3d12.def("rasterize_layers", [](barygrad::d3d12::Context &ctx, const FloatArrayC &positions, const Uint32ArrayC &indices, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, std::size_t num_layers, const barygrad::RasterizeOptions &opts, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
+              {
+                  const auto mesh = to_mesh_view(positions, indices);
+                  bool is_single = false;
+                  const auto mvps = parse_mvps(mvp_arr, is_single);
+                  const auto res = to_resolution(res_arg);
+                  const auto vps = resolve_viewports(mvps, is_single, viewports_opt, res);
+                  std::vector<barygrad::GeometryBuffer> layers(num_layers);
+                  {
+                      nb::gil_scoped_release release;
+                      unwrap_result(barygrad::d3d12::rasterize_layers(ctx, mesh, mvps, vps, res, num_layers, layers, opts));
+                  }
+                  return layers;
+              },
+              "ctx"_a, "positions"_a, "indices"_a, "mvp"_a, "resolution"_a, "num_layers"_a,
+              "opts"_a = barygrad::make_peel_rasterize_options(), "viewports"_a = nb::none());
 
     d3d12.def("extract_silhouette", [](const barygrad::GeometryBuffer &geom, float foreground_value, float background_value)
               {
@@ -2190,7 +2304,7 @@ NB_MODULE(_barygrad, m)
               "ctx"_a, "mesh"_a, "mvp"_a, "resolution"_a, "out_geom"_a,
               "scratch_depth_id"_a = nb::none(), "opts"_a = barygrad::RasterizeOptions{}, "viewports"_a = nb::none());
 
-    d3d12.def("rasterize_depth_id_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, barygrad::d3d12::DeviceBuffer &out_depth_id, const barygrad::RasterizeOptions &opts, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
+    d3d12.def("rasterize_depth_id_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, barygrad::d3d12::DeviceBuffer &out_depth_id, const barygrad::RasterizeOptions &opts, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt, const barygrad::d3d12::DeviceBuffer *prev_depth_id)
               {
                   const auto m = mesh.to_cpp();
                   bool is_single = false;
@@ -2198,10 +2312,60 @@ NB_MODULE(_barygrad, m)
                   const auto res = to_resolution(res_arg);
                   const auto vps = resolve_viewports(mvps, is_single, viewports_opt, res);
                   nb::gil_scoped_release release;
-                  unwrap_result(barygrad::d3d12::rasterize_depth_id_gpu(ctx, m, mvps, vps, res, out_depth_id, opts));
+                  unwrap_result(barygrad::d3d12::rasterize_depth_id_gpu(ctx, m, mvps, vps, res, out_depth_id, opts, prev_depth_id));
               },
               "ctx"_a, "mesh"_a, "mvp"_a, "resolution"_a, "out_depth_id"_a,
-              "opts"_a = barygrad::RasterizeOptions{}, "viewports"_a = nb::none());
+              "opts"_a = barygrad::RasterizeOptions{}, "viewports"_a = nb::none(), "prev_depth_id"_a = nb::none());
+
+    d3d12.def("rasterize_peel_layer_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, barygrad::d3d12::DeviceBuffer &out_geom, barygrad::d3d12::DeviceBuffer &out_depth_id, const barygrad::d3d12::DeviceBuffer *prev_depth_id, const barygrad::RasterizeOptions &opts, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
+              {
+                  const auto m = mesh.to_cpp();
+                  bool is_single = false;
+                  const auto mvps = parse_mvps(mvp_arr, is_single);
+                  const auto res = to_resolution(res_arg);
+                  const auto vps = resolve_viewports(mvps, is_single, viewports_opt, res);
+                  nb::gil_scoped_release release;
+                  unwrap_result(barygrad::d3d12::rasterize_peel_layer_gpu(ctx, m, mvps, vps, res, out_geom, out_depth_id, prev_depth_id, opts));
+              },
+              "ctx"_a, "mesh"_a, "mvp"_a, "resolution"_a, "out_geom"_a, "out_depth_id"_a,
+              "prev_depth_id"_a = nb::none(), "opts"_a = barygrad::make_peel_rasterize_options(), "viewports"_a = nb::none());
+
+    d3d12.def("rasterize_layers_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, nb::sequence out_layers_seq, const barygrad::RasterizeOptions &opts, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
+              {
+                  const auto m = mesh.to_cpp();
+                  bool is_single = false;
+                  const auto mvps = parse_mvps(mvp_arr, is_single);
+                  const auto res = to_resolution(res_arg);
+                  const auto vps = resolve_viewports(mvps, is_single, viewports_opt, res);
+                  std::vector<barygrad::d3d12::DeviceBuffer *> ptrs;
+                  for (nb::handle item : out_layers_seq)
+                      ptrs.push_back(&nb::cast<barygrad::d3d12::DeviceBuffer &>(item));
+                  const std::size_t num_layers = ptrs.size();
+                  if (num_layers == 0)
+                      throw nb::value_error("out_layers must contain at least one DeviceBuffer");
+                  std::vector<barygrad::d3d12::DeviceBuffer> temp_layers;
+                  temp_layers.reserve(num_layers);
+                  for (auto *p : ptrs)
+                      temp_layers.push_back(std::move(*p));
+                  auto restore = [&]() noexcept
+                  {
+                      for (std::size_t k = 0; k < num_layers; ++k)
+                          *ptrs[k] = std::move(temp_layers[k]);
+                  };
+                  try
+                  {
+                      nb::gil_scoped_release release;
+                      unwrap_result(barygrad::d3d12::rasterize_layers_gpu(ctx, m, mvps, vps, res, num_layers, temp_layers, opts));
+                  }
+                  catch (...)
+                  {
+                      restore();
+                      throw;
+                  }
+                  restore();
+              },
+              "ctx"_a, "mesh"_a, "mvp"_a, "resolution"_a, "out_layers"_a,
+              "opts"_a = barygrad::make_peel_rasterize_options(), "viewports"_a = nb::none());
 
     d3d12.def("interpolate_gpu", [](barygrad::d3d12::Context &ctx, const PyGpuMeshView &mesh, const FloatArrayC &mvp_arr, const ResolutionArg &res_arg, const barygrad::d3d12::DeviceBuffer &geom, const barygrad::d3d12::DeviceBuffer &vtx_attr, int num_channels, barygrad::d3d12::DeviceBuffer &out_image, float background_value, const barygrad::RasterizeOptions &opts, const std::optional<std::vector<barygrad::Viewport>> &viewports_opt)
               {

@@ -926,3 +926,82 @@ def test_issue30_substeps_driver_version_and_zero_to_one_depth():
     assert abs(opt_d.run(1, 0.0)) < 1e-6
 
 
+def test_depth_peeling_and_torch_depth_peeler():
+    peel_opts = bg.make_peel_rasterize_options()
+    assert peel_opts.fill_rule == bg.FillRule.TOP_LEFT
+    assert peel_opts.edge_epsilon == 0.0
+    assert peel_opts.cull_mode == bg.CullMode.NONE
+
+    pos = np.array(
+        [
+            [-0.75, -0.75, -0.3],
+            [0.75, -0.75, -0.3],
+            [0.75, 0.75, -0.3],
+            [-0.75, 0.75, -0.3],
+            [-0.35, -0.35, 0.25],
+            [0.40, -0.30, 0.20],
+            [0.0, 0.45, 0.30],
+        ],
+        dtype=np.float32,
+    )
+    idx = np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6]], dtype=np.uint32)
+    mvp = bg.identity_mat4()
+    res = (32, 32)
+
+    layers = bg.cpu.rasterize_layers(pos, idx, mvp, res, 3, opts=peel_opts)
+    assert len(layers) == 3
+    assert np.all(layers[0].tri_id() <= 2)
+    assert np.any(layers[1].tri_id() == 3)
+    assert not np.any(layers[2].tri_id() != 0)
+
+    peeler_cpu = bg.cpu.DepthPeeler.create(pos, idx, mvp, res, opts=peel_opts)
+    for k in range(3):
+        gk = peeler_cpu.next_layer()
+        np.testing.assert_array_equal(gk.tri_id(), layers[k].tri_id())
+        np.testing.assert_array_equal(gk.depth(), layers[k].depth())
+
+    if bg.HAS_D3D12:
+        ctx = bg.d3d12.Context()
+        gpu_layers = bg.d3d12.rasterize_layers(ctx, pos, idx, mvp, res, 3, opts=peel_opts)
+        for k in range(3):
+            np.testing.assert_array_equal(gpu_layers[k].tri_id(), layers[k].tri_id())
+            np.testing.assert_allclose(gpu_layers[k].depth(), layers[k].depth(), atol=1e-5)
+
+        d_pos = bg.d3d12.DeviceBuffer.from_numpy(ctx, pos)
+        d_idx = bg.d3d12.DeviceBuffer.from_numpy(ctx, idx)
+        gm = bg.d3d12.GpuMeshView(d_pos, d_idx, pos.shape[0], idx.shape[0])
+        out_bufs = [bg.d3d12.DeviceBuffer.create(ctx, 32 * 32 * 16) for _ in range(2)]
+        bg.d3d12.rasterize_layers_gpu(ctx, gm, mvp, res, out_bufs, opts=peel_opts)
+        np.testing.assert_array_equal(out_bufs[1].download_geometry(ctx, res, opts=peel_opts).tri_id(), layers[1].tri_id())
+
+    try:
+        import torch
+        import barygrad.torch as bgt
+    except ImportError:
+        return
+
+    def run_torch(d_ctx):
+        t_pos = torch.tensor(pos, requires_grad=True)
+        l_list, depths = bgt.rasterize_layers(t_pos, idx, mvp, res, 2, opts=peel_opts, ctx=d_ctx)
+        assert depths.shape == (2, 32, 32)
+        with pytest.raises(RuntimeError):
+            bgt.DepthPeeler(t_pos, idx, mvp, res, opts=peel_opts, ctx=d_ctx).rasterize_next_layer()
+        with bgt.DepthPeeler(t_pos, idx, mvp, res, opts=peel_opts, ctx=d_ctx) as peeler:
+            g0, d0 = peeler.rasterize_next_layer()
+            g1, d1 = peeler.rasterize_next_layer()
+            np.testing.assert_array_equal(g0.tri_id(), l_list[0].tri_id())
+            np.testing.assert_array_equal(g1.tri_id(), l_list[1].tri_id())
+            assert torch.allclose(torch.stack([d0, d1], dim=0), depths)
+        tgt_pos_shift = pos.copy()
+        tgt_pos_shift[4:, 2] -= 0.08
+        _, tgt_depths = bgt.rasterize_layers(torch.tensor(tgt_pos_shift), idx, mvp, res, 2, opts=peel_opts, ctx=d_ctx)
+        loss = torch.nn.functional.mse_loss(depths, tgt_depths)
+        loss.backward()
+        assert t_pos.grad is not None and torch.any(t_pos.grad[4:] != 0)
+
+    run_torch(None)
+    if bg.HAS_D3D12:
+        run_torch(bg.d3d12.Context())
+
+
+

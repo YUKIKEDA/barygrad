@@ -33,6 +33,7 @@ static const uint kRasterFlagClipWMatrixSign = 1u << 6;
 static const uint kRasterFlagRayPlane = 1u << 7;
 static const uint kRasterFlagClipNearPlane = 1u << 8;
 static const uint kRasterFlagUseProjVerts = 1u << 9;
+static const uint kRasterFlagPeelPrevKey = 1u << 10;
 
 float bsel(bool cond, float t_val, float f_val)
 {

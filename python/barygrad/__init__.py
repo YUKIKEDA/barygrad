@@ -42,6 +42,7 @@ from ._barygrad import (
     YDirection,
     cpu,
     identity_mat4,
+    make_peel_rasterize_options,
 )
 
 __version__ = f"{VERSION_MAJOR}.{VERSION_MINOR}.{VERSION_PATCH}"
@@ -86,6 +87,7 @@ __all__ = [
     "__version__",
     "cpu",
     "identity_mat4",
+    "make_peel_rasterize_options",
 ]
 
 if HAS_D3D12:

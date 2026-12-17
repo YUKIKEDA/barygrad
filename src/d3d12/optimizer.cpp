@@ -43,8 +43,10 @@ struct alignas(16) RasterDepthFastCb
   float edge_epsilon;
   float min_depth;
   float max_depth;
+  uint32_t raster_flags;
+  uint32_t pad[3];
 };
-static_assert(sizeof(RasterDepthFastCb) == 96);
+static_assert(sizeof(RasterDepthFastCb) == 112);
 
 struct alignas(16) RasterGeomInterpFastCb
 {
@@ -851,6 +853,7 @@ struct Optimizer::Impl
       depth_cb.edge_epsilon = opts.edge_epsilon;
       depth_cb.min_depth = opts.min_depth;
       depth_cb.max_depth = opts.max_depth;
+      depth_cb.raster_flags = 0u;
 
       RasterGeomInterpFastCb geom_interp_cb{};
       geom_interp_cb.mvp = to_hlsl_mat4(mvp);
@@ -1595,6 +1598,7 @@ struct Optimizer::Impl
           cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_depth_fast.gpu_va());
           cmd->SetComputeRootShaderResourceView(kRootSrv0, d_proj.gpu_va());
           cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
+          cmd->SetComputeRootShaderResourceView(kRootSrv4, d_proj.gpu_va());
           cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_depth_id.gpu_va());
           cmd->Dispatch(dispatch_groups_1d(num_triangles), 1, 1);
           mark_ts();
@@ -1719,6 +1723,7 @@ struct Optimizer::Impl
               cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
               cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
               cmd->SetComputeRootShaderResourceView(kRootSrv2, gen_use_proj ? d_proj.gpu_va() : d_pos.gpu_va());
+              cmd->SetComputeRootShaderResourceView(kRootSrv4, d_pos.gpu_va());
               cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_depth_id.gpu_va());
               cmd->SetComputeRootUnorderedAccessView(kRootUav1, cimpl->large_tile_queue.gpu_va());
               cmd->SetComputeRootUnorderedAccessView(kRootUav2, cimpl->large_tile_args.gpu_va());
@@ -1733,6 +1738,7 @@ struct Optimizer::Impl
                 cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
                 cmd->SetComputeRootShaderResourceView(kRootSrv2, d_proj.gpu_va());
                 cmd->SetComputeRootShaderResourceView(kRootSrv3, cimpl->large_tile_queue.gpu_va());
+                cmd->SetComputeRootShaderResourceView(kRootSrv4, d_pos.gpu_va());
                 cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_depth_id.gpu_va());
                 cmd->ExecuteIndirect(
                     cimpl->indirect_dispatch_sig.Get(),
@@ -2375,6 +2381,7 @@ struct Optimizer::Impl
               cmd->SetComputeRootShaderResourceView(kRootSrv0, d_pos.gpu_va());
               cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
               cmd->SetComputeRootShaderResourceView(kRootSrv2, snap_use_proj ? d_proj.gpu_va() : d_pos.gpu_va());
+              cmd->SetComputeRootShaderResourceView(kRootSrv4, d_pos.gpu_va());
               cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_depth_id.gpu_va());
               cmd->SetComputeRootUnorderedAccessView(kRootUav1, cimpl->large_tile_queue.gpu_va());
               cmd->SetComputeRootUnorderedAccessView(kRootUav2, cimpl->large_tile_args.gpu_va());
@@ -2389,6 +2396,7 @@ struct Optimizer::Impl
                 cmd->SetComputeRootShaderResourceView(kRootSrv1, d_idx.gpu_va());
                 cmd->SetComputeRootShaderResourceView(kRootSrv2, d_proj.gpu_va());
                 cmd->SetComputeRootShaderResourceView(kRootSrv3, cimpl->large_tile_queue.gpu_va());
+                cmd->SetComputeRootShaderResourceView(kRootSrv4, d_pos.gpu_va());
                 cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_depth_id.gpu_va());
                 cmd->ExecuteIndirect(
                     cimpl->indirect_dispatch_sig.Get(),

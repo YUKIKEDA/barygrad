@@ -11,6 +11,7 @@ set(_test_sources
   test_elastic_filter.cpp
   test_elastic_filter_accelerated.cpp
   test_progress_and_gpu_pipeline.cpp
+  test_depth_peeling.cpp
 )
 
 if(BARYGRAD_ENABLE_D3D12)

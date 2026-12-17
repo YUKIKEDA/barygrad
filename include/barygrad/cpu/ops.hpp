@@ -9,6 +9,7 @@
 #include "barygrad/types.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <span>
 
 /// @brief CPU バックエンド演算を提供する名前空間。
@@ -41,6 +42,63 @@ namespace barygrad::cpu
         Resolution canvas_res,
         GeometryBuffer &out_geom,
         const RasterizeOptions &opts = {});
+
+    /// @brief 三角形メッシュを手前から奥へ決定論的に多層剥離（Depth Peeling）し、`num_layers` 層分のジオメトリバッファを出力する。
+    /// @details 64-bit 順序保存キー比較と同一 `tri_id` 除外により薄肉内壁やクリッピング分割辺の重複ヒットを防ぐ。
+    [[nodiscard]] Result<void> rasterize_layers(
+        const MeshView &mesh,
+        const Mat4 &mvp,
+        Resolution res,
+        std::size_t num_layers,
+        std::span<GeometryBuffer> out_layers,
+        const RasterizeOptions &opts = make_peel_rasterize_options());
+
+    /// @brief 複数カメラ行列とタイル状ビューポート矩形に対して多層ラスタライズ（Depth Peeling）を実行する。
+    [[nodiscard]] Result<void> rasterize_layers(
+        const MeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        Resolution canvas_res,
+        std::size_t num_layers,
+        std::span<GeometryBuffer> out_layers,
+        const RasterizeOptions &opts = make_peel_rasterize_options());
+
+    /// @brief Y バンド CSR と前層キーを保持し、1 層ずつ順次剥離（Depth Peeling）できる CPU セッション。
+    class DepthPeeler
+    {
+    public:
+        [[nodiscard]] static Result<DepthPeeler> create(
+            const MeshView &mesh,
+            const Mat4 &mvp,
+            Resolution res,
+            const RasterizeOptions &opts = make_peel_rasterize_options());
+
+        [[nodiscard]] static Result<DepthPeeler> create(
+            const MeshView &mesh,
+            std::span<const Mat4> mvps,
+            std::span<const Viewport> viewports,
+            Resolution canvas_res,
+            const RasterizeOptions &opts = make_peel_rasterize_options());
+
+        DepthPeeler() noexcept;
+        ~DepthPeeler();
+        DepthPeeler(DepthPeeler &&) noexcept;
+        DepthPeeler &operator=(DepthPeeler &&) noexcept;
+        DepthPeeler(const DepthPeeler &) = delete;
+        DepthPeeler &operator=(const DepthPeeler &) = delete;
+
+        [[nodiscard]] bool valid() const noexcept;
+        [[nodiscard]] Resolution resolution() const noexcept;
+        [[nodiscard]] std::size_t layer_index() const noexcept;
+
+        /// @brief 次の層（手前から奥へ）を 1 層ラスタライズして `out_geom` に書き込む。
+        [[nodiscard]] Result<void> next_layer(GeometryBuffer &out_geom);
+
+    private:
+        struct Impl;
+        explicit DepthPeeler(std::unique_ptr<Impl> impl) noexcept;
+        std::unique_ptr<Impl> impl_;
+    };
 
     /// @brief 頂点属性（任意チャンネル数 `C`）を透視補正（`1/w`）補間する。
     /// @details 背景ピクセル（`tri_id == 0`）には `background_value` が書き込まれる。

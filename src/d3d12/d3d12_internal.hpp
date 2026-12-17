@@ -126,6 +126,7 @@ inline constexpr uint32_t kRasterFlagClipWMatrixSign = 1u << 6;
 inline constexpr uint32_t kRasterFlagRayPlane = 1u << 7;
 inline constexpr uint32_t kRasterFlagClipNearPlane = 1u << 8;
 inline constexpr uint32_t kRasterFlagUseProjVerts = 1u << 9;
+inline constexpr uint32_t kRasterFlagPeelPrevKey = 1u << 10;
 
 [[nodiscard]] inline uint32_t encode_raster_flags(const RasterizeOptions &opts) noexcept
 {

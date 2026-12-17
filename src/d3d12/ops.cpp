@@ -271,20 +271,24 @@ static_assert(sizeof(ExtractSilCb) == 16);
     Resolution canvas_res,
     std::span<const HlslMat4> ndc_to_worlds,
     const RasterizeOptions &opts,
-    uint32_t rflags)
+    uint32_t rflags,
+    GpuBuffer *prev_depth_id_buf = nullptr,
+    std::span<GpuBuffer * const> pre_proj_per_cam = {})
 {
   auto *dev = impl->device.Get();
   const UINT64 n_pixels = canvas_res.num_pixels();
   const uint32_t z_init_enc = encode_depth_u32_host(effective_z_init(opts), opts.depth_compare);
   const bool use_proj = (num_triangles >= 64 && num_vertices > 0);
-  const uint32_t depth_rflags = rflags | (use_proj ? kRasterFlagUseProjVerts : 0u);
+  const bool has_pre_proj = use_proj && (pre_proj_per_cam.size() == mvps.size());
+  const uint32_t peel_flag = (prev_depth_id_buf != nullptr) ? kRasterFlagPeelPrevKey : 0u;
+  const uint32_t depth_rflags = rflags | (use_proj ? kRasterFlagUseProjVerts : 0u) | peel_flag;
   constexpr uint32_t kMaxLargeTiles = 65535u;
   if (!impl->ensure_large_tile_scratch(kMaxLargeTiles))
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate scratch large_tile buffers"});
 
   GpuBuffer *d_proj = nullptr;
   std::vector<GpuBuffer *> proj_cbs;
-  if (use_proj)
+  if (use_proj && !has_pre_proj)
   {
     const UINT64 proj_bytes = static_cast<UINT64>(num_vertices) * 16ULL;
     d_proj = impl->ensure_proj_scratch(proj_bytes);
@@ -297,9 +301,9 @@ static_assert(sizeof(ExtractSilCb) == 16);
 
   for (std::size_t cam = 0; cam < mvps.size(); ++cam)
   {
-    const Viewport &vp = viewports[cam];
-    if (use_proj)
+    if (use_proj && !has_pre_proj)
     {
+      const Viewport &vp = viewports[cam];
       ProjectVertsGeneralCb pcb{};
       pcb.mvp = to_hlsl_mat4(mvps[cam]);
       pcb.res_x = static_cast<uint32_t>(canvas_res.width);
@@ -319,6 +323,7 @@ static_assert(sizeof(ExtractSilCb) == 16);
         return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate ProjectVerticesGeneral CBV"});
     }
 
+    const Viewport &vp = viewports[cam];
     RasterDepthCb depth_cb{};
     depth_cb.mvp = to_hlsl_mat4(mvps[cam]);
     depth_cb.ndc_to_world = ndc_to_worlds[cam];
@@ -353,15 +358,21 @@ static_assert(sizeof(ExtractSilCb) == 16);
 
   transition(cmd, pos_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, idx_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  if (prev_depth_id_buf != nullptr)
+    transition(cmd, *prev_depth_id_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition_uav(cmd, depth_id_buf);
 
   const ShaderId depth_shader = select_raster_depth_shader(opts);
-  if (!use_proj)
+  if (!use_proj || has_pre_proj)
     cmd->SetPipelineState(impl->pso(depth_shader));
+
+  const D3D12_GPU_VIRTUAL_ADDRESS prev_va =
+      (prev_depth_id_buf != nullptr) ? prev_depth_id_buf->gpu_va() : pos_buf.gpu_va();
 
   for (std::size_t cam = 0; cam < mvps.size(); ++cam)
   {
-    if (use_proj)
+    GpuBuffer *cam_proj = has_pre_proj ? pre_proj_per_cam[cam] : d_proj;
+    if (use_proj && !has_pre_proj)
     {
       transition_uav(cmd, *d_proj);
       transition_uav(cmd, impl->large_tile_args);
@@ -379,13 +390,22 @@ static_assert(sizeof(ExtractSilCb) == 16);
       cmd->SetPipelineState(impl->pso(depth_shader));
     }
 
+    if (use_proj && has_pre_proj)
+    {
+      static constexpr uint32_t kResetIndirectArgs[4] = {0u, 1u, 1u, 0u};
+      auto *up_reset = impl->scratch.acquire_upload(dev, kResetIndirectArgs, sizeof(kResetIndirectArgs));
+      if (!up_reset)
+        return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate large_tile_args reset buffer"});
+      copy_to_default(cmd, impl->large_tile_args, *up_reset, sizeof(kResetIndirectArgs));
+    }
+
     transition_uav(cmd, impl->large_tile_queue);
-    if (!use_proj)
-      transition_uav(cmd, impl->large_tile_args);
+    transition_uav(cmd, impl->large_tile_args);
     cmd->SetComputeRootConstantBufferView(kRootCbv0, depth_cbs[cam]->gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv0, pos_buf.gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv1, idx_buf.gpu_va());
-    cmd->SetComputeRootShaderResourceView(kRootSrv2, use_proj ? d_proj->gpu_va() : pos_buf.gpu_va());
+    cmd->SetComputeRootShaderResourceView(kRootSrv2, use_proj ? cam_proj->gpu_va() : pos_buf.gpu_va());
+    cmd->SetComputeRootShaderResourceView(kRootSrv4, prev_va);
     cmd->SetComputeRootUnorderedAccessView(kRootUav0, depth_id_buf.gpu_va());
     cmd->SetComputeRootUnorderedAccessView(kRootUav1, impl->large_tile_queue.gpu_va());
     cmd->SetComputeRootUnorderedAccessView(kRootUav2, impl->large_tile_args.gpu_va());
@@ -401,8 +421,9 @@ static_assert(sizeof(ExtractSilCb) == 16);
       cmd->SetComputeRootConstantBufferView(kRootCbv0, depth_cbs[cam]->gpu_va());
       cmd->SetComputeRootShaderResourceView(kRootSrv0, pos_buf.gpu_va());
       cmd->SetComputeRootShaderResourceView(kRootSrv1, idx_buf.gpu_va());
-      cmd->SetComputeRootShaderResourceView(kRootSrv2, d_proj->gpu_va());
+      cmd->SetComputeRootShaderResourceView(kRootSrv2, cam_proj->gpu_va());
       cmd->SetComputeRootShaderResourceView(kRootSrv3, impl->large_tile_queue.gpu_va());
+      cmd->SetComputeRootShaderResourceView(kRootSrv4, prev_va);
       cmd->SetComputeRootUnorderedAccessView(kRootUav0, depth_id_buf.gpu_va());
       {
         detail::ScopedGpuTs ts(impl, "RasterizeLargeTri");
@@ -415,6 +436,8 @@ static_assert(sizeof(ExtractSilCb) == 16);
             0);
       }
       uav_barrier(cmd, depth_id_buf.resource.Get());
+      if (cam + 1 < mvps.size() && has_pre_proj)
+        cmd->SetPipelineState(impl->pso(depth_shader));
     }
   }
   return {};
@@ -558,6 +581,92 @@ Result<void> rasterize(
 {
   const Viewport vp{0, 0, res.width, res.height};
   return rasterize(ctx, mesh, std::span<const Mat4>(&mvp, 1), std::span<const Viewport>(&vp, 1), res, out_geom, opts);
+}
+
+Result<void> rasterize_layers(
+    Context &ctx,
+    const MeshView &mesh,
+    std::span<const Mat4> mvps,
+    std::span<const Viewport> viewports,
+    Resolution canvas_res,
+    std::size_t num_layers,
+    std::span<GeometryBuffer> out_layers,
+    const RasterizeOptions &opts)
+{
+  if (auto ok = require_valid_host_op(ctx); !ok)
+    return ok;
+  if (num_layers == 0)
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "num_layers must be >= 1"});
+  if (out_layers.size() != num_layers)
+    return std::unexpected(Error{ErrorCode::DimensionMismatch, "out_layers size must equal num_layers"});
+  if (auto ok = ::barygrad::detail::validate_mesh_indices(mesh); !ok)
+    return ok;
+  if (auto ok = ::barygrad::detail::validate_resolution_channels(canvas_res, 1); !ok)
+    return std::unexpected(ok.error());
+  if (auto ok = ::barygrad::detail::validate_rasterize_options(opts); !ok)
+    return ok;
+  if (auto ok = ::barygrad::detail::validate_viewports(mvps, viewports, canvas_res); !ok)
+    return ok;
+
+  if (num_layers == 1)
+    return rasterize(ctx, mesh, mvps, viewports, canvas_res, out_layers[0], opts);
+
+  const float bg_depth = opts.effective_background_depth();
+  for (std::size_t k = 0; k < num_layers; ++k)
+  {
+    out_layers[k].resize(canvas_res, bg_depth);
+    out_layers[k].options = opts;
+    out_layers[k].viewports.assign(viewports.begin(), viewports.end());
+  }
+
+  const std::size_t nt = mesh.num_triangles();
+  const std::size_t nv = mesh.num_vertices();
+  if (nt == 0 || nv == 0)
+    return {};
+
+  const std::size_t n_pixels = canvas_res.num_pixels();
+  const std::size_t geom_bytes = n_pixels * sizeof(GeometryPixel);
+
+  auto d_pos = DeviceBuffer::from_span(ctx, mesh.positions);
+  if (!d_pos)
+    return std::unexpected(d_pos.error());
+  auto d_idx = DeviceBuffer::from_span(ctx, mesh.indices);
+  if (!d_idx)
+    return std::unexpected(d_idx.error());
+
+  std::vector<DeviceBuffer> d_layer_bufs;
+  d_layer_bufs.reserve(num_layers);
+  for (std::size_t k = 0; k < num_layers; ++k)
+  {
+    auto b = DeviceBuffer::create(ctx, geom_bytes);
+    if (!b)
+      return std::unexpected(b.error());
+    d_layer_bufs.push_back(std::move(*b));
+  }
+
+  const GpuMeshView gmesh{&(*d_pos), &(*d_idx), nv, nt};
+  if (auto ok = rasterize_layers_gpu(ctx, gmesh, mvps, viewports, canvas_res, num_layers, d_layer_bufs, opts); !ok)
+    return ok;
+
+  for (std::size_t k = 0; k < num_layers; ++k)
+  {
+    if (auto ok = d_layer_bufs[k].download_bytes(ctx, std::as_writable_bytes(std::span<GeometryPixel>(out_layers[k].pixels))); !ok)
+      return ok;
+  }
+  return {};
+}
+
+Result<void> rasterize_layers(
+    Context &ctx,
+    const MeshView &mesh,
+    const Mat4 &mvp,
+    Resolution res,
+    std::size_t num_layers,
+    std::span<GeometryBuffer> out_layers,
+    const RasterizeOptions &opts)
+{
+  const Viewport vp{0, 0, res.width, res.height};
+  return rasterize_layers(ctx, mesh, std::span<const Mat4>(&mvp, 1), std::span<const Viewport>(&vp, 1), res, num_layers, out_layers, opts);
 }
 
 Result<void> interpolate(
@@ -2411,7 +2520,8 @@ Result<void> rasterize_depth_id_gpu(
     std::span<const Viewport> viewports,
     Resolution canvas_res,
     DeviceBuffer &out_depth_id,
-    const RasterizeOptions &opts)
+    const RasterizeOptions &opts,
+    const DeviceBuffer *prev_depth_id)
 {
   if (auto ok = require_valid(ctx); !ok)
     return ok;
@@ -2438,6 +2548,17 @@ Result<void> rasterize_depth_id_gpu(
     return std::unexpected(di_res.error());
   GpuBuffer *depth_id_buf = *di_res;
 
+  GpuBuffer *prev_di_buf = nullptr;
+  if (prev_depth_id != nullptr)
+  {
+    if (prev_depth_id == &out_depth_id)
+      return std::unexpected(Error{ErrorCode::InvalidArgument, "prev_depth_id cannot alias out_depth_id"});
+    auto pdi_res = validate_dev_buf(ctx, prev_depth_id, n_pixels * sizeof(uint64_t), "prev_depth_id");
+    if (!pdi_res)
+      return std::unexpected(pdi_res.error());
+    prev_di_buf = *pdi_res;
+  }
+
   const uint64_t work_units =
       static_cast<uint64_t>(mvps.size()) * static_cast<uint64_t>(mesh.num_triangles) +
       static_cast<uint64_t>(n_pixels);
@@ -2450,7 +2571,7 @@ Result<void> rasterize_depth_id_gpu(
 
   if (auto ok = record_raster_pass1(
           impl, cmd, *pos_buf, *idx_buf, *depth_id_buf,
-          mesh.num_vertices, mesh.num_triangles, mvps, viewports, canvas_res, *ndc_to_worlds, opts, rflags);
+          mesh.num_vertices, mesh.num_triangles, mvps, viewports, canvas_res, *ndc_to_worlds, opts, rflags, prev_di_buf);
       !ok)
   {
     return ok;
@@ -2465,10 +2586,405 @@ Result<void> rasterize_depth_id_gpu(
     const Mat4 &mvp,
     Resolution res,
     DeviceBuffer &out_depth_id,
+    const RasterizeOptions &opts,
+    const DeviceBuffer *prev_depth_id)
+{
+  const Viewport vp{0, 0, res.width, res.height};
+  return rasterize_depth_id_gpu(ctx, mesh, std::span<const Mat4>(&mvp, 1), std::span<const Viewport>(&vp, 1), res, out_depth_id, opts, prev_depth_id);
+}
+
+Result<void> rasterize_peel_layer_gpu(
+    Context &ctx,
+    const GpuMeshView &mesh,
+    std::span<const Mat4> mvps,
+    std::span<const Viewport> viewports,
+    Resolution canvas_res,
+    DeviceBuffer &out_geom,
+    DeviceBuffer &out_depth_id,
+    const DeviceBuffer *prev_depth_id,
+    const RasterizeOptions &opts)
+{
+  if (auto ok = require_valid(ctx); !ok)
+    return ok;
+  auto pix_res = ::barygrad::detail::validate_resolution_channels(canvas_res, 1);
+  if (!pix_res)
+    return std::unexpected(pix_res.error());
+  if (auto ok = ::barygrad::detail::validate_rasterize_options(opts); !ok)
+    return ok;
+  if (auto ok = ::barygrad::detail::validate_viewports(mvps, viewports, canvas_res); !ok)
+    return ok;
+
+  auto ndc_to_worlds = build_ndc_to_world_list(mvps, opts);
+  if (!ndc_to_worlds)
+    return std::unexpected(ndc_to_worlds.error());
+
+  GpuBuffer *pos_buf = nullptr;
+  GpuBuffer *idx_buf = nullptr;
+  if (auto ok = validate_gpu_mesh_view(ctx, mesh, &pos_buf, &idx_buf); !ok)
+    return ok;
+
+  const std::size_t n_pixels = *pix_res;
+  const std::size_t geom_bytes = n_pixels * sizeof(GeometryPixel);
+  const std::size_t depth_id_bytes = n_pixels * sizeof(uint64_t);
+
+  auto geom_buf_res = validate_dev_buf(ctx, &out_geom, geom_bytes, "out_geom");
+  if (!geom_buf_res)
+    return std::unexpected(geom_buf_res.error());
+  GpuBuffer *geom_buf = *geom_buf_res;
+
+  auto di_res = validate_dev_buf(ctx, &out_depth_id, depth_id_bytes, "out_depth_id");
+  if (!di_res)
+    return std::unexpected(di_res.error());
+  GpuBuffer *depth_id_buf = *di_res;
+
+  GpuBuffer *prev_di_buf = nullptr;
+  if (prev_depth_id != nullptr)
+  {
+    if (prev_depth_id == &out_depth_id)
+      return std::unexpected(Error{ErrorCode::InvalidArgument, "prev_depth_id cannot alias out_depth_id"});
+    auto pdi_res = validate_dev_buf(ctx, prev_depth_id, depth_id_bytes, "prev_depth_id");
+    if (!pdi_res)
+      return std::unexpected(pdi_res.error());
+    prev_di_buf = *pdi_res;
+  }
+
+  const uint64_t work_units =
+      static_cast<uint64_t>(mvps.size()) * static_cast<uint64_t>(mesh.num_triangles) +
+      static_cast<uint64_t>(n_pixels) * 2ULL;
+  if (auto ok = begin_gpu_op(ctx, work_units); !ok)
+    return ok;
+
+  auto *impl = ctx.impl();
+  auto *dev = impl->device.Get();
+  auto *cmd = impl->cmd_list.Get();
+  const uint32_t rflags = encode_raster_flags(opts);
+  const float bg_depth = opts.effective_background_depth();
+  const bool covers_full = viewports_cover_canvas(viewports, canvas_res);
+
+  std::vector<GpuBuffer *> geom_cbs(mvps.size(), nullptr);
+  for (std::size_t cam = 0; cam < mvps.size(); ++cam)
+  {
+    const Viewport &vp = viewports[cam];
+    RasterGeomCb geom_cb{};
+    geom_cb.mvp = to_hlsl_mat4(mvps[cam]);
+    geom_cb.ndc_to_world = (*ndc_to_worlds)[cam];
+    geom_cb.res_x = static_cast<uint32_t>(canvas_res.width);
+    geom_cb.res_y = static_cast<uint32_t>(canvas_res.height);
+    geom_cb.num_vertices = static_cast<uint32_t>(mesh.num_vertices);
+    geom_cb.num_triangles = static_cast<uint32_t>(mesh.num_triangles);
+    geom_cb.vp_x = static_cast<uint32_t>(vp.x);
+    geom_cb.vp_y = static_cast<uint32_t>(vp.y);
+    geom_cb.vp_w = static_cast<uint32_t>(vp.width);
+    geom_cb.vp_h = static_cast<uint32_t>(vp.height);
+    geom_cb.raster_flags = rflags;
+    geom_cb.clear_depth = bg_depth;
+    geom_cb.near_w_epsilon = opts.near_w_epsilon;
+    geom_cb.m11 = mvps[cam][11];
+    geom_cb.sample_offset_x = opts.sample_offset_x;
+    geom_cb.sample_offset_y = opts.sample_offset_y;
+    geom_cb.edge_epsilon = opts.edge_epsilon;
+    geom_cbs[cam] = impl->scratch.acquire_cbv(dev, &geom_cb, sizeof(geom_cb));
+    if (!geom_cbs[cam])
+      return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate rasterize_peel_layer_gpu CBVs"});
+  }
+
+  if (!covers_full || mesh.num_triangles == 0 || mesh.num_vertices == 0)
+  {
+    if (auto ok = impl->fill_geom_bg(*geom_buf, static_cast<UINT64>(n_pixels), bg_depth); !ok)
+      return ok;
+  }
+
+  if (auto ok = record_raster_pass1(
+          impl, cmd, *pos_buf, *idx_buf, *depth_id_buf,
+          mesh.num_vertices, mesh.num_triangles, mvps, viewports, canvas_res, *ndc_to_worlds, opts, rflags, prev_di_buf);
+      !ok)
+  {
+    return ok;
+  }
+
+  if (mesh.num_triangles > 0 && mesh.num_vertices > 0)
+  {
+    transition(cmd, *depth_id_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    transition_uav(cmd, *geom_buf);
+    cmd->SetPipelineState(impl->pso(select_raster_geom_shader(opts)));
+    for (std::size_t cam = 0; cam < mvps.size(); ++cam)
+    {
+      const Viewport &vp = viewports[cam];
+      cmd->SetComputeRootConstantBufferView(kRootCbv0, geom_cbs[cam]->gpu_va());
+      cmd->SetComputeRootShaderResourceView(kRootSrv0, pos_buf->gpu_va());
+      cmd->SetComputeRootShaderResourceView(kRootSrv1, idx_buf->gpu_va());
+      cmd->SetComputeRootShaderResourceView(kRootSrv2, depth_id_buf->gpu_va());
+      cmd->SetComputeRootUnorderedAccessView(kRootUav0, geom_buf->gpu_va());
+      cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
+    }
+  }
+
+  return end_gpu_op(ctx);
+}
+
+Result<void> rasterize_peel_layer_gpu(
+    Context &ctx,
+    const GpuMeshView &mesh,
+    const Mat4 &mvp,
+    Resolution res,
+    DeviceBuffer &out_geom,
+    DeviceBuffer &out_depth_id,
+    const DeviceBuffer *prev_depth_id,
     const RasterizeOptions &opts)
 {
   const Viewport vp{0, 0, res.width, res.height};
-  return rasterize_depth_id_gpu(ctx, mesh, std::span<const Mat4>(&mvp, 1), std::span<const Viewport>(&vp, 1), res, out_depth_id, opts);
+  return rasterize_peel_layer_gpu(
+      ctx, mesh, std::span<const Mat4>(&mvp, 1), std::span<const Viewport>(&vp, 1), res,
+      out_geom, out_depth_id, prev_depth_id, opts);
+}
+
+Result<void> rasterize_layers_gpu(
+    Context &ctx,
+    const GpuMeshView &mesh,
+    std::span<const Mat4> mvps,
+    std::span<const Viewport> viewports,
+    Resolution canvas_res,
+    std::size_t num_layers,
+    std::span<DeviceBuffer> out_layers,
+    const RasterizeOptions &opts)
+{
+  if (auto ok = require_valid(ctx); !ok)
+    return ok;
+  if (num_layers == 0)
+    return std::unexpected(Error{ErrorCode::InvalidArgument, "num_layers must be >= 1"});
+  if (out_layers.size() != num_layers)
+    return std::unexpected(Error{ErrorCode::DimensionMismatch, "out_layers size must equal num_layers"});
+  auto pix_res = ::barygrad::detail::validate_resolution_channels(canvas_res, 1);
+  if (!pix_res)
+    return std::unexpected(pix_res.error());
+  if (auto ok = ::barygrad::detail::validate_rasterize_options(opts); !ok)
+    return ok;
+  if (auto ok = ::barygrad::detail::validate_viewports(mvps, viewports, canvas_res); !ok)
+    return ok;
+
+  auto ndc_to_worlds = build_ndc_to_world_list(mvps, opts);
+  if (!ndc_to_worlds)
+    return std::unexpected(ndc_to_worlds.error());
+
+  GpuBuffer *pos_buf = nullptr;
+  GpuBuffer *idx_buf = nullptr;
+  if (auto ok = validate_gpu_mesh_view(ctx, mesh, &pos_buf, &idx_buf); !ok)
+    return ok;
+
+  const std::size_t n_pixels = *pix_res;
+  const std::size_t geom_bytes = n_pixels * sizeof(GeometryPixel);
+  const std::size_t depth_id_bytes = n_pixels * sizeof(uint64_t);
+
+  std::vector<GpuBuffer *> layer_bufs(num_layers, nullptr);
+  for (std::size_t k = 0; k < num_layers; ++k)
+  {
+    auto r = validate_dev_buf(ctx, &out_layers[k], geom_bytes, "out_layers");
+    if (!r)
+      return std::unexpected(r.error());
+    for (std::size_t prev = 0; prev < k; ++prev)
+    {
+      if (&out_layers[prev] == &out_layers[k])
+        return std::unexpected(Error{ErrorCode::InvalidArgument, "out_layers buffers must be distinct"});
+    }
+    layer_bufs[k] = *r;
+  }
+
+  if (num_layers == 1)
+    return rasterize_gpu(ctx, mesh, mvps, viewports, canvas_res, out_layers[0], nullptr, opts);
+
+  auto *impl = ctx.impl();
+  auto *dev = impl->device.Get();
+  const uint32_t rflags = encode_raster_flags(opts);
+  const float bg_depth = opts.effective_background_depth();
+  const bool covers_full = viewports_cover_canvas(viewports, canvas_res);
+  const bool use_proj = (mesh.num_triangles >= 64 && mesh.num_vertices > 0);
+  const bool non_empty = (mesh.num_triangles > 0 && mesh.num_vertices > 0);
+
+  // Allocate persistent DEFAULT buffers so TDR batch flushes never invalidate ping-pong or pre-projection state.
+  std::array<GpuBuffer, 2> depth_id_ping;
+  std::vector<GpuBuffer> cam_proj_bufs;
+  std::vector<GpuBuffer *> cam_proj_ptrs;
+  if (non_empty)
+  {
+    for (int p = 0; p < 2; ++p)
+    {
+      auto r = create_default_uav_buffer(dev, static_cast<UINT64>(depth_id_bytes));
+      if (!r)
+        return std::unexpected(r.error());
+      depth_id_ping[p] = std::move(*r);
+    }
+    if (use_proj)
+    {
+      const UINT64 proj_bytes = static_cast<UINT64>(mesh.num_vertices) * 16ULL;
+      cam_proj_bufs.reserve(mvps.size());
+      cam_proj_ptrs.reserve(mvps.size());
+      for (std::size_t cam = 0; cam < mvps.size(); ++cam)
+      {
+        auto r = create_default_uav_buffer(dev, proj_bytes);
+        if (!r)
+          return std::unexpected(r.error());
+        cam_proj_bufs.push_back(std::move(*r));
+        cam_proj_ptrs.push_back(&cam_proj_bufs.back());
+      }
+    }
+  }
+
+  const bool outer_batch = impl->in_batch;
+  if (!outer_batch)
+  {
+    if (auto ok = ctx.begin_batch(); !ok)
+      return ok;
+  }
+
+  auto fail_cleanup = [&](const Error &err) -> Result<void>
+  {
+    if (!outer_batch)
+      ctx.abort_batch();
+    return std::unexpected(err);
+  };
+
+  if (non_empty && use_proj)
+  {
+    if (!impl->ensure_large_tile_scratch(65535u))
+      return fail_cleanup(Error{ErrorCode::DeviceError, "Failed to allocate scratch large_tile buffers"});
+    const uint64_t proj_work = static_cast<uint64_t>(mvps.size()) * static_cast<uint64_t>(mesh.num_vertices);
+    if (auto ok = begin_gpu_op(ctx, std::max<uint64_t>(1ULL, proj_work)); !ok)
+      return fail_cleanup(ok.error());
+    auto *cmd = impl->cmd_list.Get();
+    transition(cmd, *pos_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    for (std::size_t cam = 0; cam < mvps.size(); ++cam)
+    {
+      const Viewport &vp = viewports[cam];
+      ProjectVertsGeneralCb pcb{};
+      pcb.mvp = to_hlsl_mat4(mvps[cam]);
+      pcb.res_x = static_cast<uint32_t>(canvas_res.width);
+      pcb.res_y = static_cast<uint32_t>(canvas_res.height);
+      pcb.num_vertices = static_cast<uint32_t>(mesh.num_vertices);
+      pcb.raster_flags = rflags;
+      pcb.vp_x = static_cast<uint32_t>(vp.x);
+      pcb.vp_y = static_cast<uint32_t>(vp.y);
+      pcb.vp_w = static_cast<uint32_t>(vp.width);
+      pcb.vp_h = static_cast<uint32_t>(vp.height);
+      pcb.sample_offset_x = opts.sample_offset_x;
+      pcb.sample_offset_y = opts.sample_offset_y;
+      pcb.near_w_epsilon = opts.near_w_epsilon;
+      pcb.m11 = mvps[cam][11];
+      auto *cb_p = impl->scratch.acquire_cbv(dev, &pcb, sizeof(pcb));
+      if (!cb_p)
+        return fail_cleanup(Error{ErrorCode::DeviceError, "Failed to allocate ProjectVerticesGeneral CBV"});
+      transition_uav(cmd, *cam_proj_ptrs[cam]);
+      transition_uav(cmd, impl->large_tile_args);
+      cmd->SetPipelineState(impl->pso(ShaderId::ProjectVerticesGeneral));
+      cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_p->gpu_va());
+      cmd->SetComputeRootShaderResourceView(kRootSrv0, pos_buf->gpu_va());
+      cmd->SetComputeRootUnorderedAccessView(kRootUav0, cam_proj_ptrs[cam]->gpu_va());
+      cmd->SetComputeRootUnorderedAccessView(kRootUav1, impl->large_tile_args.gpu_va());
+      cmd->Dispatch(dispatch_groups_1d(mesh.num_vertices), 1, 1);
+      transition(cmd, *cam_proj_ptrs[cam], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+    if (auto ok = end_gpu_op(ctx); !ok)
+      return fail_cleanup(ok.error());
+  }
+
+  const uint64_t layer_work =
+      std::max<uint64_t>(1ULL, static_cast<uint64_t>(mvps.size()) * static_cast<uint64_t>(mesh.num_triangles) +
+                                   static_cast<uint64_t>(n_pixels) * 2ULL);
+  for (std::size_t k = 0; k < num_layers; ++k)
+  {
+    if (auto ok = begin_gpu_op(ctx, layer_work); !ok)
+      return fail_cleanup(ok.error());
+    auto *cmd = impl->cmd_list.Get();
+
+    if (!covers_full || !non_empty)
+    {
+      if (auto ok = impl->fill_geom_bg(*layer_bufs[k], static_cast<UINT64>(n_pixels), bg_depth); !ok)
+        return fail_cleanup(ok.error());
+    }
+    if (non_empty)
+    {
+      GpuBuffer &cur_di = depth_id_ping[k & 1u];
+      GpuBuffer *prev_di = (k > 0) ? &depth_id_ping[(k - 1u) & 1u] : nullptr;
+      if (auto ok = record_raster_pass1(
+              impl, cmd, *pos_buf, *idx_buf, cur_di,
+              mesh.num_vertices, mesh.num_triangles, mvps, viewports, canvas_res, *ndc_to_worlds,
+              opts, rflags, prev_di, cam_proj_ptrs);
+          !ok)
+      {
+        return fail_cleanup(ok.error());
+      }
+
+      transition(cmd, cur_di, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      transition_uav(cmd, *layer_bufs[k]);
+      cmd->SetPipelineState(impl->pso(select_raster_geom_shader(opts)));
+      for (std::size_t cam = 0; cam < mvps.size(); ++cam)
+      {
+        const Viewport &vp = viewports[cam];
+        RasterGeomCb geom_cb{};
+        geom_cb.mvp = to_hlsl_mat4(mvps[cam]);
+        geom_cb.ndc_to_world = (*ndc_to_worlds)[cam];
+        geom_cb.res_x = static_cast<uint32_t>(canvas_res.width);
+        geom_cb.res_y = static_cast<uint32_t>(canvas_res.height);
+        geom_cb.num_vertices = static_cast<uint32_t>(mesh.num_vertices);
+        geom_cb.num_triangles = static_cast<uint32_t>(mesh.num_triangles);
+        geom_cb.vp_x = static_cast<uint32_t>(vp.x);
+        geom_cb.vp_y = static_cast<uint32_t>(vp.y);
+        geom_cb.vp_w = static_cast<uint32_t>(vp.width);
+        geom_cb.vp_h = static_cast<uint32_t>(vp.height);
+        geom_cb.raster_flags = rflags;
+        geom_cb.clear_depth = bg_depth;
+        geom_cb.near_w_epsilon = opts.near_w_epsilon;
+        geom_cb.m11 = mvps[cam][11];
+        geom_cb.sample_offset_x = opts.sample_offset_x;
+        geom_cb.sample_offset_y = opts.sample_offset_y;
+        geom_cb.edge_epsilon = opts.edge_epsilon;
+        auto *cb_g = impl->scratch.acquire_cbv(dev, &geom_cb, sizeof(geom_cb));
+        if (!cb_g)
+          return fail_cleanup(Error{ErrorCode::DeviceError, "Failed to allocate rasterize_layers_gpu CBV"});
+        cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_g->gpu_va());
+        cmd->SetComputeRootShaderResourceView(kRootSrv0, pos_buf->gpu_va());
+        cmd->SetComputeRootShaderResourceView(kRootSrv1, idx_buf->gpu_va());
+        cmd->SetComputeRootShaderResourceView(kRootSrv2, cur_di.gpu_va());
+        cmd->SetComputeRootUnorderedAccessView(kRootUav0, layer_bufs[k]->gpu_va());
+        cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
+      }
+    }
+    if (auto ok = end_gpu_op(ctx); !ok)
+      return fail_cleanup(ok.error());
+  }
+
+  if (outer_batch)
+  {
+    for (auto &b : depth_id_ping)
+    {
+      if (b.resource)
+        impl->scratch.retired_buffers.push_back(std::move(b));
+    }
+    for (auto &b : cam_proj_bufs)
+    {
+      if (b.resource)
+        impl->scratch.retired_buffers.push_back(std::move(b));
+    }
+  }
+  else
+  {
+    if (auto ok = ctx.submit_batch(); !ok)
+      return ok;
+  }
+  return {};
+}
+
+Result<void> rasterize_layers_gpu(
+    Context &ctx,
+    const GpuMeshView &mesh,
+    const Mat4 &mvp,
+    Resolution res,
+    std::size_t num_layers,
+    std::span<DeviceBuffer> out_layers,
+    const RasterizeOptions &opts)
+{
+  const Viewport vp{0, 0, res.width, res.height};
+  return rasterize_layers_gpu(
+      ctx, mesh, std::span<const Mat4>(&mvp, 1), std::span<const Viewport>(&vp, 1), res, num_layers, out_layers, opts);
 }
 
 Result<void> interpolate_gpu(
