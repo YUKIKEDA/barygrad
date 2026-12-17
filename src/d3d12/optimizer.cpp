@@ -650,7 +650,6 @@ struct Optimizer::Impl
     const UINT64 sil_bytes = n_pixels * sizeof(float);
 
     const bool fast_path = is_fast_path(&run_opts);
-    const bool bypass_i64_fast = fast_path && (num_vertices >= (n_pixels * 3ULL) / 2ULL);
     const bool covers_full = viewports_cover_canvas(viewports, res);
     const float effective_lr =
         (run_opts.learning_rate > 0.0f)
@@ -868,7 +867,7 @@ struct Optimizer::Impl
       aa_cb.res_x = w;
       aa_cb.res_y = h;
       aa_cb.num_channels = static_cast<uint32_t>(attr_channels);
-      aa_cb.flags = bypass_i64_fast ? 1u : 0u;
+      aa_cb.flags = 0u;
       aa_cb.num_vertices = static_cast<uint32_t>(num_vertices);
       aa_cb.num_triangles = static_cast<uint32_t>(num_triangles);
 
@@ -1341,6 +1340,13 @@ struct Optimizer::Impl
     GpuBuffer cb_scale_rhs;
     if (update_substeps > 1u && num_vertices > 0)
     {
+      if (!d_substep_rhs.resource || d_substep_rhs.size_bytes < pos_bytes)
+      {
+        auto r_rhs = create_default_uav_buffer(dev, pos_bytes);
+        if (!r_rhs)
+          return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer substep rhs buffer"});
+        d_substep_rhs = std::move(*r_rhs);
+      }
       ScaleCopyF32Cb scb{
           static_cast<uint32_t>(num_vertices * 3ULL),
           static_cast<float>(1.0 / static_cast<double>(update_substeps)),
@@ -1485,7 +1491,7 @@ struct Optimizer::Impl
             VertexUpdateCb upd{};
             upd.num_floats = static_cast<uint32_t>(num_vertices * 3);
             upd.learning_rate = effective_lr;
-            upd.mode_flags = 1u | ((fast_path && !bypass_i64_fast) ? 2u : 0u);
+            upd.mode_flags = 1u | (fast_path ? 2u : 0u);
             upd.eps = adam_opts.eps;
             upd.beta1 = adam_opts.beta1;
             upd.beta2 = adam_opts.beta2;
@@ -1503,9 +1509,10 @@ struct Optimizer::Impl
       if (auto ok = cimpl->begin_commands(); !ok)
         return std::unexpected(ok.error());
       auto *cmd = cimpl->cmd_list.Get();
-      if ((fast_path && !bypass_i64_fast) || (enable_render_loss && use_img_loss) || (!pass_plan.uniform_adam && pass_plan.builtin_update))
+      const bool need_full_i64 = fast_path || (enable_render_loss && use_img_loss);
+      if (need_full_i64 || (!pass_plan.uniform_adam && pass_plan.builtin_update))
       {
-        const UINT64 accum_words = ((fast_path && !bypass_i64_fast) || (enable_render_loss && use_img_loss)) ? (num_vertices * 3ULL) : 1ULL;
+        const UINT64 accum_words = need_full_i64 ? (num_vertices * 3ULL) : 1ULL;
         if (auto ok = cimpl->prepare_grad_accum(accum_words, 0ULL); !ok)
           return std::unexpected(ok.error());
         cimpl->grad_accum_dirty = false;
@@ -1630,11 +1637,8 @@ struct Optimizer::Impl
           // 5. AntialiasInterpRasterBwd
           transition(cmd, d_dL_d_aa, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
           transition_uav(cmd, d_dL_d_pos);
-          if (!bypass_i64_fast)
-          {
-            transition_uav(cmd, cimpl->grad_accum_0);
-            cimpl->grad_accum_dirty = true;
-          }
+          transition_uav(cmd, cimpl->grad_accum_0);
+          cimpl->grad_accum_dirty = true;
           cmd->SetPipelineState(cimpl->pso(ShaderId::AntialiasInterpRasterBwd));
           cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_aa_fast.gpu_va());
           cmd->SetComputeRootShaderResourceView(kRootSrv0, d_proj.gpu_va());
@@ -3163,7 +3167,6 @@ Result<void> Optimizer::set_scene(
   auto d_norm_grad_normals = create_default_uav_buffer(dev, norm_tri_f3_bytes);
   auto d_elastic_radii = create_default_uav_buffer(dev, g2_bytes);
   auto d_dL_d_pos_filtered = create_default_uav_buffer(dev, pos_bytes);
-  auto d_substep_rhs = create_default_uav_buffer(dev, pos_bytes);
 
   if (!up_pos || !up_idx || !up_attr || !up_lap_off || !up_lap_nbr || !up_lap_init ||
       !up_norm_u0 || !up_norm_mask || !up_norm_inc_off || !up_norm_inc_ent ||
@@ -3171,7 +3174,7 @@ Result<void> Optimizer::set_scene(
       !d_gpos || !d_adam_m || !d_adam_mv || !d_uadam_g2 || !d_uadam_state ||
       !d_lap_offsets || !d_lap_nbrs || !d_lap_init || !d_lap_diff ||
       !d_norm_u0 || !d_norm_mask || !d_norm_inc_offsets || !d_norm_inc_entries || !d_norm_grad_normals ||
-      !d_elastic_radii || !d_dL_d_pos_filtered || !d_substep_rhs)
+      !d_elastic_radii || !d_dL_d_pos_filtered)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate Optimizer scene buffers"});
 
   impl_->dev_pos = std::move(*d_pos);
@@ -3194,7 +3197,8 @@ Result<void> Optimizer::set_scene(
   impl_->d_norm_grad_normals = std::move(*d_norm_grad_normals);
   impl_->d_elastic_radii = std::move(*d_elastic_radii);
   impl_->d_dL_d_pos_filtered = std::move(*d_dL_d_pos_filtered);
-  impl_->d_substep_rhs = std::move(*d_substep_rhs);
+  if (impl_->d_substep_rhs.size_bytes < pos_bytes)
+    impl_->d_substep_rhs = {};
   impl_->custom_elastic_radii_ready = false;
   if (impl_->elastic_filter)
     impl_->elastic_filter->invalidate_topology();
