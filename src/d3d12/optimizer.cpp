@@ -2038,14 +2038,16 @@ struct Optimizer::Impl
             const auto &cb = stage_callbacks[static_cast<std::size_t>(slot)];
             if (!cb)
               return {};
+            transition_uav(cmd, d_dL_d_pos);
+            transition_uav(cmd, d_pos);
             OptimizerGpuBuffers bufs = build_gpu_buffers_view();
             StageCallbackBatchGuard guard(cimpl);
             auto res_cb = cb(*ctx, bufs, global_iter);
             if (!res_cb)
               return res_cb;
             cmd->SetComputeRootSignature(cimpl->root_sig.Get());
-            uav_barrier(cmd, d_dL_d_pos.resource.Get());
-            uav_barrier(cmd, d_pos.resource.Get());
+            transition_uav(cmd, d_dL_d_pos);
+            transition_uav(cmd, d_pos);
             return {};
           };
 
@@ -2126,7 +2128,6 @@ struct Optimizer::Impl
             }
             uav_barrier(cmd, d_dL_d_pos_filtered.resource.Get());
             copy_default_to_default(cmd, d_dL_d_pos, d_dL_d_pos_filtered, num_vertices * 3ULL * sizeof(float));
-            uav_barrier(cmd, d_dL_d_pos.resource.Get());
             mark_ts();
           }
 
@@ -2142,10 +2143,10 @@ struct Optimizer::Impl
           }
           else if (pass_plan.builtin_update)
           {
-            uav_barrier(cmd, d_dL_d_pos.resource.Get());
             if (opt_kind == OptimizerKind::Adam)
             {
               transition_uav(cmd, d_pos);
+              transition_uav(cmd, d_dL_d_pos);
               transition_uav(cmd, d_adam_mv);
               transition_uav(cmd, cimpl->grad_accum_0);
               cmd->SetPipelineState(cimpl->pso(ShaderId::VertexUpdateFusedI64));

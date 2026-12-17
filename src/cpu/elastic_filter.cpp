@@ -889,6 +889,139 @@ inline void eval_leaf_p2p_soa_avx2(
 }
 
 BARYGRAD_TARGET_AVX2
+void elastic_filter_brute_tile_range_avx2(
+    std::size_t t_begin,
+    std::size_t t_end,
+    std::size_t nv,
+    std::size_t nw,
+    const float * __restrict src_p,
+    const float * __restrict qry_p,
+    const float * __restrict rhs_p,
+    const float * __restrict eps2_p,
+    const float * __restrict norm_p,
+    const ElasticKernelCoeffs &coeffs,
+    float * __restrict lhs_p) noexcept
+{
+  const __m256 ca_mb = _mm256_set1_ps(coeffs.a_minus_b);
+  const __m256 chalf_a = _mm256_set1_ps(coeffs.half_a);
+  const __m256 cb_val = _mm256_set1_ps(coeffs.b_val);
+
+  for (std::size_t tid = t_begin; tid < t_end; ++tid)
+  {
+    const std::size_t q0 = tid * 16ULL;
+    const std::size_t cnt = std::min<std::size_t>(16ULL, nw - q0);
+    if (cnt < 8ULL)
+    {
+      for (std::size_t q = q0; q < q0 + cnt; ++q)
+      {
+        const float wx = qry_p[3 * q + 0], wy = qry_p[3 * q + 1], wz = qry_p[3 * q + 2];
+        double ax = 0.0, ay = 0.0, az = 0.0;
+        for (std::size_t j = 0; j < nv; ++j)
+        {
+          const float rx = wx - src_p[3 * j + 0];
+          const float ry = wy - src_p[3 * j + 1];
+          const float rz = wz - src_p[3 * j + 2];
+          const float e2 = eps2_p[j];
+          const float r2 = rx * rx + ry * ry + rz * rz + e2;
+          const float inv_r = 1.0f / std::sqrt(r2);
+          const float inv_r3 = inv_r / r2;
+          const float nrm = norm_p[j];
+          const float ci = nrm * (coeffs.a_minus_b * inv_r + coeffs.half_a * e2 * inv_r3);
+          const float crr = nrm * coeffs.b_val * inv_r3;
+          const float fx = rhs_p[3 * j + 0], fy = rhs_p[3 * j + 1], fz = rhs_p[3 * j + 2];
+          const float s_rr = crr * (rx * fx + ry * fy + rz * fz);
+          ax += static_cast<double>(ci * fx + s_rr * rx);
+          ay += static_cast<double>(ci * fy + s_rr * ry);
+          az += static_cast<double>(ci * fz + s_rr * rz);
+        }
+        lhs_p[3 * q + 0] = static_cast<float>(ax);
+        lhs_p[3 * q + 1] = static_cast<float>(ay);
+        lhs_p[3 * q + 2] = static_cast<float>(az);
+      }
+      continue;
+    }
+
+    alignas(32) float qx[16], qy[16], qz[16];
+    for (std::size_t k = 0; k < cnt; ++k)
+    {
+      qx[k] = qry_p[3 * (q0 + k) + 0];
+      qy[k] = qry_p[3 * (q0 + k) + 1];
+      qz[k] = qry_p[3 * (q0 + k) + 2];
+    }
+    for (std::size_t k = cnt; k < 16ULL; ++k)
+    {
+      qx[k] = qx[0];
+      qy[k] = qy[0];
+      qz[k] = qz[0];
+    }
+
+    const __m256 wx0 = _mm256_load_ps(qx);
+    const __m256 wy0 = _mm256_load_ps(qy);
+    const __m256 wz0 = _mm256_load_ps(qz);
+    const __m256 wx1 = _mm256_load_ps(qx + 8);
+    const __m256 wy1 = _mm256_load_ps(qy + 8);
+    const __m256 wz1 = _mm256_load_ps(qz + 8);
+    __m256 ax0 = _mm256_setzero_ps(), ay0 = _mm256_setzero_ps(), az0 = _mm256_setzero_ps();
+    __m256 ax1 = _mm256_setzero_ps(), ay1 = _mm256_setzero_ps(), az1 = _mm256_setzero_ps();
+    const bool do_hi = (cnt > 8ULL);
+
+    for (std::size_t j = 0; j < nv; ++j)
+    {
+      const __m256 sx = _mm256_set1_ps(src_p[3 * j + 0]);
+      const __m256 sy = _mm256_set1_ps(src_p[3 * j + 1]);
+      const __m256 sz = _mm256_set1_ps(src_p[3 * j + 2]);
+      const __m256 e2 = _mm256_set1_ps(eps2_p[j]);
+      const __m256 nrm = _mm256_set1_ps(norm_p[j]);
+      const __m256 fx = _mm256_set1_ps(rhs_p[3 * j + 0]);
+      const __m256 fy = _mm256_set1_ps(rhs_p[3 * j + 1]);
+      const __m256 fz = _mm256_set1_ps(rhs_p[3 * j + 2]);
+
+      {
+        const __m256 rx = _mm256_sub_ps(wx0, sx);
+        const __m256 ry = _mm256_sub_ps(wy0, sy);
+        const __m256 rz = _mm256_sub_ps(wz0, sz);
+        const __m256 r2 = _mm256_fmadd_ps(rx, rx, _mm256_fmadd_ps(ry, ry, _mm256_fmadd_ps(rz, rz, e2)));
+        const __m256 inv_r = rsqrt_nr1_ps(r2);
+        const __m256 inv_r3 = _mm256_mul_ps(_mm256_mul_ps(inv_r, inv_r), inv_r);
+        const __m256 ci = _mm256_mul_ps(nrm, _mm256_fmadd_ps(ca_mb, inv_r, _mm256_mul_ps(chalf_a, _mm256_mul_ps(e2, inv_r3))));
+        const __m256 crr = _mm256_mul_ps(_mm256_mul_ps(nrm, cb_val), inv_r3);
+        const __m256 s_rr = _mm256_mul_ps(crr, _mm256_fmadd_ps(rx, fx, _mm256_fmadd_ps(ry, fy, _mm256_mul_ps(rz, fz))));
+        ax0 = _mm256_fmadd_ps(ci, fx, _mm256_fmadd_ps(s_rr, rx, ax0));
+        ay0 = _mm256_fmadd_ps(ci, fy, _mm256_fmadd_ps(s_rr, ry, ay0));
+        az0 = _mm256_fmadd_ps(ci, fz, _mm256_fmadd_ps(s_rr, rz, az0));
+      }
+      if (do_hi)
+      {
+        const __m256 rx = _mm256_sub_ps(wx1, sx);
+        const __m256 ry = _mm256_sub_ps(wy1, sy);
+        const __m256 rz = _mm256_sub_ps(wz1, sz);
+        const __m256 r2 = _mm256_fmadd_ps(rx, rx, _mm256_fmadd_ps(ry, ry, _mm256_fmadd_ps(rz, rz, e2)));
+        const __m256 inv_r = rsqrt_nr1_ps(r2);
+        const __m256 inv_r3 = _mm256_mul_ps(_mm256_mul_ps(inv_r, inv_r), inv_r);
+        const __m256 ci = _mm256_mul_ps(nrm, _mm256_fmadd_ps(ca_mb, inv_r, _mm256_mul_ps(chalf_a, _mm256_mul_ps(e2, inv_r3))));
+        const __m256 crr = _mm256_mul_ps(_mm256_mul_ps(nrm, cb_val), inv_r3);
+        const __m256 s_rr = _mm256_mul_ps(crr, _mm256_fmadd_ps(rx, fx, _mm256_fmadd_ps(ry, fy, _mm256_mul_ps(rz, fz))));
+        ax1 = _mm256_fmadd_ps(ci, fx, _mm256_fmadd_ps(s_rr, rx, ax1));
+        ay1 = _mm256_fmadd_ps(ci, fy, _mm256_fmadd_ps(s_rr, ry, ay1));
+        az1 = _mm256_fmadd_ps(ci, fz, _mm256_fmadd_ps(s_rr, rz, az1));
+      }
+    }
+
+    alignas(32) float ox[16], oy[16], oz[16];
+    _mm256_store_ps(ox, ax0); _mm256_store_ps(oy, ay0); _mm256_store_ps(oz, az0);
+    if (do_hi)
+    {
+      _mm256_store_ps(ox + 8, ax1); _mm256_store_ps(oy + 8, ay1); _mm256_store_ps(oz + 8, az1);
+    }
+    for (std::size_t k = 0; k < cnt; ++k)
+    {
+      lhs_p[3 * (q0 + k) + 0] = ox[k];
+      lhs_p[3 * (q0 + k) + 1] = oy[k];
+      lhs_p[3 * (q0 + k) + 2] = oz[k];
+    }
+  }
+}
+
 void elastic_filter_brute_avx2(
     std::size_t nv,
     std::size_t nw,
@@ -907,124 +1040,8 @@ void elastic_filter_brute_avx2(
       n_tiles,
       [&](std::size_t t_begin, std::size_t t_end)
       {
-        const __m256 ca_mb = _mm256_set1_ps(coeffs.a_minus_b);
-        const __m256 chalf_a = _mm256_set1_ps(coeffs.half_a);
-        const __m256 cb_val = _mm256_set1_ps(coeffs.b_val);
-
-        for (std::size_t tid = t_begin; tid < t_end; ++tid)
-        {
-          const std::size_t q0 = tid * 16ULL;
-          const std::size_t cnt = std::min<std::size_t>(16ULL, nw - q0);
-          if (cnt < 8ULL)
-          {
-            for (std::size_t q = q0; q < q0 + cnt; ++q)
-            {
-              const float wx = qry_p[3 * q + 0], wy = qry_p[3 * q + 1], wz = qry_p[3 * q + 2];
-              double ax = 0.0, ay = 0.0, az = 0.0;
-              for (std::size_t j = 0; j < nv; ++j)
-              {
-                const float rx = wx - src_p[3 * j + 0];
-                const float ry = wy - src_p[3 * j + 1];
-                const float rz = wz - src_p[3 * j + 2];
-                const float e2 = eps2_p[j];
-                const float r2 = rx * rx + ry * ry + rz * rz + e2;
-                const float inv_r = 1.0f / std::sqrt(r2);
-                const float inv_r3 = inv_r / r2;
-                const float nrm = norm_p[j];
-                const float ci = nrm * (coeffs.a_minus_b * inv_r + coeffs.half_a * e2 * inv_r3);
-                const float crr = nrm * coeffs.b_val * inv_r3;
-                const float fx = rhs_p[3 * j + 0], fy = rhs_p[3 * j + 1], fz = rhs_p[3 * j + 2];
-                const float s_rr = crr * (rx * fx + ry * fy + rz * fz);
-                ax += static_cast<double>(ci * fx + s_rr * rx);
-                ay += static_cast<double>(ci * fy + s_rr * ry);
-                az += static_cast<double>(ci * fz + s_rr * rz);
-              }
-              lhs_p[3 * q + 0] = static_cast<float>(ax);
-              lhs_p[3 * q + 1] = static_cast<float>(ay);
-              lhs_p[3 * q + 2] = static_cast<float>(az);
-            }
-            continue;
-          }
-
-          alignas(32) float qx[16], qy[16], qz[16];
-          for (std::size_t k = 0; k < cnt; ++k)
-          {
-            qx[k] = qry_p[3 * (q0 + k) + 0];
-            qy[k] = qry_p[3 * (q0 + k) + 1];
-            qz[k] = qry_p[3 * (q0 + k) + 2];
-          }
-          for (std::size_t k = cnt; k < 16ULL; ++k)
-          {
-            qx[k] = qx[0];
-            qy[k] = qy[0];
-            qz[k] = qz[0];
-          }
-
-          const __m256 wx0 = _mm256_load_ps(qx);
-          const __m256 wy0 = _mm256_load_ps(qy);
-          const __m256 wz0 = _mm256_load_ps(qz);
-          const __m256 wx1 = _mm256_load_ps(qx + 8);
-          const __m256 wy1 = _mm256_load_ps(qy + 8);
-          const __m256 wz1 = _mm256_load_ps(qz + 8);
-          __m256 ax0 = _mm256_setzero_ps(), ay0 = _mm256_setzero_ps(), az0 = _mm256_setzero_ps();
-          __m256 ax1 = _mm256_setzero_ps(), ay1 = _mm256_setzero_ps(), az1 = _mm256_setzero_ps();
-          const bool do_hi = (cnt > 8ULL);
-
-          for (std::size_t j = 0; j < nv; ++j)
-          {
-            const __m256 sx = _mm256_set1_ps(src_p[3 * j + 0]);
-            const __m256 sy = _mm256_set1_ps(src_p[3 * j + 1]);
-            const __m256 sz = _mm256_set1_ps(src_p[3 * j + 2]);
-            const __m256 e2 = _mm256_set1_ps(eps2_p[j]);
-            const __m256 nrm = _mm256_set1_ps(norm_p[j]);
-            const __m256 fx = _mm256_set1_ps(rhs_p[3 * j + 0]);
-            const __m256 fy = _mm256_set1_ps(rhs_p[3 * j + 1]);
-            const __m256 fz = _mm256_set1_ps(rhs_p[3 * j + 2]);
-
-            {
-              const __m256 rx = _mm256_sub_ps(wx0, sx);
-              const __m256 ry = _mm256_sub_ps(wy0, sy);
-              const __m256 rz = _mm256_sub_ps(wz0, sz);
-              const __m256 r2 = _mm256_fmadd_ps(rx, rx, _mm256_fmadd_ps(ry, ry, _mm256_fmadd_ps(rz, rz, e2)));
-              const __m256 inv_r = rsqrt_nr1_ps(r2);
-              const __m256 inv_r3 = _mm256_mul_ps(_mm256_mul_ps(inv_r, inv_r), inv_r);
-              const __m256 ci = _mm256_mul_ps(nrm, _mm256_fmadd_ps(ca_mb, inv_r, _mm256_mul_ps(chalf_a, _mm256_mul_ps(e2, inv_r3))));
-              const __m256 crr = _mm256_mul_ps(_mm256_mul_ps(nrm, cb_val), inv_r3);
-              const __m256 s_rr = _mm256_mul_ps(crr, _mm256_fmadd_ps(rx, fx, _mm256_fmadd_ps(ry, fy, _mm256_mul_ps(rz, fz))));
-              ax0 = _mm256_fmadd_ps(ci, fx, _mm256_fmadd_ps(s_rr, rx, ax0));
-              ay0 = _mm256_fmadd_ps(ci, fy, _mm256_fmadd_ps(s_rr, ry, ay0));
-              az0 = _mm256_fmadd_ps(ci, fz, _mm256_fmadd_ps(s_rr, rz, az0));
-            }
-            if (do_hi)
-            {
-              const __m256 rx = _mm256_sub_ps(wx1, sx);
-              const __m256 ry = _mm256_sub_ps(wy1, sy);
-              const __m256 rz = _mm256_sub_ps(wz1, sz);
-              const __m256 r2 = _mm256_fmadd_ps(rx, rx, _mm256_fmadd_ps(ry, ry, _mm256_fmadd_ps(rz, rz, e2)));
-              const __m256 inv_r = rsqrt_nr1_ps(r2);
-              const __m256 inv_r3 = _mm256_mul_ps(_mm256_mul_ps(inv_r, inv_r), inv_r);
-              const __m256 ci = _mm256_mul_ps(nrm, _mm256_fmadd_ps(ca_mb, inv_r, _mm256_mul_ps(chalf_a, _mm256_mul_ps(e2, inv_r3))));
-              const __m256 crr = _mm256_mul_ps(_mm256_mul_ps(nrm, cb_val), inv_r3);
-              const __m256 s_rr = _mm256_mul_ps(crr, _mm256_fmadd_ps(rx, fx, _mm256_fmadd_ps(ry, fy, _mm256_mul_ps(rz, fz))));
-              ax1 = _mm256_fmadd_ps(ci, fx, _mm256_fmadd_ps(s_rr, rx, ax1));
-              ay1 = _mm256_fmadd_ps(ci, fy, _mm256_fmadd_ps(s_rr, ry, ay1));
-              az1 = _mm256_fmadd_ps(ci, fz, _mm256_fmadd_ps(s_rr, rz, az1));
-            }
-          }
-
-          alignas(32) float ox[16], oy[16], oz[16];
-          _mm256_store_ps(ox, ax0); _mm256_store_ps(oy, ay0); _mm256_store_ps(oz, az0);
-          if (do_hi)
-          {
-            _mm256_store_ps(ox + 8, ax1); _mm256_store_ps(oy + 8, ay1); _mm256_store_ps(oz + 8, az1);
-          }
-          for (std::size_t k = 0; k < cnt; ++k)
-          {
-            lhs_p[3 * (q0 + k) + 0] = ox[k];
-            lhs_p[3 * (q0 + k) + 1] = oy[k];
-            lhs_p[3 * (q0 + k) + 2] = oz[k];
-          }
-        }
+        elastic_filter_brute_tile_range_avx2(
+            t_begin, t_end, nv, nw, src_p, qry_p, rhs_p, eps2_p, norm_p, coeffs, lhs_p);
       },
       tile_min_chunk);
 }
@@ -1426,9 +1443,12 @@ Result<void> ElasticFilter::apply(
       for (std::size_t j = begin; j < end; ++j)
       {
         const float x = p[3 * j + 0], y = p[3 * j + 1], z = p[3 * j + 2];
-        if (x < mn0) mn0 = x; if (x > mx0) mx0 = x;
-        if (y < mn1) mn1 = y; if (y > mx1) mx1 = y;
-        if (z < mn2) mn2 = z; if (z > mx2) mx2 = z;
+        if (x < mn0) mn0 = x;
+        if (x > mx0) mx0 = x;
+        if (y < mn1) mn1 = y;
+        if (y > mx1) mx1 = y;
+        if (z < mn2) mn2 = z;
+        if (z > mx2) mx2 = z;
       }
       boxes[tid].bmin[0] = mn0; boxes[tid].bmin[1] = mn1; boxes[tid].bmin[2] = mn2;
       boxes[tid].bmax[0] = mx0; boxes[tid].bmax[1] = mx1; boxes[tid].bmax[2] = mx2;

@@ -347,6 +347,63 @@ TEST(ElasticFilterTest, OptimizerIntegrationWithAdaptiveRadiiAndProfile)
       prof->begin(), prof->end(), [](const auto &p) { return p.name == "ElasticFilter"; });
   EXPECT_TRUE(has_elastic);
 }
+
+TEST(ElasticFilterTest, OptimizerGeneralPathElasticFilterWithAdamBruteAndFmm)
+{
+  auto ctx_res = d3d12::Context::create();
+  ASSERT_TRUE(ctx_res.has_value()) << ctx_res.error().message;
+  auto &ctx = *ctx_res;
+
+  const std::vector<float> tgt_pos{
+      -0.45f, -0.45f, -2.0f,
+      0.45f, -0.40f, -2.0f,
+      0.0f, 0.45f, -2.0f,
+  };
+  const std::vector<float> init_pos{
+      -0.30f, -0.50f, -2.0f,
+      0.60f, -0.25f, -2.0f,
+      0.15f, 0.55f, -2.0f,
+  };
+  const std::vector<uint32_t> tri_idx{0u, 1u, 2u};
+  const std::vector<float> vtx_colors{1.0f, 0.2f, 0.1f, 0.2f, 1.0f, 0.2f, 0.1f, 0.2f, 1.0f};
+  const Mat4 mvp = make_perspective(0.8f, 1.0f, 0.1f, 10.0f);
+  constexpr Resolution opt_res{32, 32};
+
+  GeometryBuffer tgt_g;
+  ImageBuffer tgt_img, tgt_aa;
+  ASSERT_TRUE(cpu::rasterize(MeshView{tgt_pos, tri_idx}, mvp, opt_res, tgt_g).has_value());
+  ASSERT_TRUE(cpu::interpolate(MeshView{tgt_pos, tri_idx}, mvp, tgt_g, {vtx_colors, 3}, tgt_img).has_value());
+  ASSERT_TRUE(cpu::antialias(MeshView{tgt_pos, tri_idx}, mvp, tgt_g, tgt_img, tgt_aa).has_value());
+
+  for (const ElasticFilterMethod method : {ElasticFilterMethod::BruteForce, ElasticFilterMethod::FastMultipole})
+  {
+    auto opt = d3d12::Optimizer::create(ctx, opt_res, 3);
+    ASSERT_TRUE(opt.has_value());
+    opt->set_optimizer_kind(OptimizerKind::Adam);
+    opt->set_adam_options(AdamOptions{0.03f, 0.9f, 0.999f, 1e-8f});
+    ASSERT_TRUE(opt->set_scene(MeshView{init_pos, tri_idx}, {vtx_colors, 3}, mvp).has_value());
+    ASSERT_TRUE(opt->set_target_image(tgt_aa.span()).has_value());
+
+    ElasticFilterOptions ef_opts{};
+    ef_opts.enabled = true;
+    ef_opts.method = method;
+    ef_opts.nu = 0.2f;
+    ef_opts.radius_mode = ElasticRadiusMode::Fixed;
+    ef_opts.fixed_radius = 0.2f;
+    opt->set_elastic_filter_options(ef_opts);
+
+    auto l0 = opt->run(1);
+    ASSERT_TRUE(l0.has_value()) << l0.error().message;
+    auto l10 = opt->run(10);
+    ASSERT_TRUE(l10.has_value()) << l10.error().message;
+    EXPECT_LT(*l10, *l0);
+
+    std::vector<float> out_pos(init_pos.size(), 0.0f);
+    ASSERT_TRUE(opt->read_positions(out_pos).has_value());
+    for (float x : out_pos)
+      EXPECT_TRUE(std::isfinite(x));
+  }
+}
 #endif
 
 } // namespace

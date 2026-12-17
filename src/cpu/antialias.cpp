@@ -838,7 +838,7 @@ Result<void> antialias_backward(
         {
           const uint32_t vi = vids[k];
           const float cw = proj.clip[vi][3];
-          if (std::fabs(cw) <= 1e-12f)
+          if (!detail::is_valid_clip_w(cw, geom.options.clip_w_mode, mvp[11]))
             continue;
           const float inv_cw = 1.0f / cw;
           const float inv_cw2 = inv_cw * inv_cw;
