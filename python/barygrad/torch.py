@@ -537,7 +537,7 @@ class DepthPeeler:
             if _d3d12 is None:
                 raise RuntimeError("Direct3D 12 backend is not available")
             n_pix = max(1, int(self._res_obj.num_pixels))
-            nv = int(self._pos_np.shape[0])
+            nv = int(self._pos_np.shape[0]) if self._pos_np.ndim == 2 else int(self._pos_np.size // 3)
             nt = int(self._idx_np.shape[0]) if self._idx_np.ndim == 2 else int(self._idx_np.size // 3)
             self._d3d_pos = _d3d12.DeviceBuffer.from_numpy(
                 self._ctx, np.ascontiguousarray(self._pos_np, dtype=np.float32)

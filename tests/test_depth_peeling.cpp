@@ -300,6 +300,50 @@ TEST(DepthPeelingTest, NearClipPreventsDiagonalSelfRehit)
     }
   }
   EXPECT_GT(hits, 500u);
+
+  // Near-clip quad split with index ordering i2 < i0 < i1 must canonicalize the
+  // internal diagonal consistently (no interior diagonal pinholes) on CPU & single-layer/peel.
+  const std::vector<float> tri_pos = {
+      -0.8f,  0.7f,  1.2f, // vertex 0 (inside)
+      -0.8f, -0.7f, -0.6f, // vertex 1 (outside near plane)
+       0.8f,  0.7f,  1.2f  // vertex 2 (inside)
+  };
+  // Rotate so i2 < i0 < i1 (v1 -> 1, v2 -> 2, v0 -> 0) and flip orientation to test both signs.
+  const std::vector<uint32_t> tri_idx = {1, 2, 0};
+  MeshView tri_mesh{tri_pos, tri_idx};
+  GeometryBuffer single_geom;
+  std::vector<GeometryBuffer> peel_one(2);
+  ASSERT_TRUE(cpu::rasterize(tri_mesh, mvp, res, single_geom, opts).has_value());
+  ASSERT_TRUE(cpu::rasterize_layers(tri_mesh, mvp, res, 2, peel_one, opts).has_value());
+
+  std::size_t covered = 0;
+  for (std::size_t p = 0; p < res.num_pixels(); ++p)
+  {
+    EXPECT_EQ(single_geom.pixels[p].tri_id, peel_one[0].pixels[p].tri_id);
+    EXPECT_EQ(peel_one[1].pixels[p].tri_id, 0u);
+    if (single_geom.pixels[p].tri_id == 1u)
+      ++covered;
+  }
+  EXPECT_GT(covered, 400u);
+  // Assert no horizontal interior pinhole between foreground endpoints on any scanline.
+  for (int y = 0; y < res.height; ++y)
+  {
+    int min_x = res.width;
+    int max_x = -1;
+    for (int x = 0; x < res.width; ++x)
+    {
+      if (single_geom.pixels[static_cast<std::size_t>(y) * res.width + x].tri_id != 0u)
+      {
+        min_x = std::min(min_x, x);
+        max_x = std::max(max_x, x);
+      }
+    }
+    for (int x = min_x; x <= max_x; ++x)
+    {
+      EXPECT_EQ(single_geom.pixels[static_cast<std::size_t>(y) * res.width + x].tri_id, 1u)
+          << "Interior near-clip diagonal pinhole at (" << x << ", " << y << ")";
+    }
+  }
 }
 
 TEST(DepthPeelingTest, OccludedInnerTriangleDepthGradientMatchesFiniteDiff)
@@ -639,6 +683,15 @@ void verify_d3d12_peeling_parity(d3d12::Context &ctx)
   clip_opts.clip_near_plane = true;
   clip_opts.near_w_epsilon = 0.05f;
   check_case("near_clip", mesh_clip, std::span<const Mat4>(&p_mvp, 1), std::span<const Viewport>(&vp64, 1), {64, 64}, 2, clip_opts, 2);
+
+  // Near-clip quad split with index ordering i2 < i0 < i1 (no interior diagonal pinhole & CPU/D3D12 parity)
+  const std::vector<float> clip_single_pos = {
+      -0.8f,  0.7f,  1.2f,
+      -0.8f, -0.7f, -0.6f,
+       0.8f,  0.7f,  1.2f};
+  const std::vector<uint32_t> clip_single_idx = {1, 2, 0};
+  MeshView mesh_clip_single{clip_single_pos, clip_single_idx};
+  check_case("near_clip_i2_lt_i0_lt_i1", mesh_clip_single, std::span<const Mat4>(&p_mvp, 1), std::span<const Viewport>(&vp64, 1), {64, 64}, 2, clip_opts, 1);
 
   // 5. GPU-resident rasterize_layers_gpu & rasterize_peel_layer_gpu exact parity
   constexpr Resolution res64{64, 64};
