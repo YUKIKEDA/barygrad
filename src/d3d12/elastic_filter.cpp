@@ -218,12 +218,15 @@ Result<void> elastic_filter_brute_gpu_impl(
     GpuBuffer &b_rhs,
     GpuBuffer &b_lhs,
     const ElasticFilterOptions &opts,
-    GpuBuffer *b_rad)
+    GpuBuffer *b_rad,
+    GpuBuffer *b_src_comp,
+    GpuBuffer *b_qry_comp)
 {
   auto *impl = ctx.impl();
   auto *dev = impl->device.Get();
   const ::barygrad::detail::ElasticKernelCoeffs coeffs =
       ::barygrad::detail::compute_elastic_kernel_coeffs(opts.nu);
+  const bool has_comp = (b_src_comp != nullptr && b_qry_comp != nullptr);
   const uint64_t tdr_limit = impl->auto_tdr_work_limit();
   const uint64_t work_per_q = std::max<uint64_t>(1ULL, static_cast<uint64_t>(num_sources) / 16ULL);
   const std::size_t raw_max_q = static_cast<std::size_t>(std::max<uint64_t>(256ULL, tdr_limit / work_per_q));
@@ -245,6 +248,8 @@ Result<void> elastic_filter_brute_gpu_impl(
       if (!rad_srv)
         return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate scratch radius dummy buffer"});
     }
+    GpuBuffer *src_comp_srv = has_comp ? b_src_comp : &b_src;
+    GpuBuffer *qry_comp_srv = has_comp ? b_qry_comp : &b_qry;
 
     ElasticFilterBruteCb cb_data{};
     cb_data.num_sources = static_cast<uint32_t>(num_sources);
@@ -257,6 +262,7 @@ Result<void> elastic_filter_brute_gpu_impl(
     cb_data.half_a = coeffs.half_a;
     cb_data.b_val = coeffs.b_val;
     cb_data.inv_denom = coeffs.inv_denom;
+    cb_data.use_components = has_comp ? 1u : 0u;
 
     auto *cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
     if (!cb)
@@ -266,6 +272,11 @@ Result<void> elastic_filter_brute_gpu_impl(
     transition(cmd, b_qry, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     transition(cmd, b_rhs, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     transition(cmd, *rad_srv, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    if (has_comp)
+    {
+      transition(cmd, *src_comp_srv, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      transition(cmd, *qry_comp_srv, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
     transition_uav(cmd, b_lhs);
 
     cmd->SetPipelineState(impl->pso(ShaderId::ElasticFilterBrute));
@@ -274,6 +285,8 @@ Result<void> elastic_filter_brute_gpu_impl(
     cmd->SetComputeRootShaderResourceView(kRootSrv1, b_qry.gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv2, b_rhs.gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv3, rad_srv->gpu_va());
+    cmd->SetComputeRootShaderResourceView(kRootSrv4, src_comp_srv->gpu_va());
+    cmd->SetComputeRootShaderResourceView(kRootSrv5, qry_comp_srv->gpu_va());
     cmd->SetComputeRootUnorderedAccessView(kRootUav0, b_lhs.gpu_va());
 
     const std::size_t q_groups = (q_len + 255ULL) / 256ULL;
@@ -299,10 +312,12 @@ Result<void> elastic_filter_gpu(
     const DeviceBuffer &in_rhs,
     DeviceBuffer &out_lhs,
     const ElasticFilterOptions &opts,
-    const DeviceBuffer *source_radii)
+    const DeviceBuffer *source_radii,
+    const DeviceBuffer *component_ids)
 {
   return elastic_filter_gpu(
-      ctx, num_vertices, positions, num_vertices, positions, in_rhs, out_lhs, opts, source_radii);
+      ctx, num_vertices, positions, num_vertices, positions, in_rhs, out_lhs, opts,
+      source_radii, component_ids, component_ids);
 }
 
 Result<void> elastic_filter(
@@ -312,7 +327,9 @@ Result<void> elastic_filter(
     std::span<const float> in_rhs,
     std::span<float> out_lhs,
     const ElasticFilterOptions &opts,
-    std::span<const float> source_radii)
+    std::span<const float> source_radii,
+    std::span<const uint32_t> source_component_ids,
+    std::span<const uint32_t> query_component_ids)
 {
   if (auto ok = require_valid_host_op(ctx); !ok)
     return ok;
@@ -329,6 +346,26 @@ Result<void> elastic_filter(
     return std::unexpected(Error{ErrorCode::DimensionMismatch, "in_rhs span too small for source count"});
   if (out_lhs.size() < nw * 3)
     return std::unexpected(Error{ErrorCode::DimensionMismatch, "out_lhs span too small for query count"});
+
+  if (source_component_ids.empty() != query_component_ids.empty())
+  {
+    return std::unexpected(Error{
+        ErrorCode::InvalidArgument,
+        "source_component_ids and query_component_ids must either both be provided or both be empty"});
+  }
+  if (opts.isolate_connected_components && source_component_ids.empty() && (nv > 0 || nw > 0))
+  {
+    return std::unexpected(Error{
+        ErrorCode::InvalidArgument,
+        "isolate_connected_components requires component_ids when calling standalone elastic_filter; extract via extract_connected_components or pass triangle indices"});
+  }
+  if (!source_component_ids.empty())
+  {
+    if (source_component_ids.size() != nv)
+      return std::unexpected(Error{ErrorCode::DimensionMismatch, "source_component_ids length must match source count"});
+    if (query_component_ids.size() != nw)
+      return std::unexpected(Error{ErrorCode::DimensionMismatch, "query_component_ids length must match query count"});
+  }
 
   if (opts.radius_mode == ElasticRadiusMode::PerVertex)
   {
@@ -378,9 +415,36 @@ Result<void> elastic_filter(
     rad_ptr = &d_rad;
   }
 
+  DeviceBuffer d_src_comp;
+  DeviceBuffer d_qry_comp;
+  const DeviceBuffer *src_comp_ptr = nullptr;
+  const DeviceBuffer *qry_comp_ptr = nullptr;
+  if (!source_component_ids.empty())
+  {
+    auto r = DeviceBuffer::from_span(ctx, source_component_ids.subspan(0, nv));
+    if (!r) return std::unexpected(r.error());
+    d_src_comp = std::move(*r);
+    src_comp_ptr = &d_src_comp;
+    if (query_component_ids.data() == source_component_ids.data() && nw == nv)
+    {
+      qry_comp_ptr = &d_src_comp;
+    }
+    else
+    {
+      auto rq = DeviceBuffer::from_span(ctx, query_component_ids.subspan(0, nw));
+      if (!rq) return std::unexpected(rq.error());
+      d_qry_comp = std::move(*rq);
+      qry_comp_ptr = &d_qry_comp;
+    }
+  }
+
   const DeviceBuffer &qry_ref = self_queries ? *d_src : d_qry;
-  if (auto ok = elastic_filter_gpu(ctx, nv, *d_src, nw, qry_ref, *d_rhs, *d_lhs, opts, rad_ptr); !ok)
+  if (auto ok = elastic_filter_gpu(
+          ctx, nv, *d_src, nw, qry_ref, *d_rhs, *d_lhs, opts, rad_ptr, src_comp_ptr, qry_comp_ptr);
+      !ok)
+  {
     return ok;
+  }
 
   return d_lhs->download(ctx, out_lhs.subspan(0, nw * 3));
 }
@@ -391,9 +455,11 @@ Result<void> elastic_filter(
     std::span<const float> in_rhs,
     std::span<float> out_lhs,
     const ElasticFilterOptions &opts,
-    std::span<const float> source_radii)
+    std::span<const float> source_radii,
+    std::span<const uint32_t> component_ids)
 {
-  return elastic_filter(ctx, positions, positions, in_rhs, out_lhs, opts, source_radii);
+  return elastic_filter(
+      ctx, positions, positions, in_rhs, out_lhs, opts, source_radii, component_ids, component_ids);
 }
 
 } // namespace barygrad::d3d12

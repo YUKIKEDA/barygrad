@@ -1004,4 +1004,95 @@ def test_depth_peeling_and_torch_depth_peeler():
         run_torch(bg.d3d12.Context())
 
 
+def test_elastic_component_isolation():
+    # Two disconnected triangles close in 3D space; comp 0 has zero RHS so isolated filter stays strictly zero.
+    pos = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [0.4, 0.0, 0.0],
+            [0.0, 0.4, 0.0],
+            [0.05, 0.05, 0.05],
+            [0.45, 0.05, 0.05],
+            [0.05, 0.45, 0.05],
+            [0.9, 0.9, 0.0],  # isolated vertex (comp 2)
+        ],
+        dtype=np.float32,
+    )
+    idx = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.uint32)
+    comp_mesh, nc_mesh = bg.cpu.extract_connected_components(pos, idx)
+    comp_idx, nc_idx = bg.cpu.extract_connected_components(pos.shape[0], idx)
+    csr = bg.cpu.build_graph_laplacian(pos.shape[0], idx)
+    comp_csr, nc_csr = bg.cpu.extract_connected_components(csr)
+    assert nc_mesh == 3 and nc_idx == 3 and nc_csr == 3
+    np.testing.assert_array_equal(comp_mesh, np.array([0, 0, 0, 1, 1, 1, 2], dtype=np.uint32))
+    np.testing.assert_array_equal(comp_idx, comp_mesh)
+    np.testing.assert_array_equal(comp_csr, comp_mesh)
+
+    rhs = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, -0.5, 0.25],
+            [0.5, 0.25, -0.5],
+            [-0.25, 1.0, 0.5],
+            [0.0, 0.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    opts = bg.ElasticFilterOptions(
+        enabled=True,
+        fixed_radius=0.5,
+        method=bg.ElasticFilterMethod.BRUTE_FORCE,
+        isolate_connected_components=True,
+    )
+    cpu_iso = bg.cpu.elastic_filter(pos, rhs, opts=opts, component_ids=comp_mesh)
+    assert np.all(cpu_iso[:3] == 0.0)
+    assert np.all(cpu_iso[6] == 0.0)
+    ref_c1 = bg.cpu.elastic_filter(
+        pos[3:6],
+        rhs[3:6],
+        opts=bg.ElasticFilterOptions(fixed_radius=0.5, method=bg.ElasticFilterMethod.BRUTE_FORCE),
+    )
+    np.testing.assert_allclose(cpu_iso[3:6], ref_c1, rtol=1e-5, atol=1e-6)
+
+    with pytest.raises(ValueError):
+        bg.cpu.elastic_filter(pos, rhs, opts=opts)
+
+    if bg.HAS_D3D12:
+        ctx = bg.d3d12.Context()
+        gpu_iso = bg.d3d12.elastic_filter(ctx, pos, rhs, opts=opts, component_ids=comp_mesh)
+        np.testing.assert_allclose(gpu_iso, cpu_iso, rtol=1e-5, atol=1e-6)
+
+        res = bg.Resolution(16, 16)
+        mvp = np.eye(4, dtype=np.float32)
+        attr = np.ones((7, 3), dtype=np.float32)
+        cfg = bg.d3d12.OptimizerPipelineConfig()
+        cfg.elastic_filter = opts
+        opt = bg.d3d12.Optimizer(ctx, res, 3)
+        opt.set_pipeline_config(cfg)
+        opt.set_scene(pos, idx, attr, mvp)
+        opt.set_target_image(np.zeros((16, 16, 3), dtype=np.float32))
+        opt.run(1, 0.01)
+        opt.set_elastic_filter_components(np.zeros((7,), dtype=np.uint32))
+        opt.run(1, 0.01)
+        opt.set_elastic_filter_components(None)
+        opt.run(1, 0.01)
+
+    try:
+        import torch
+        import barygrad.torch as bgt
+    except ImportError:
+        return
+
+    t_pos = torch.tensor(pos, requires_grad=True)
+    y = bgt.elastic_grad_filter(t_pos, opts=opts, indices=idx)
+    loss = (y[3:6] * torch.tensor(rhs[3:6])).sum()
+    loss.backward()
+    assert t_pos.grad is not None
+    assert torch.all(t_pos.grad[:3] == 0.0)
+    assert torch.all(t_pos.grad[6] == 0.0)
+
+
+
 

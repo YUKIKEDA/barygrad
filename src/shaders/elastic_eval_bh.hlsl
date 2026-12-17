@@ -12,7 +12,9 @@ cbuffer Constants : register(b0)
   float half_a;
   float b_val;
   float inv_denom;
-  uint3 _pad;
+  uint use_components;
+  uint self_queries;
+  uint _pad;
 };
 
 StructuredBuffer<float> qry_pos : register(t0);
@@ -22,6 +24,8 @@ StructuredBuffer<float4> sorted_rhs : register(t3);
 StructuredBuffer<uint> node_topo : register(t4);
 StructuredBuffer<float4> node_data : register(t5);
 RWStructuredBuffer<float> out_lhs : register(u0);
+RWStructuredBuffer<uint2> node_comp : register(u1);
+RWStructuredBuffer<uint2> sorted_qkeys : register(u2);
 
 static const uint kGridStride1D = 65535u * 256u;
 
@@ -70,6 +74,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
   {
     uint qi = qry_perm[query_offset + k];
     float3 w = float3(qry_pos[3u * qi + 0u], qry_pos[3u * qi + 1u], qry_pos[3u * qi + 2u]);
+    uint qc = (use_components != 0u)
+                  ? ((self_queries != 0u) ? asuint(sorted_rhs[query_offset + k].w) : sorted_qkeys[query_offset + k].y)
+                  : 0u;
     float3 acc = float3(0.0f, 0.0f, 0.0f);
 
     int u = 0;
@@ -79,13 +86,23 @@ void main(uint3 dtid : SV_DispatchThreadID)
       uint left_or_start = node_topo[4u * uu + 0u];
       uint right_or_cnt = node_topo[4u * uu + 1u];
       int skip = (int)node_topo[4u * uu + 3u];
+      uint2 nc = (use_components != 0u) ? node_comp[uu] : uint2(0u, 0u);
+      if (use_components != 0u && (qc < nc.x || qc > nc.y))
+      {
+        u = skip;
+        continue;
+      }
 
       if (uu >= internal_count)
       {
+        bool check_leaf_comp = (use_components != 0u) && (nc.x != nc.y);
         for (uint i = 0u; i < right_or_cnt; ++i)
         {
+          float4 rhs4 = sorted_rhs[left_or_start + i];
+          if (check_leaf_comp && asuint(rhs4.w) != qc)
+            continue;
           float4 pe = sorted_pos_eps[left_or_start + i];
-          float3 rhs = sorted_rhs[left_or_start + i].xyz;
+          float3 rhs = rhs4.xyz;
           float3 r = w - pe.xyz;
           float e2 = pe.w * pe.w;
           float r2e = dot(r, r) + e2;
@@ -100,6 +117,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
       }
       else
       {
+        bool node_pure = (use_components == 0u) || (nc.x == nc.y);
         uint nb = 6u * uu;
         float4 d0 = node_data[nb + 0u];
         float4 d1 = node_data[nb + 1u];
@@ -107,7 +125,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float3 diff = w - c;
         float dist2 = dot(diff, diff);
         float rad = d1.w;
-        if (dist2 > rad * rad * inv_theta2)
+        if (node_pure && dist2 > rad * rad * inv_theta2)
         {
           acc += eval_m2p(w, nb);
           u = skip;

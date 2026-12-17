@@ -280,10 +280,12 @@ void refit_lbvh_moments(
     std::span<const float> sorted_fx,
     std::span<const float> sorted_fy,
     std::span<const float> sorted_fz,
+    std::span<const uint32_t> sorted_src_comp,
     std::span<const int32_t> bfs_order,
     std::vector<NodeT> &nodes)
 {
   const std::size_t internal_count = num_leaves - 1;
+  const bool has_comp = !sorted_src_comp.empty();
 
   parallel_for(
       num_leaves,
@@ -296,6 +298,7 @@ void refit_lbvh_moments(
         const float * __restrict fxp = sorted_fx.data();
         const float * __restrict fyp = sorted_fy.data();
         const float * __restrict fzp = sorted_fz.data();
+        const uint32_t * __restrict compp = has_comp ? sorted_src_comp.data() : nullptr;
 
         for (std::size_t l = begin; l < end; ++l)
         {
@@ -304,6 +307,8 @@ void refit_lbvh_moments(
           const uint32_t e = static_cast<uint32_t>(std::min(nv, (l + 1) * leaf_size));
           leaf.start = s;
           leaf.count = e - s;
+          uint32_t cmin = (compp != nullptr && s < e) ? compp[s] : 0u;
+          uint32_t cmax = cmin;
 
           float bmin[3]{std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()};
           float bmax[3]{-std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()};
@@ -313,6 +318,12 @@ void refit_lbvh_moments(
 
           for (uint32_t k = s; k < e; ++k)
           {
+            if (compp != nullptr)
+            {
+              const uint32_t ck = compp[k];
+              if (ck < cmin) cmin = ck;
+              if (ck > cmax) cmax = ck;
+            }
             const float px = pxp[k], py = pyp[k], pz = pzp[k];
             bmin[0] = std::min(bmin[0], px);
             bmin[1] = std::min(bmin[1], py);
@@ -351,6 +362,8 @@ void refit_lbvh_moments(
           leaf.center[1] = cy;
           leaf.center[2] = cz;
           leaf.radius = std::sqrt(hx * hx + hy * hy + hz * hz);
+          leaf.comp_min = cmin;
+          leaf.comp_max = cmax;
           leaf.mean_eps2 = static_cast<float>(eps2_sum / static_cast<double>(std::max<uint32_t>(leaf.count, 1u)));
           leaf.q[0] = static_cast<float>(q0);
           leaf.q[1] = static_cast<float>(q1);
@@ -398,6 +411,8 @@ void refit_lbvh_moments(
     const NodeT &l = nodes[static_cast<std::size_t>(p.left)];
     const NodeT &r = nodes[static_cast<std::size_t>(p.right)];
     p.count = l.count + r.count;
+    p.comp_min = std::min(l.comp_min, r.comp_min);
+    p.comp_max = std::max(l.comp_max, r.comp_max);
     for (int d = 0; d < 3; ++d)
     {
       p.bmin[d] = std::min(l.bmin[d], r.bmin[d]);
@@ -606,6 +621,7 @@ inline void eval_m2p_cluster_avx2(
     const float * __restrict qx,
     const float * __restrict qy,
     const float * __restrict qz,
+    const uint32_t * __restrict q_comp_p,
     const NodeT &node,
     const ElasticKernelCoeffs &c,
     uint32_t multipole_order,
@@ -675,6 +691,15 @@ inline void eval_m2p_cluster_avx2(
       fz = _mm256_add_ps(fz, _mm256_fmadd_ps(ab_d3, uz, _mm256_fmsub_ps(s3, rz, _mm256_mul_ps(b_d3, _mm256_fmadd_ps(tr, rz, vz)))));
     }
 
+    if (q_comp_p != nullptr)
+    {
+      const __m256i qci = _mm256_load_si256(reinterpret_cast<const __m256i *>(q_comp_p + off));
+      const __m256 mask = _mm256_castsi256_ps(_mm256_cmpeq_epi32(qci, _mm256_set1_epi32(static_cast<int>(node.comp_min))));
+      fx = _mm256_and_ps(fx, mask);
+      fy = _mm256_and_ps(fy, mask);
+      fz = _mm256_and_ps(fz, mask);
+    }
+
     _mm256_store_ps(ax + off, _mm256_fmadd_ps(cinv_denom, fx, _mm256_load_ps(ax + off)));
     _mm256_store_ps(ay + off, _mm256_fmadd_ps(cinv_denom, fy, _mm256_load_ps(ay + off)));
     _mm256_store_ps(az + off, _mm256_fmadd_ps(cinv_denom, fz, _mm256_load_ps(az + off)));
@@ -688,6 +713,7 @@ inline void eval_leaf_p2p_cluster_avx2(
     const float * __restrict qx,
     const float * __restrict qy,
     const float * __restrict qz,
+    const uint32_t * __restrict q_comp_p,
     const NodeT &leaf,
     const float * __restrict sx_p,
     const float * __restrict sy_p,
@@ -696,6 +722,7 @@ inline void eval_leaf_p2p_cluster_avx2(
     const float * __restrict fx_p,
     const float * __restrict fy_p,
     const float * __restrict fz_p,
+    const uint32_t * __restrict src_comp_p,
     const ElasticKernelCoeffs &c,
     float * __restrict ax,
     float * __restrict ay,
@@ -712,6 +739,9 @@ inline void eval_leaf_p2p_cluster_avx2(
     const __m256 wx0 = _mm256_load_ps(qx + off0);
     const __m256 wy0 = _mm256_load_ps(qy + off0);
     const __m256 wz0 = _mm256_load_ps(qz + off0);
+    const __m256i qci0 = (q_comp_p != nullptr)
+                             ? _mm256_load_si256(reinterpret_cast<const __m256i *>(q_comp_p + off0))
+                             : _mm256_setzero_si256();
     __m256 ax0 = _mm256_load_ps(ax + off0);
     __m256 ay0 = _mm256_load_ps(ay + off0);
     __m256 az0 = _mm256_load_ps(az + off0);
@@ -722,6 +752,9 @@ inline void eval_leaf_p2p_cluster_avx2(
       const __m256 wx1 = _mm256_load_ps(qx + off1);
       const __m256 wy1 = _mm256_load_ps(qy + off1);
       const __m256 wz1 = _mm256_load_ps(qz + off1);
+      const __m256i qci1 = (q_comp_p != nullptr)
+                               ? _mm256_load_si256(reinterpret_cast<const __m256i *>(q_comp_p + off1))
+                               : _mm256_setzero_si256();
       __m256 ax1 = _mm256_load_ps(ax + off1);
       __m256 ay1 = _mm256_load_ps(ay + off1);
       __m256 az1 = _mm256_load_ps(az + off1);
@@ -738,6 +771,9 @@ inline void eval_leaf_p2p_cluster_avx2(
         const __m256 fx = _mm256_set1_ps(fx_p[j]);
         const __m256 fy = _mm256_set1_ps(fy_p[j]);
         const __m256 fz = _mm256_set1_ps(fz_p[j]);
+        const __m256i vsc = (src_comp_p != nullptr)
+                                ? _mm256_set1_epi32(static_cast<int>(src_comp_p[j]))
+                                : _mm256_setzero_si256();
 
         // batch 0
         {
@@ -747,8 +783,14 @@ inline void eval_leaf_p2p_cluster_avx2(
           const __m256 r2 = _mm256_fmadd_ps(rx, rx, _mm256_fmadd_ps(ry, ry, _mm256_fmadd_ps(rz, rz, e2)));
           const __m256 inv_r = rsqrt_nr1_ps(r2);
           const __m256 inv_r3 = _mm256_mul_ps(_mm256_mul_ps(inv_r, inv_r), inv_r);
-          const __m256 ci = _mm256_mul_ps(nrm, _mm256_fmadd_ps(ca_mb, inv_r, _mm256_mul_ps(chalf_a, _mm256_mul_ps(e2, inv_r3))));
-          const __m256 crr = _mm256_mul_ps(_mm256_mul_ps(nrm, cb_val), inv_r3);
+          __m256 ci = _mm256_mul_ps(nrm, _mm256_fmadd_ps(ca_mb, inv_r, _mm256_mul_ps(chalf_a, _mm256_mul_ps(e2, inv_r3))));
+          __m256 crr = _mm256_mul_ps(_mm256_mul_ps(nrm, cb_val), inv_r3);
+          if (src_comp_p != nullptr && q_comp_p != nullptr)
+          {
+            const __m256 mask = _mm256_castsi256_ps(_mm256_cmpeq_epi32(vsc, qci0));
+            ci = _mm256_and_ps(ci, mask);
+            crr = _mm256_and_ps(crr, mask);
+          }
           const __m256 s_rr = _mm256_mul_ps(crr, _mm256_fmadd_ps(rx, fx, _mm256_fmadd_ps(ry, fy, _mm256_mul_ps(rz, fz))));
           ax0 = _mm256_fmadd_ps(ci, fx, _mm256_fmadd_ps(s_rr, rx, ax0));
           ay0 = _mm256_fmadd_ps(ci, fy, _mm256_fmadd_ps(s_rr, ry, ay0));
@@ -762,8 +804,14 @@ inline void eval_leaf_p2p_cluster_avx2(
           const __m256 r2 = _mm256_fmadd_ps(rx, rx, _mm256_fmadd_ps(ry, ry, _mm256_fmadd_ps(rz, rz, e2)));
           const __m256 inv_r = rsqrt_nr1_ps(r2);
           const __m256 inv_r3 = _mm256_mul_ps(_mm256_mul_ps(inv_r, inv_r), inv_r);
-          const __m256 ci = _mm256_mul_ps(nrm, _mm256_fmadd_ps(ca_mb, inv_r, _mm256_mul_ps(chalf_a, _mm256_mul_ps(e2, inv_r3))));
-          const __m256 crr = _mm256_mul_ps(_mm256_mul_ps(nrm, cb_val), inv_r3);
+          __m256 ci = _mm256_mul_ps(nrm, _mm256_fmadd_ps(ca_mb, inv_r, _mm256_mul_ps(chalf_a, _mm256_mul_ps(e2, inv_r3))));
+          __m256 crr = _mm256_mul_ps(_mm256_mul_ps(nrm, cb_val), inv_r3);
+          if (src_comp_p != nullptr && q_comp_p != nullptr)
+          {
+            const __m256 mask = _mm256_castsi256_ps(_mm256_cmpeq_epi32(vsc, qci1));
+            ci = _mm256_and_ps(ci, mask);
+            crr = _mm256_and_ps(crr, mask);
+          }
           const __m256 s_rr = _mm256_mul_ps(crr, _mm256_fmadd_ps(rx, fx, _mm256_fmadd_ps(ry, fy, _mm256_mul_ps(rz, fz))));
           ax1 = _mm256_fmadd_ps(ci, fx, _mm256_fmadd_ps(s_rr, rx, ax1));
           ay1 = _mm256_fmadd_ps(ci, fy, _mm256_fmadd_ps(s_rr, ry, ay1));
@@ -788,8 +836,15 @@ inline void eval_leaf_p2p_cluster_avx2(
         const __m256 r2 = _mm256_fmadd_ps(rx, rx, _mm256_fmadd_ps(ry, ry, _mm256_fmadd_ps(rz, rz, e2)));
         const __m256 inv_r = rsqrt_nr1_ps(r2);
         const __m256 inv_r3 = _mm256_mul_ps(_mm256_mul_ps(inv_r, inv_r), inv_r);
-        const __m256 ci = _mm256_mul_ps(nrm, _mm256_fmadd_ps(ca_mb, inv_r, _mm256_mul_ps(chalf_a, _mm256_mul_ps(e2, inv_r3))));
-        const __m256 crr = _mm256_mul_ps(_mm256_mul_ps(nrm, cb_val), inv_r3);
+        __m256 ci = _mm256_mul_ps(nrm, _mm256_fmadd_ps(ca_mb, inv_r, _mm256_mul_ps(chalf_a, _mm256_mul_ps(e2, inv_r3))));
+        __m256 crr = _mm256_mul_ps(_mm256_mul_ps(nrm, cb_val), inv_r3);
+        if (src_comp_p != nullptr && q_comp_p != nullptr)
+        {
+          const __m256i vsc = _mm256_set1_epi32(static_cast<int>(src_comp_p[j]));
+          const __m256 mask = _mm256_castsi256_ps(_mm256_cmpeq_epi32(vsc, qci0));
+          ci = _mm256_and_ps(ci, mask);
+          crr = _mm256_and_ps(crr, mask);
+        }
         const __m256 fx = _mm256_set1_ps(fx_p[j]);
         const __m256 fy = _mm256_set1_ps(fy_p[j]);
         const __m256 fz = _mm256_set1_ps(fz_p[j]);
@@ -812,6 +867,7 @@ inline void eval_leaf_p2p_soa_avx2(
     float wx,
     float wy,
     float wz,
+    uint32_t q_comp,
     const NodeT &leaf,
     const float * __restrict sx_p,
     const float * __restrict sy_p,
@@ -820,6 +876,7 @@ inline void eval_leaf_p2p_soa_avx2(
     const float * __restrict fx_p,
     const float * __restrict fy_p,
     const float * __restrict fz_p,
+    const uint32_t * __restrict src_comp_p,
     const ElasticKernelCoeffs &c,
     double &ax_out,
     double &ay_out,
@@ -834,6 +891,7 @@ inline void eval_leaf_p2p_soa_avx2(
   const __m256 chalf_a = _mm256_set1_ps(c.half_a);
   const __m256 cb_val = _mm256_set1_ps(c.b_val);
   const __m256 cinv_denom = _mm256_set1_ps(c.inv_denom);
+  const __m256i vqc = _mm256_set1_epi32(static_cast<int>(q_comp));
   __m256 vax = _mm256_setzero_ps();
   __m256 vay = _mm256_setzero_ps();
   __m256 vaz = _mm256_setzero_ps();
@@ -850,8 +908,15 @@ inline void eval_leaf_p2p_soa_avx2(
     const __m256 r2 = _mm256_fmadd_ps(rx, rx, _mm256_fmadd_ps(ry, ry, _mm256_fmadd_ps(rz, rz, e2)));
     const __m256 inv_r = rsqrt_nr1_ps(r2);
     const __m256 inv_r3 = _mm256_mul_ps(_mm256_mul_ps(inv_r, inv_r), inv_r);
-    const __m256 ci = _mm256_mul_ps(nrm, _mm256_fmadd_ps(ca_mb, inv_r, _mm256_mul_ps(chalf_a, _mm256_mul_ps(e2, inv_r3))));
-    const __m256 crr = _mm256_mul_ps(_mm256_mul_ps(nrm, cb_val), inv_r3);
+    __m256 ci = _mm256_mul_ps(nrm, _mm256_fmadd_ps(ca_mb, inv_r, _mm256_mul_ps(chalf_a, _mm256_mul_ps(e2, inv_r3))));
+    __m256 crr = _mm256_mul_ps(_mm256_mul_ps(nrm, cb_val), inv_r3);
+    if (src_comp_p != nullptr)
+    {
+      const __m256 mask = _mm256_castsi256_ps(
+          _mm256_cmpeq_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(src_comp_p + j)), vqc));
+      ci = _mm256_and_ps(ci, mask);
+      crr = _mm256_and_ps(crr, mask);
+    }
     const __m256 fx = _mm256_loadu_ps(fx_p + j);
     const __m256 fy = _mm256_loadu_ps(fy_p + j);
     const __m256 fz = _mm256_loadu_ps(fz_p + j);
@@ -866,6 +931,8 @@ inline void eval_leaf_p2p_soa_avx2(
   double az = static_cast<double>(hsum256_ps(vaz));
   for (; j < end; ++j)
   {
+    if (src_comp_p != nullptr && src_comp_p[j] != q_comp)
+      continue;
     const float rx = wx - sx_p[j];
     const float ry = wy - sy_p[j];
     const float rz = wz - sz_p[j];
@@ -899,12 +966,15 @@ void elastic_filter_brute_tile_range_avx2(
     const float * __restrict rhs_p,
     const float * __restrict eps2_p,
     const float * __restrict norm_p,
+    const uint32_t * __restrict src_comp_p,
+    const uint32_t * __restrict qry_comp_p,
     const ElasticKernelCoeffs &coeffs,
     float * __restrict lhs_p) noexcept
 {
   const __m256 ca_mb = _mm256_set1_ps(coeffs.a_minus_b);
   const __m256 chalf_a = _mm256_set1_ps(coeffs.half_a);
   const __m256 cb_val = _mm256_set1_ps(coeffs.b_val);
+  const bool use_comp = (src_comp_p != nullptr && qry_comp_p != nullptr);
 
   for (std::size_t tid = t_begin; tid < t_end; ++tid)
   {
@@ -915,9 +985,12 @@ void elastic_filter_brute_tile_range_avx2(
       for (std::size_t q = q0; q < q0 + cnt; ++q)
       {
         const float wx = qry_p[3 * q + 0], wy = qry_p[3 * q + 1], wz = qry_p[3 * q + 2];
+        const uint32_t qc = use_comp ? qry_comp_p[q] : 0u;
         double ax = 0.0, ay = 0.0, az = 0.0;
         for (std::size_t j = 0; j < nv; ++j)
         {
+          if (use_comp && src_comp_p[j] != qc)
+            continue;
           const float rx = wx - src_p[3 * j + 0];
           const float ry = wy - src_p[3 * j + 1];
           const float rz = wz - src_p[3 * j + 2];
@@ -942,17 +1015,21 @@ void elastic_filter_brute_tile_range_avx2(
     }
 
     alignas(32) float qx[16], qy[16], qz[16];
+    alignas(32) uint32_t qc_buf[16]{};
     for (std::size_t k = 0; k < cnt; ++k)
     {
       qx[k] = qry_p[3 * (q0 + k) + 0];
       qy[k] = qry_p[3 * (q0 + k) + 1];
       qz[k] = qry_p[3 * (q0 + k) + 2];
+      if (use_comp)
+        qc_buf[k] = qry_comp_p[q0 + k];
     }
     for (std::size_t k = cnt; k < 16ULL; ++k)
     {
       qx[k] = qx[0];
       qy[k] = qy[0];
       qz[k] = qz[0];
+      qc_buf[k] = qc_buf[0];
     }
 
     const __m256 wx0 = _mm256_load_ps(qx);
@@ -961,6 +1038,8 @@ void elastic_filter_brute_tile_range_avx2(
     const __m256 wx1 = _mm256_load_ps(qx + 8);
     const __m256 wy1 = _mm256_load_ps(qy + 8);
     const __m256 wz1 = _mm256_load_ps(qz + 8);
+    const __m256i vqc0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(qc_buf));
+    const __m256i vqc1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(qc_buf + 8));
     __m256 ax0 = _mm256_setzero_ps(), ay0 = _mm256_setzero_ps(), az0 = _mm256_setzero_ps();
     __m256 ax1 = _mm256_setzero_ps(), ay1 = _mm256_setzero_ps(), az1 = _mm256_setzero_ps();
     const bool do_hi = (cnt > 8ULL);
@@ -975,6 +1054,7 @@ void elastic_filter_brute_tile_range_avx2(
       const __m256 fx = _mm256_set1_ps(rhs_p[3 * j + 0]);
       const __m256 fy = _mm256_set1_ps(rhs_p[3 * j + 1]);
       const __m256 fz = _mm256_set1_ps(rhs_p[3 * j + 2]);
+      const __m256i vsc = use_comp ? _mm256_set1_epi32(static_cast<int>(src_comp_p[j])) : _mm256_setzero_si256();
 
       {
         const __m256 rx = _mm256_sub_ps(wx0, sx);
@@ -983,8 +1063,14 @@ void elastic_filter_brute_tile_range_avx2(
         const __m256 r2 = _mm256_fmadd_ps(rx, rx, _mm256_fmadd_ps(ry, ry, _mm256_fmadd_ps(rz, rz, e2)));
         const __m256 inv_r = rsqrt_nr1_ps(r2);
         const __m256 inv_r3 = _mm256_mul_ps(_mm256_mul_ps(inv_r, inv_r), inv_r);
-        const __m256 ci = _mm256_mul_ps(nrm, _mm256_fmadd_ps(ca_mb, inv_r, _mm256_mul_ps(chalf_a, _mm256_mul_ps(e2, inv_r3))));
-        const __m256 crr = _mm256_mul_ps(_mm256_mul_ps(nrm, cb_val), inv_r3);
+        __m256 ci = _mm256_mul_ps(nrm, _mm256_fmadd_ps(ca_mb, inv_r, _mm256_mul_ps(chalf_a, _mm256_mul_ps(e2, inv_r3))));
+        __m256 crr = _mm256_mul_ps(_mm256_mul_ps(nrm, cb_val), inv_r3);
+        if (use_comp)
+        {
+          const __m256 mask = _mm256_castsi256_ps(_mm256_cmpeq_epi32(vsc, vqc0));
+          ci = _mm256_and_ps(ci, mask);
+          crr = _mm256_and_ps(crr, mask);
+        }
         const __m256 s_rr = _mm256_mul_ps(crr, _mm256_fmadd_ps(rx, fx, _mm256_fmadd_ps(ry, fy, _mm256_mul_ps(rz, fz))));
         ax0 = _mm256_fmadd_ps(ci, fx, _mm256_fmadd_ps(s_rr, rx, ax0));
         ay0 = _mm256_fmadd_ps(ci, fy, _mm256_fmadd_ps(s_rr, ry, ay0));
@@ -998,8 +1084,14 @@ void elastic_filter_brute_tile_range_avx2(
         const __m256 r2 = _mm256_fmadd_ps(rx, rx, _mm256_fmadd_ps(ry, ry, _mm256_fmadd_ps(rz, rz, e2)));
         const __m256 inv_r = rsqrt_nr1_ps(r2);
         const __m256 inv_r3 = _mm256_mul_ps(_mm256_mul_ps(inv_r, inv_r), inv_r);
-        const __m256 ci = _mm256_mul_ps(nrm, _mm256_fmadd_ps(ca_mb, inv_r, _mm256_mul_ps(chalf_a, _mm256_mul_ps(e2, inv_r3))));
-        const __m256 crr = _mm256_mul_ps(_mm256_mul_ps(nrm, cb_val), inv_r3);
+        __m256 ci = _mm256_mul_ps(nrm, _mm256_fmadd_ps(ca_mb, inv_r, _mm256_mul_ps(chalf_a, _mm256_mul_ps(e2, inv_r3))));
+        __m256 crr = _mm256_mul_ps(_mm256_mul_ps(nrm, cb_val), inv_r3);
+        if (use_comp)
+        {
+          const __m256 mask = _mm256_castsi256_ps(_mm256_cmpeq_epi32(vsc, vqc1));
+          ci = _mm256_and_ps(ci, mask);
+          crr = _mm256_and_ps(crr, mask);
+        }
         const __m256 s_rr = _mm256_mul_ps(crr, _mm256_fmadd_ps(rx, fx, _mm256_fmadd_ps(ry, fy, _mm256_mul_ps(rz, fz))));
         ax1 = _mm256_fmadd_ps(ci, fx, _mm256_fmadd_ps(s_rr, rx, ax1));
         ay1 = _mm256_fmadd_ps(ci, fy, _mm256_fmadd_ps(s_rr, ry, ay1));
@@ -1030,6 +1122,8 @@ void elastic_filter_brute_avx2(
     const float * __restrict rhs_p,
     const float * __restrict eps2_p,
     const float * __restrict norm_p,
+    const uint32_t * __restrict src_comp_p,
+    const uint32_t * __restrict qry_comp_p,
     const ElasticKernelCoeffs &coeffs,
     float * __restrict lhs_p)
 {
@@ -1041,7 +1135,7 @@ void elastic_filter_brute_avx2(
       [&](std::size_t t_begin, std::size_t t_end)
       {
         elastic_filter_brute_tile_range_avx2(
-            t_begin, t_end, nv, nw, src_p, qry_p, rhs_p, eps2_p, norm_p, coeffs, lhs_p);
+            t_begin, t_end, nv, nw, src_p, qry_p, rhs_p, eps2_p, norm_p, src_comp_p, qry_comp_p, coeffs, lhs_p);
       },
       tile_min_chunk);
 }
@@ -1052,6 +1146,7 @@ inline void eval_leaf_p2p(
     float wx,
     float wy,
     float wz,
+    uint32_t q_comp,
     const NodeT &leaf,
     std::span<const float> sorted_px,
     std::span<const float> sorted_py,
@@ -1060,6 +1155,7 @@ inline void eval_leaf_p2p(
     std::span<const float> sorted_fx,
     std::span<const float> sorted_fy,
     std::span<const float> sorted_fz,
+    const uint32_t *sorted_src_comp,
     const ElasticKernelCoeffs &c,
     double &ax,
     double &ay,
@@ -1068,6 +1164,8 @@ inline void eval_leaf_p2p(
   const uint32_t end = leaf.start + leaf.count;
   for (uint32_t j = leaf.start; j < end; ++j)
   {
+    if (sorted_src_comp != nullptr && sorted_src_comp[j] != q_comp)
+      continue;
     const float rx = wx - sorted_px[j];
     const float ry = wy - sorted_py[j];
     const float rz = wz - sorted_pz[j];
@@ -1095,7 +1193,9 @@ inline void eval_leaf_p2p(
     std::span<const float> in_rhs,
     std::span<float> out_lhs,
     const ElasticFilterOptions &opts,
-    std::span<const float> source_radii)
+    std::span<const float> source_radii,
+    std::span<const uint32_t> source_component_ids,
+    std::span<const uint32_t> query_component_ids)
 {
   const std::size_t nv = source_positions.size() / 3;
   const std::size_t nw = query_positions.size() / 3;
@@ -1118,11 +1218,14 @@ inline void eval_leaf_p2p(
   float *lhs_p = out_lhs.data();
   const float *eps2_p = eps2_buf.data();
   const float *norm_p = norm_buf.data();
+  const bool use_comp = !source_component_ids.empty();
+  const uint32_t *src_comp_p = use_comp ? source_component_ids.data() : nullptr;
+  const uint32_t *qry_comp_p = use_comp ? query_component_ids.data() : nullptr;
 
 #if BARYGRAD_X86_64
   if (cpu_has_avx2_fma() && nw >= 8ULL)
   {
-    elastic_filter_brute_avx2(nv, nw, src_p, qry_p, rhs_p, eps2_p, norm_p, coeffs, lhs_p);
+    elastic_filter_brute_avx2(nv, nw, src_p, qry_p, rhs_p, eps2_p, norm_p, src_comp_p, qry_comp_p, coeffs, lhs_p);
     return {};
   }
 #endif
@@ -1137,10 +1240,13 @@ inline void eval_leaf_p2p(
           const float wx = qry_p[3 * i + 0];
           const float wy = qry_p[3 * i + 1];
           const float wz = qry_p[3 * i + 2];
+          const uint32_t qc = use_comp ? qry_comp_p[i] : 0u;
           double ax = 0.0, ay = 0.0, az = 0.0;
 
           for (std::size_t j = 0; j < nv; ++j)
           {
+            if (use_comp && src_comp_p[j] != qc)
+              continue;
             const float rx = wx - src_p[3 * j + 0];
             const float ry = wy - src_p[3 * j + 1];
             const float rz = wz - src_p[3 * j + 2];
@@ -1173,6 +1279,17 @@ inline void eval_leaf_p2p(
   return {};
 }
 
+[[nodiscard]] inline uint64_t hash_component_ids(std::span<const uint32_t> comp_ids) noexcept
+{
+  uint64_t h = 14695981039346656037ULL ^ static_cast<uint64_t>(comp_ids.size());
+  for (const uint32_t c : comp_ids)
+  {
+    h ^= static_cast<uint64_t>(c);
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
 [[nodiscard]] Result<void> validate_and_resolve_elastic_inputs(
     std::span<const float> &source_positions,
     std::span<const float> &query_positions,
@@ -1180,6 +1297,8 @@ inline void eval_leaf_p2p(
     std::span<float> out_lhs,
     const ElasticFilterOptions &opts,
     std::span<const float> &source_radii,
+    std::span<const uint32_t> source_component_ids,
+    std::span<const uint32_t> query_component_ids,
     std::size_t &out_nv,
     std::size_t &out_nw,
     std::vector<float> &tmp_src,
@@ -1200,6 +1319,26 @@ inline void eval_leaf_p2p(
     return std::unexpected(Error{ErrorCode::DimensionMismatch, "in_rhs span too small for source count"});
   if (out_lhs.size() < out_nw * 3)
     return std::unexpected(Error{ErrorCode::DimensionMismatch, "out_lhs span too small for query count"});
+
+  if (source_component_ids.empty() != query_component_ids.empty())
+  {
+    return std::unexpected(Error{
+        ErrorCode::InvalidArgument,
+        "source_component_ids and query_component_ids must either both be provided or both be empty"});
+  }
+  if (opts.isolate_connected_components && source_component_ids.empty() && (out_nv > 0 || out_nw > 0))
+  {
+    return std::unexpected(Error{
+        ErrorCode::InvalidArgument,
+        "isolate_connected_components requires component_ids when calling standalone elastic_filter; extract via extract_connected_components or pass triangle indices"});
+  }
+  if (!source_component_ids.empty())
+  {
+    if (source_component_ids.size() != out_nv)
+      return std::unexpected(Error{ErrorCode::DimensionMismatch, "source_component_ids length must match source count"});
+    if (query_component_ids.size() != out_nw)
+      return std::unexpected(Error{ErrorCode::DimensionMismatch, "query_component_ids length must match query count"});
+  }
 
   if (opts.radius_mode == ElasticRadiusMode::PerVertex)
   {
@@ -1353,6 +1492,8 @@ Result<void> adaptive_vertex_radii(
 void ElasticFilter::invalidate_topology() noexcept
 {
   ws_.nv = 0;
+  ws_.cached_has_comp = false;
+  ws_.cached_comp_hash = 0;
   ws_.call_count = 0;
 }
 
@@ -1367,12 +1508,15 @@ Result<void> ElasticFilter::apply(
     std::span<const float> in_rhs,
     std::span<float> out_lhs,
     const ElasticFilterOptions &opts,
-    std::span<const float> source_radii)
+    std::span<const float> source_radii,
+    std::span<const uint32_t> source_component_ids,
+    std::span<const uint32_t> query_component_ids)
 {
   std::size_t nv = 0, nw = 0;
   std::vector<float> tmp_src, tmp_qry, tmp_rhs, tmp_rad;
   if (auto ok = validate_and_resolve_elastic_inputs(
           source_positions, query_positions, in_rhs, out_lhs, opts, source_radii,
+          source_component_ids, query_component_ids,
           nv, nw, tmp_src, tmp_qry, tmp_rhs, tmp_rad);
       !ok)
   {
@@ -1396,21 +1540,29 @@ Result<void> ElasticFilter::apply(
   if (resolved == ElasticFilterMethod::BruteForce || nv <= opts.leaf_size)
   {
     ws_.last_stats = ElasticFilterStats{nv, nv > 0 ? 1u : 0u, nv > 0 ? 1u : 0u, 0u, ws_.topology_builds, ws_.moment_refits};
-    return elastic_filter_brute_cpu(source_positions, query_positions, in_rhs, out_lhs, opts, source_radii);
+    return elastic_filter_brute_cpu(
+        source_positions, query_positions, in_rhs, out_lhs, opts, source_radii,
+        source_component_ids, query_component_ids);
   }
 
-  const bool self_queries = (query_positions.data() == source_positions.data() && nw == nv);
+  const bool has_comp = !source_component_ids.empty();
+  const uint64_t comp_hash = has_comp ? hash_component_ids(source_component_ids.first(nv)) : 0ULL;
+  const bool self_queries =
+      (query_positions.data() == source_positions.data() && nw == nv) &&
+      (!has_comp || query_component_ids.data() == source_component_ids.data());
   const bool need_rebuild =
       (ws_.nv != nv) ||
       (ws_.leaf_size != opts.leaf_size) ||
+      (ws_.cached_has_comp != has_comp) ||
+      (has_comp && ws_.cached_comp_hash != comp_hash) ||
       ((ws_.call_count % opts.rebuild_interval) == 0);
 
   const uint32_t B = opts.leaf_size;
   const std::size_t num_leaves = (nv + B - 1) / B;
   const std::size_t num_nodes = 2 * num_leaves - 1;
 
-  const bool src_use32 = (nv <= 16'777'216ULL);
-  const bool qry_use32 = (nw <= 16'777'216ULL);
+  const bool src_use32 = (!has_comp) && (nv <= 16'777'216ULL);
+  const bool qry_use32 = (!has_comp) && (nw <= 16'777'216ULL);
   const bool use_avx2 = cpu_has_avx2_fma();
 
   float bmin[3]{std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()};
@@ -1476,6 +1628,8 @@ Result<void> ElasticFilter::apply(
   {
     ws_.nv = nv;
     ws_.leaf_size = B;
+    ws_.cached_has_comp = has_comp;
+    ws_.cached_comp_hash = comp_hash;
     ws_.src_perm.resize(nv);
 
     auto build_karras = [&](const auto &leaf_keys)
@@ -1559,11 +1713,15 @@ Result<void> ElasticFilter::apply(
       parallel_for(nv, [&](std::size_t begin, std::size_t end)
       {
         const float * __restrict p = source_positions.data();
+        const uint32_t * __restrict cp = has_comp ? source_component_ids.data() : nullptr;
         uint64_t * __restrict kp = ws_.src_keys.data();
         uint32_t * __restrict vp = ws_.src_perm.data();
         for (std::size_t j = begin; j < end; ++j)
         {
-          kp[j] = encode_morton_63(p[3 * j + 0], p[3 * j + 1], p[3 * j + 2], bmin, inv_extent);
+          kp[j] = (cp != nullptr)
+                      ? ((static_cast<uint64_t>(cp[j]) << 32) |
+                         static_cast<uint64_t>(encode_morton_32(p[3 * j + 0], p[3 * j + 1], p[3 * j + 2], bmin, inv_extent)))
+                      : encode_morton_63(p[3 * j + 0], p[3 * j + 1], p[3 * j + 2], bmin, inv_extent);
           vp[j] = static_cast<uint32_t>(j);
         }
       }, 2048);
@@ -1621,6 +1779,7 @@ Result<void> ElasticFilter::apply(
   ws_.sorted_fx.resize(nv);
   ws_.sorted_fy.resize(nv);
   ws_.sorted_fz.resize(nv);
+  ws_.sorted_src_comp.resize(has_comp ? nv : 0ULL);
   parallel_for(nv, [&](std::size_t begin, std::size_t end)
   {
     const uint32_t * __restrict perm = ws_.src_perm.data();
@@ -1628,6 +1787,7 @@ Result<void> ElasticFilter::apply(
     const float * __restrict rh = in_rhs.data();
     const bool per_vtx = (opts.radius_mode == ElasticRadiusMode::PerVertex);
     const float * __restrict rad = source_radii.data();
+    const uint32_t * __restrict comp_in = has_comp ? source_component_ids.data() : nullptr;
     float * __restrict opx = ws_.sorted_px.data();
     float * __restrict opy = ws_.sorted_py.data();
     float * __restrict opz = ws_.sorted_pz.data();
@@ -1635,6 +1795,7 @@ Result<void> ElasticFilter::apply(
     float * __restrict ofx = ws_.sorted_fx.data();
     float * __restrict ofy = ws_.sorted_fy.data();
     float * __restrict ofz = ws_.sorted_fz.data();
+    uint32_t * __restrict ocomp = has_comp ? ws_.sorted_src_comp.data() : nullptr;
     for (std::size_t k = begin; k < end; ++k)
     {
       const uint32_t src_i = perm[k];
@@ -1646,13 +1807,16 @@ Result<void> ElasticFilter::apply(
       ofx[k] = rh[3 * src_i + 0];
       ofy[k] = rh[3 * src_i + 1];
       ofz[k] = rh[3 * src_i + 2];
+      if (ocomp != nullptr)
+        ocomp[k] = comp_in[src_i];
     }
   }, 2048);
 
   refit_lbvh_moments(
       nv, num_leaves, B, opts.multipole_order,
       ws_.sorted_px, ws_.sorted_py, ws_.sorted_pz, ws_.sorted_eps,
-      ws_.sorted_fx, ws_.sorted_fy, ws_.sorted_fz, ws_.bfs_order, ws_.nodes);
+      ws_.sorted_fx, ws_.sorted_fy, ws_.sorted_fz, ws_.sorted_src_comp,
+      ws_.bfs_order, ws_.nodes);
   ++ws_.moment_refits;
   ++ws_.call_count;
 
@@ -1681,11 +1845,15 @@ Result<void> ElasticFilter::apply(
       parallel_for(nw, [&](std::size_t begin, std::size_t end)
       {
         const float * __restrict q = query_positions.data();
+        const uint32_t * __restrict cq = has_comp ? query_component_ids.data() : nullptr;
         uint64_t * __restrict kq = ws_.qry_keys.data();
         uint32_t * __restrict pq = ws_.qry_perm.data();
         for (std::size_t i = begin; i < end; ++i)
         {
-          kq[i] = encode_morton_63(q[3 * i + 0], q[3 * i + 1], q[3 * i + 2], bmin, inv_extent);
+          kq[i] = (cq != nullptr)
+                      ? ((static_cast<uint64_t>(cq[i]) << 32) |
+                         static_cast<uint64_t>(encode_morton_32(q[3 * i + 0], q[3 * i + 1], q[3 * i + 2], bmin, inv_extent)))
+                      : encode_morton_63(q[3 * i + 0], q[3 * i + 1], q[3 * i + 2], bmin, inv_extent);
           pq[i] = static_cast<uint32_t>(i);
         }
       }, 2048);
@@ -1698,6 +1866,8 @@ Result<void> ElasticFilter::apply(
   const ElasticKernelCoeffs coeffs = compute_elastic_kernel_coeffs(opts.nu);
   const float inv_theta = 1.0f / opts.theta;
   const float theta2 = opts.theta * opts.theta;
+  const uint32_t *src_comp_sorted = has_comp ? ws_.sorted_src_comp.data() : nullptr;
+  const uint32_t *qry_comp_raw = has_comp ? query_component_ids.data() : nullptr;
 
   if (resolved == ElasticFilterMethod::BarnesHut)
   {
@@ -1711,42 +1881,50 @@ Result<void> ElasticFilter::apply(
             const float wx = query_positions[3 * qi + 0];
             const float wy = query_positions[3 * qi + 1];
             const float wz = query_positions[3 * qi + 2];
+            const uint32_t qc = has_comp ? qry_comp_raw[qi] : 0u;
             double ax = 0.0, ay = 0.0, az = 0.0;
 
             int32_t u = 0;
             while (u >= 0)
             {
               const auto &nd = ws_.nodes[static_cast<std::size_t>(u)];
+              if (has_comp && (qc < nd.comp_min || qc > nd.comp_max))
+              {
+                u = nd.skip_next;
+                continue;
+              }
               if (nd.left < 0)
               {
+                const uint32_t *leaf_comp_p = (has_comp && nd.comp_min != nd.comp_max) ? src_comp_sorted : nullptr;
 #if BARYGRAD_X86_64
                 if (use_avx2 && nd.count >= 8u)
                 {
                   eval_leaf_p2p_soa_avx2(
-                      wx, wy, wz, nd,
+                      wx, wy, wz, qc, nd,
                       ws_.sorted_px.data(), ws_.sorted_py.data(), ws_.sorted_pz.data(),
                       ws_.sorted_eps.data(),
                       ws_.sorted_fx.data(), ws_.sorted_fy.data(), ws_.sorted_fz.data(),
-                      coeffs, ax, ay, az);
+                      leaf_comp_p, coeffs, ax, ay, az);
                 }
                 else
 #endif
                 {
                   eval_leaf_p2p(
-                      wx, wy, wz, nd,
+                      wx, wy, wz, qc, nd,
                       ws_.sorted_px, ws_.sorted_py, ws_.sorted_pz, ws_.sorted_eps,
-                      ws_.sorted_fx, ws_.sorted_fy, ws_.sorted_fz, coeffs, ax, ay, az);
+                      ws_.sorted_fx, ws_.sorted_fy, ws_.sorted_fz, leaf_comp_p, coeffs, ax, ay, az);
                 }
                 u = nd.skip_next;
               }
               else
               {
+                const bool node_pure = !has_comp || (nd.comp_min == nd.comp_max);
                 const float dx = wx - nd.center[0];
                 const float dy = wy - nd.center[1];
                 const float dz = wz - nd.center[2];
                 const float dist2 = dx * dx + dy * dy + dz * dz;
                 const float thresh = nd.radius * inv_theta;
-                if (dist2 > thresh * thresh)
+                if (node_pure && dist2 > thresh * thresh)
                 {
                   eval_m2p_node(wx, wy, wz, nd, coeffs, opts.multipole_order, ax, ay, az);
                   u = nd.skip_next;
@@ -1782,13 +1960,23 @@ Result<void> ElasticFilter::apply(
             alignas(32) float qy[kClusterSize];
             alignas(32) float qz[kClusterSize];
             alignas(32) uint32_t qids[kClusterSize];
+            alignas(32) uint32_t qcomp[kClusterSize]{};
 
             float tmin[3]{std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()};
             float tmax[3]{-std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()};
+            uint32_t q_cmin = has_comp ? qry_comp_raw[q_perm[q_start]] : 0u;
+            uint32_t q_cmax = q_cmin;
             for (std::size_t k = 0; k < q_cnt; ++k)
             {
               const uint32_t qi = q_perm[q_start + k];
               qids[k] = qi;
+              if (has_comp)
+              {
+                const uint32_t qc = qry_comp_raw[qi];
+                qcomp[k] = qc;
+                if (qc < q_cmin) q_cmin = qc;
+                if (qc > q_cmax) q_cmax = qc;
+              }
               const float wx = query_positions[3 * qi + 0];
               const float wy = query_positions[3 * qi + 1];
               const float wz = query_positions[3 * qi + 2];
@@ -1809,7 +1997,9 @@ Result<void> ElasticFilter::apply(
               qx[k] = qx[0];
               qy[k] = qy[0];
               qz[k] = qz[0];
+              qcomp[k] = qcomp[0];
             }
+            const bool q_cluster_pure = !has_comp || (q_cmin == q_cmax);
 
             const float tc[3]{
                 0.5f * (tmin[0] + tmax[0]),
@@ -1833,6 +2023,12 @@ Result<void> ElasticFilter::apply(
               while (u >= 0)
               {
                 const auto &nd = ws_.nodes[static_cast<std::size_t>(u)];
+                if (has_comp && (q_cmax < nd.comp_min || q_cmin > nd.comp_max))
+                {
+                  u = nd.skip_next;
+                  continue;
+                }
+                const bool node_pure = !has_comp || (nd.comp_min == nd.comp_max);
                 const float dcx = tc[0] - nd.center[0];
                 const float dcy = tc[1] - nd.center[1];
                 const float dcz = tc[2] - nd.center[2];
@@ -1841,16 +2037,19 @@ Result<void> ElasticFilter::apply(
                 if (nd.left >= 0)
                 {
                   const float mac_sum = (nd.radius + 1.5f * tr) * inv_theta;
-                  if (d_center2 > mac_sum * mac_sum)
+                  if (node_pure && q_cluster_pure && (!has_comp || nd.comp_min == q_cmin) &&
+                      d_center2 > mac_sum * mac_sum)
                   {
                     eval_m2l_node(tc, nd, coeffs, opts.multipole_order, l0, jmat);
                     u = nd.skip_next;
                     continue;
                   }
                   const float r2_s = nd.radius * nd.radius;
-                  if (r2_s < theta2 * point_to_aabb_dist2(nd.center[0], nd.center[1], nd.center[2], tmin, tmax))
+                  if (node_pure &&
+                      r2_s < theta2 * point_to_aabb_dist2(nd.center[0], nd.center[1], nd.center[2], tmin, tmax))
                   {
-                    eval_m2p_cluster_avx2(q_vecs, qx, qy, qz, nd, coeffs, opts.multipole_order, ax, ay, az);
+                    const uint32_t *qcp = (has_comp && !q_cluster_pure) ? qcomp : nullptr;
+                    eval_m2p_cluster_avx2(q_vecs, qx, qy, qz, qcp, nd, coeffs, opts.multipole_order, ax, ay, az);
                     u = nd.skip_next;
                     continue;
                   }
@@ -1858,11 +2057,13 @@ Result<void> ElasticFilter::apply(
                 }
                 else
                 {
+                  const bool exact_all = !has_comp || (node_pure && q_cluster_pure && nd.comp_min == q_cmin);
                   eval_leaf_p2p_cluster_avx2(
-                      q_vecs, qx, qy, qz, nd,
+                      q_vecs, qx, qy, qz, exact_all ? nullptr : qcomp, nd,
                       ws_.sorted_px.data(), ws_.sorted_py.data(), ws_.sorted_pz.data(),
                       ws_.sorted_eps.data(),
                       ws_.sorted_fx.data(), ws_.sorted_fy.data(), ws_.sorted_fz.data(),
+                      exact_all ? nullptr : src_comp_sorted,
                       coeffs, ax, ay, az);
                   u = nd.skip_next;
                 }
@@ -1890,6 +2091,12 @@ Result<void> ElasticFilter::apply(
               while (u >= 0)
               {
                 const auto &nd = ws_.nodes[static_cast<std::size_t>(u)];
+                if (has_comp && (q_cmax < nd.comp_min || q_cmin > nd.comp_max))
+                {
+                  u = nd.skip_next;
+                  continue;
+                }
+                const bool node_pure = !has_comp || (nd.comp_min == nd.comp_max);
                 const float dcx = tc[0] - nd.center[0];
                 const float dcy = tc[1] - nd.center[1];
                 const float dcz = tc[2] - nd.center[2];
@@ -1898,17 +2105,21 @@ Result<void> ElasticFilter::apply(
                 if (nd.left >= 0)
                 {
                   const float mac_sum = (nd.radius + 1.5f * tr) * inv_theta;
-                  if (d_center2 > mac_sum * mac_sum)
+                  if (node_pure && q_cluster_pure && (!has_comp || nd.comp_min == q_cmin) &&
+                      d_center2 > mac_sum * mac_sum)
                   {
                     eval_m2l_node(tc, nd, coeffs, opts.multipole_order, l0, jmat);
                     u = nd.skip_next;
                     continue;
                   }
                   const float r2_s = nd.radius * nd.radius;
-                  if (r2_s < theta2 * point_to_aabb_dist2(nd.center[0], nd.center[1], nd.center[2], tmin, tmax))
+                  if (node_pure &&
+                      r2_s < theta2 * point_to_aabb_dist2(nd.center[0], nd.center[1], nd.center[2], tmin, tmax))
                   {
                     for (std::size_t k = 0; k < q_cnt; ++k)
                     {
+                      if (has_comp && qcomp[k] != nd.comp_min)
+                        continue;
                       eval_m2p_node(
                           qx[k], qy[k], qz[k], nd, coeffs, opts.multipole_order,
                           local_acc[3 * k + 0], local_acc[3 * k + 1], local_acc[3 * k + 2]);
@@ -1920,12 +2131,13 @@ Result<void> ElasticFilter::apply(
                 }
                 else
                 {
+                  const uint32_t *leaf_comp_p = (has_comp && !node_pure) ? src_comp_sorted : nullptr;
                   for (std::size_t k = 0; k < q_cnt; ++k)
                   {
                     eval_leaf_p2p(
-                        qx[k], qy[k], qz[k], nd,
+                        qx[k], qy[k], qz[k], qcomp[k], nd,
                         ws_.sorted_px, ws_.sorted_py, ws_.sorted_pz, ws_.sorted_eps,
-                        ws_.sorted_fx, ws_.sorted_fy, ws_.sorted_fz, coeffs,
+                        ws_.sorted_fx, ws_.sorted_fy, ws_.sorted_fz, leaf_comp_p, coeffs,
                         local_acc[3 * k + 0], local_acc[3 * k + 1], local_acc[3 * k + 2]);
                   }
                   u = nd.skip_next;
@@ -1958,6 +2170,7 @@ Result<void> ElasticFilter::apply(
       ws_.src_keys32_tmp.capacity() * sizeof(uint32_t) +
       ws_.src_perm.capacity() * sizeof(uint32_t) +
       ws_.src_perm_tmp.capacity() * sizeof(uint32_t) +
+      ws_.sorted_src_comp.capacity() * sizeof(uint32_t) +
       ws_.sorted_px.capacity() * sizeof(float) * 6ULL +
       ws_.sorted_eps.capacity() * sizeof(float) +
       ws_.nodes.capacity() * sizeof(Workspace::Node) +
@@ -1973,9 +2186,12 @@ Result<void> ElasticFilter::apply(
     std::span<const float> in_rhs,
     std::span<float> out_lhs,
     const ElasticFilterOptions &opts,
-    std::span<const float> source_radii)
+    std::span<const float> source_radii,
+    std::span<const uint32_t> component_ids)
 {
-  return apply(positions, positions, in_rhs, out_lhs, opts, source_radii);
+  return apply(
+      positions, positions, in_rhs, out_lhs, opts, source_radii,
+      component_ids, component_ids);
 }
 
 Result<void> elastic_filter(
@@ -1984,12 +2200,15 @@ Result<void> elastic_filter(
     std::span<const float> in_rhs,
     std::span<float> out_lhs,
     const ElasticFilterOptions &opts,
-    std::span<const float> source_radii)
+    std::span<const float> source_radii,
+    std::span<const uint32_t> source_component_ids,
+    std::span<const uint32_t> query_component_ids)
 {
   std::size_t nv = 0, nw = 0;
   std::vector<float> tmp_src, tmp_qry, tmp_rhs, tmp_rad;
   if (auto ok = validate_and_resolve_elastic_inputs(
           source_positions, query_positions, in_rhs, out_lhs, opts, source_radii,
+          source_component_ids, query_component_ids,
           nv, nw, tmp_src, tmp_qry, tmp_rhs, tmp_rad);
       !ok)
   {
@@ -2011,10 +2230,16 @@ Result<void> elastic_filter(
                    : ElasticFilterMethod::FastMultipole;
   }
   if (resolved == ElasticFilterMethod::BruteForce || nv <= opts.leaf_size)
-    return elastic_filter_brute_cpu(source_positions, query_positions, in_rhs, out_lhs, opts, source_radii);
+  {
+    return elastic_filter_brute_cpu(
+        source_positions, query_positions, in_rhs, out_lhs, opts, source_radii,
+        source_component_ids, query_component_ids);
+  }
 
   ElasticFilter filter;
-  return filter.apply(source_positions, query_positions, in_rhs, out_lhs, opts, source_radii);
+  return filter.apply(
+      source_positions, query_positions, in_rhs, out_lhs, opts, source_radii,
+      source_component_ids, query_component_ids);
 }
 
 Result<void> elastic_filter(
@@ -2022,9 +2247,12 @@ Result<void> elastic_filter(
     std::span<const float> in_rhs,
     std::span<float> out_lhs,
     const ElasticFilterOptions &opts,
-    std::span<const float> source_radii)
+    std::span<const float> source_radii,
+    std::span<const uint32_t> component_ids)
 {
-  return elastic_filter(positions, positions, in_rhs, out_lhs, opts, source_radii);
+  return elastic_filter(
+      positions, positions, in_rhs, out_lhs, opts, source_radii,
+      component_ids, component_ids);
 }
 
 } // namespace barygrad::cpu

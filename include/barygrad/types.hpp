@@ -290,6 +290,8 @@ namespace barygrad
         uint32_t leaf_size = 32;
         /// @brief 空間ソートと木構造トポロジを再利用する間隔（`>= 1`、1 より大きいと区間内は座標・モーメント再集約のみ実行）。
         uint32_t rebuild_interval = 1;
+        /// @brief `true` の場合、連結成分（または明示指定のグループ ID）を跨ぐ長距離・近傍のフィルタ結合を完全に遮断する。
+        bool isolate_connected_components = false;
     };
 
     /// @brief 空間階層構造を用いた弾性グリーン関数フィルターのビルド・再利用診断情報。

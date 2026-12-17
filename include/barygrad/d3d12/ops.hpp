@@ -1046,7 +1046,9 @@ namespace barygrad::d3d12
         const DeviceBuffer &in_rhs,
         DeviceBuffer &out_lhs,
         const ElasticFilterOptions &opts = {},
-        const DeviceBuffer *source_radii = nullptr);
+        const DeviceBuffer *source_radii = nullptr,
+        const DeviceBuffer *source_component_ids = nullptr,
+        const DeviceBuffer *query_component_ids = nullptr);
 
     /// @brief GPU 常駐バッファ上で自己メッシュ（`query == source`）に対する弾性フィルターを適用する。
     [[nodiscard]] Result<void> elastic_filter_gpu(
@@ -1056,7 +1058,8 @@ namespace barygrad::d3d12
         const DeviceBuffer &in_rhs,
         DeviceBuffer &out_lhs,
         const ElasticFilterOptions &opts = {},
-        const DeviceBuffer *source_radii = nullptr);
+        const DeviceBuffer *source_radii = nullptr,
+        const DeviceBuffer *component_ids = nullptr);
 
     /// @brief ホスト入出力で D3D12 による弾性グリーン関数フィルター（総当たり版）を実行する。
     [[nodiscard]] Result<void> elastic_filter(
@@ -1066,7 +1069,9 @@ namespace barygrad::d3d12
         std::span<const float> in_rhs,
         std::span<float> out_lhs,
         const ElasticFilterOptions &opts = {},
-        std::span<const float> source_radii = {});
+        std::span<const float> source_radii = {},
+        std::span<const uint32_t> source_component_ids = {},
+        std::span<const uint32_t> query_component_ids = {});
 
     /// @brief ホスト入出力で自己メッシュに対する D3D12 弾性フィルターを実行する。
     [[nodiscard]] Result<void> elastic_filter(
@@ -1075,7 +1080,8 @@ namespace barygrad::d3d12
         std::span<const float> in_rhs,
         std::span<float> out_lhs,
         const ElasticFilterOptions &opts = {},
-        std::span<const float> source_radii = {});
+        std::span<const float> source_radii = {},
+        std::span<const uint32_t> component_ids = {});
 
     /// @brief LBVH・モートン木・多重極作業バッファを GPU 上に保持し最大 10M 頂点規模まで高速実行する D3D12 弾性フィルター。
     class GpuElasticFilter
@@ -1112,7 +1118,9 @@ namespace barygrad::d3d12
             const DeviceBuffer &in_rhs,
             DeviceBuffer &out_lhs,
             const ElasticFilterOptions &opts = {},
-            const DeviceBuffer *source_radii = nullptr);
+            const DeviceBuffer *source_radii = nullptr,
+            const DeviceBuffer *source_component_ids = nullptr,
+            const DeviceBuffer *query_component_ids = nullptr);
 
         /// @brief 自己メッシュ（`query == source`）に対する GPU 常駐弾性フィルター適用。
         [[nodiscard]] Result<void> apply_gpu(
@@ -1122,7 +1130,8 @@ namespace barygrad::d3d12
             const DeviceBuffer &in_rhs,
             DeviceBuffer &out_lhs,
             const ElasticFilterOptions &opts = {},
-            const DeviceBuffer *source_radii = nullptr);
+            const DeviceBuffer *source_radii = nullptr,
+            const DeviceBuffer *component_ids = nullptr);
 
         /// @brief ホスト入出力で再利用可能 GPU 弾性フィルターを実行する。
         [[nodiscard]] Result<void> apply(
@@ -1132,7 +1141,9 @@ namespace barygrad::d3d12
             std::span<const float> in_rhs,
             std::span<float> out_lhs,
             const ElasticFilterOptions &opts = {},
-            std::span<const float> source_radii = {});
+            std::span<const float> source_radii = {},
+            std::span<const uint32_t> source_component_ids = {},
+            std::span<const uint32_t> query_component_ids = {});
 
         /// @brief 自己メッシュに対するホスト入出力版。
         [[nodiscard]] Result<void> apply(
@@ -1141,7 +1152,8 @@ namespace barygrad::d3d12
             std::span<const float> in_rhs,
             std::span<float> out_lhs,
             const ElasticFilterOptions &opts = {},
-            std::span<const float> source_radii = {});
+            std::span<const float> source_radii = {},
+            std::span<const uint32_t> component_ids = {});
 
         /// @cond INTERNAL
         struct Impl;

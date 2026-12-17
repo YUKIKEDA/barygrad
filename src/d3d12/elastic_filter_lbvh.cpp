@@ -26,6 +26,8 @@ struct GpuElasticFilter::Impl
   std::size_t workspace_bytes = 0;
 
   std::size_t active_nv = 0;
+  bool cached_has_comp = false;
+  ID3D12Resource *cached_src_comp_res = nullptr;
   uint64_t call_count = 0;
   uint64_t topology_builds = 0;
   uint64_t moment_refits = 0;
@@ -45,6 +47,7 @@ struct GpuElasticFilter::Impl
   GpuBuffer d_leaf_keys;      // cap_leaves * 8 B
   GpuBuffer d_node_topo;      // cap_nodes * 16 B
   GpuBuffer d_node_data;      // cap_nodes * 96 B
+  GpuBuffer d_node_comp;      // cap_nodes * 8 B
   GpuBuffer d_visit_flags;    // cap_leaves * 4 B
 
   [[nodiscard]] Result<void> ensure_uav(
@@ -68,6 +71,7 @@ struct GpuElasticFilter::Impl
       std::size_t req_sources,
       std::size_t req_queries,
       bool need_qry_perm,
+      bool need_64bit_keys,
       ScratchPool *retire_pool)
   {
     if (req_sources > kMaxGpuRadixSortElements || req_queries > kMaxGpuRadixSortElements)
@@ -85,7 +89,7 @@ struct GpuElasticFilter::Impl
     const std::size_t hist_entries = 256ULL * num_tiles;
     const std::size_t num_scan_blocks = std::max<std::size_t>(1ULL, (hist_entries + 1023ULL) / 1024ULL);
 
-    const std::size_t key_stride = (new_max <= 16'777'216ULL) ? 4ULL : 8ULL;
+    const std::size_t key_stride = (need_64bit_keys || new_max > 16'777'216ULL) ? 8ULL : 4ULL;
     if (auto ok = ensure_uav(d_bounds, 16ULL, retire_pool); !ok) return ok;
     if (auto ok = ensure_uav(d_partial_bbox, 2048ULL * 16ULL, retire_pool); !ok) return ok;
     if (auto ok = ensure_uav(d_keys_a, new_max * key_stride, retire_pool); !ok) return ok;
@@ -103,6 +107,7 @@ struct GpuElasticFilter::Impl
     if (auto ok = ensure_uav(d_leaf_keys, new_leaves * 8ULL, retire_pool); !ok) return ok;
     if (auto ok = ensure_uav(d_node_topo, new_nodes * 16ULL, retire_pool); !ok) return ok;
     if (auto ok = ensure_uav(d_node_data, new_nodes * 96ULL, retire_pool); !ok) return ok;
+    if (auto ok = ensure_uav(d_node_comp, new_nodes * 8ULL, retire_pool); !ok) return ok;
     if (auto ok = ensure_uav(d_visit_flags, new_leaves * 4ULL, retire_pool); !ok) return ok;
 
     cap_sources = new_src;
@@ -115,7 +120,7 @@ struct GpuElasticFilter::Impl
         d_tile_hist.size_bytes + d_scan_blocks.size_bytes +
         d_sorted_pos_eps.size_bytes + d_sorted_rhs.size_bytes +
         d_leaf_keys.size_bytes + d_node_topo.size_bytes +
-        d_node_data.size_bytes + d_visit_flags.size_bytes);
+        d_node_data.size_bytes + d_node_comp.size_bytes + d_visit_flags.size_bytes);
     return {};
   }
 };
@@ -247,6 +252,17 @@ namespace
 namespace detail
 {
 
+Result<void> elastic_filter_ensure_capacity(
+    GpuElasticFilter::Impl &ws,
+    std::size_t req_sources,
+    std::size_t req_queries,
+    bool need_qry_perm,
+    bool need_64bit_keys,
+    ScratchPool *retire_pool)
+{
+  return ws.ensure_capacity(req_sources, req_queries, need_qry_perm, need_64bit_keys, retire_pool);
+}
+
 Result<void> elastic_filter_accel_record(
     Context::Impl *cimpl,
     GpuElasticFilter::Impl &ws,
@@ -261,18 +277,26 @@ Result<void> elastic_filter_accel_record(
     std::size_t query_offset,
     std::size_t query_count,
     bool do_build_and_moments,
-    bool do_sort_queries)
+    bool do_sort_queries,
+    GpuBuffer *b_src_comp,
+    GpuBuffer *b_qry_comp)
 {
   auto *dev = cimpl->device.Get();
   auto *cmd = cimpl->cmd_list.Get();
   constexpr std::size_t kMorton32MaxPoints = 16'777'216ULL;
-  const bool self_queries = (&b_qry == &b_src && num_queries == num_sources);
-  const bool use_32bit_morton = (std::max(num_sources, self_queries ? 0ULL : num_queries) <= kMorton32MaxPoints);
+  const bool has_comp = (b_src_comp != nullptr && b_qry_comp != nullptr);
+  const bool self_queries =
+      (&b_qry == &b_src && num_queries == num_sources) &&
+      (!has_comp || b_qry_comp == b_src_comp);
+  const bool use_32bit_morton =
+      (!has_comp) && (std::max(num_sources, self_queries ? 0ULL : num_queries) <= kMorton32MaxPoints);
   const std::size_t num_leaves = (num_sources + 31ULL) / 32ULL;
   const std::size_t num_nodes = 2ULL * num_leaves - 1ULL;
 
   const bool need_rebuild =
       (ws.active_nv != num_sources) ||
+      (ws.cached_has_comp != has_comp) ||
+      (has_comp && ws.cached_src_comp_res != b_src_comp->resource.Get()) ||
       ((ws.call_count % opts.rebuild_interval) == 0ULL);
 
   GpuBuffer *rad_srv = b_rad;
@@ -288,6 +312,8 @@ Result<void> elastic_filter_accel_record(
     if (need_rebuild)
     {
       ws.active_nv = num_sources;
+      ws.cached_has_comp = has_comp;
+      ws.cached_src_comp_res = has_comp ? b_src_comp->resource.Get() : nullptr;
 
       const std::size_t total_pts = num_sources + (self_queries ? 0ULL : num_queries);
       const UINT partial_groups = static_cast<UINT>(std::min<std::size_t>((total_pts + 255ULL) / 256ULL, 1024ULL));
@@ -321,7 +347,11 @@ Result<void> elastic_filter_accel_record(
       uav_barrier(cmd, ws.d_bounds.resource.Get());
 
       // Encode Morton keys & sort sources
-      ElasticMortonCb mc_cb{static_cast<uint32_t>(num_sources), {0u, 0u, 0u}};
+      GpuBuffer &src_comp_srv = has_comp ? *b_src_comp : b_src;
+      if (has_comp)
+        transition(cmd, src_comp_srv, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+      ElasticMortonCb mc_cb{static_cast<uint32_t>(num_sources), has_comp ? 1u : 0u, {0u, 0u}};
       auto *cb_mc = cimpl->scratch.acquire_cbv(dev, &mc_cb, sizeof(mc_cb));
       if (!cb_mc)
         return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate ElasticMortonKeys CBV"});
@@ -333,6 +363,8 @@ Result<void> elastic_filter_accel_record(
       cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_mc->gpu_va());
       cmd->SetComputeRootShaderResourceView(kRootSrv0, b_src.gpu_va());
       cmd->SetComputeRootShaderResourceView(kRootSrv1, ws.d_bounds.gpu_va());
+      if (!use_32bit_morton)
+        cmd->SetComputeRootShaderResourceView(kRootSrv2, src_comp_srv.gpu_va());
       cmd->SetComputeRootUnorderedAccessView(kRootUav0, ws.d_keys_a.gpu_va());
       cmd->SetComputeRootUnorderedAccessView(kRootUav1, ws.d_vals_a.gpu_va());
       cmd->Dispatch(dispatch_groups_1d(num_sources), 1, 1);
@@ -349,6 +381,10 @@ Result<void> elastic_filter_accel_record(
     }
 
     // Gather sorted sources (+ leaf representative keys on topology rebuild)
+    GpuBuffer &gather_comp_srv = has_comp ? *b_src_comp : b_src;
+    if (has_comp)
+      transition(cmd, gather_comp_srv, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
     ElasticGatherCb g_cb{};
     g_cb.num_sources = static_cast<uint32_t>(num_sources);
     g_cb.use_per_vertex_rad = (opts.radius_mode == ElasticRadiusMode::PerVertex) ? 1u : 0u;
@@ -356,6 +392,7 @@ Result<void> elastic_filter_accel_record(
     g_cb.min_radius = opts.min_radius;
     g_cb.write_leaf_keys = need_rebuild ? 1u : 0u;
     g_cb.key_is_32bit = use_32bit_morton ? 1u : 0u;
+    g_cb.use_components = has_comp ? 1u : 0u;
     auto *cb_g = cimpl->scratch.acquire_cbv(dev, &g_cb, sizeof(g_cb));
     if (!cb_g)
       return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate ElasticGatherSources CBV"});
@@ -376,6 +413,7 @@ Result<void> elastic_filter_accel_record(
     cmd->SetComputeRootShaderResourceView(kRootSrv2, ws.d_vals_a.gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv3, rad_srv->gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv4, ws.d_keys_a.gpu_va());
+    cmd->SetComputeRootShaderResourceView(kRootSrv5, gather_comp_srv.gpu_va());
     cmd->SetComputeRootUnorderedAccessView(kRootUav0, ws.d_sorted_pos_eps.gpu_va());
     cmd->SetComputeRootUnorderedAccessView(kRootUav1, ws.d_sorted_rhs.gpu_va());
     cmd->SetComputeRootUnorderedAccessView(kRootUav2, ws.d_leaf_keys.gpu_va());
@@ -417,7 +455,7 @@ Result<void> elastic_filter_accel_record(
         static_cast<uint32_t>(num_sources),
         static_cast<uint32_t>(num_leaves),
         opts.multipole_order,
-        0u};
+        has_comp ? 1u : 0u};
     auto *cb_m = cimpl->scratch.acquire_cbv(dev, &m_cb, sizeof(m_cb));
     if (!cb_m)
       return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate ElasticLbvhMoments CBV"});
@@ -427,6 +465,7 @@ Result<void> elastic_filter_accel_record(
     transition(cmd, ws.d_node_topo, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     transition_uav(cmd, ws.d_node_data);
     transition_uav(cmd, ws.d_visit_flags);
+    transition_uav(cmd, ws.d_node_comp);
     cmd->SetPipelineState(cimpl->pso(ShaderId::ElasticLbvhMoments));
     cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_m->gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv0, ws.d_sorted_pos_eps.gpu_va());
@@ -434,8 +473,10 @@ Result<void> elastic_filter_accel_record(
     cmd->SetComputeRootShaderResourceView(kRootSrv2, ws.d_node_topo.gpu_va());
     cmd->SetComputeRootUnorderedAccessView(kRootUav0, ws.d_node_data.gpu_va());
     cmd->SetComputeRootUnorderedAccessView(kRootUav1, ws.d_visit_flags.gpu_va());
+    cmd->SetComputeRootUnorderedAccessView(kRootUav2, ws.d_node_comp.gpu_va());
     cmd->Dispatch(dispatch_groups_1d(num_leaves), 1, 1);
     uav_barrier(cmd, ws.d_node_data.resource.Get());
+    uav_barrier(cmd, ws.d_node_comp.resource.Get());
 
     ++ws.moment_refits;
     ++ws.call_count;
@@ -443,7 +484,11 @@ Result<void> elastic_filter_accel_record(
 
   if (do_sort_queries && !self_queries && num_queries > 0)
   {
-    ElasticMortonCb qmc_cb{static_cast<uint32_t>(num_queries), {0u, 0u, 0u}};
+    GpuBuffer &qry_comp_srv = has_comp ? *b_qry_comp : b_qry;
+    if (has_comp)
+      transition(cmd, qry_comp_srv, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+    ElasticMortonCb qmc_cb{static_cast<uint32_t>(num_queries), has_comp ? 1u : 0u, {0u, 0u}};
     auto *cb_qmc = cimpl->scratch.acquire_cbv(dev, &qmc_cb, sizeof(qmc_cb));
     if (!cb_qmc)
       return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate query Morton CBV"});
@@ -456,6 +501,8 @@ Result<void> elastic_filter_accel_record(
     cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_qmc->gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv0, b_qry.gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv1, ws.d_bounds.gpu_va());
+    if (!use_32bit_morton)
+      cmd->SetComputeRootShaderResourceView(kRootSrv2, qry_comp_srv.gpu_va());
     cmd->SetComputeRootUnorderedAccessView(kRootUav0, ws.d_keys_a.gpu_va());
     cmd->SetComputeRootUnorderedAccessView(kRootUav1, ws.d_qry_perm.gpu_va());
     cmd->Dispatch(dispatch_groups_1d(num_queries), 1, 1);
@@ -487,6 +534,8 @@ Result<void> elastic_filter_accel_record(
     ev_cb.half_a = coeffs.half_a;
     ev_cb.b_val = coeffs.b_val;
     ev_cb.inv_denom = coeffs.inv_denom;
+    ev_cb.use_components = has_comp ? 1u : 0u;
+    ev_cb.self_queries = self_queries ? 1u : 0u;
     auto *cb_ev = cimpl->scratch.acquire_cbv(dev, &ev_cb, sizeof(ev_cb));
     if (!cb_ev)
       return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate ElasticEvalTree CBV"});
@@ -499,6 +548,8 @@ Result<void> elastic_filter_accel_record(
     transition(cmd, ws.d_node_topo, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     transition(cmd, ws.d_node_data, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     transition_uav(cmd, b_lhs);
+    transition_uav(cmd, ws.d_node_comp);
+    transition_uav(cmd, ws.d_keys_a);
 
     if (resolved == ElasticFilterMethod::BarnesHut)
     {
@@ -511,6 +562,8 @@ Result<void> elastic_filter_accel_record(
       cmd->SetComputeRootShaderResourceView(kRootSrv4, ws.d_node_topo.gpu_va());
       cmd->SetComputeRootShaderResourceView(kRootSrv5, ws.d_node_data.gpu_va());
       cmd->SetComputeRootUnorderedAccessView(kRootUav0, b_lhs.gpu_va());
+      cmd->SetComputeRootUnorderedAccessView(kRootUav1, ws.d_node_comp.gpu_va());
+      cmd->SetComputeRootUnorderedAccessView(kRootUav2, ws.d_keys_a.gpu_va());
       cmd->Dispatch(dispatch_groups_1d(query_count), 1, 1);
     }
     else
@@ -524,6 +577,8 @@ Result<void> elastic_filter_accel_record(
       cmd->SetComputeRootShaderResourceView(kRootSrv4, ws.d_node_topo.gpu_va());
       cmd->SetComputeRootShaderResourceView(kRootSrv5, ws.d_node_data.gpu_va());
       cmd->SetComputeRootUnorderedAccessView(kRootUav0, b_lhs.gpu_va());
+      cmd->SetComputeRootUnorderedAccessView(kRootUav1, ws.d_node_comp.gpu_va());
+      cmd->SetComputeRootUnorderedAccessView(kRootUav2, ws.d_keys_a.gpu_va());
       const std::size_t n_clusters = (query_count + 63ULL) / 64ULL;
       const UINT dispatch_x = static_cast<UINT>(std::min<std::size_t>(n_clusters, kMaxGroups1D));
       cmd->Dispatch(dispatch_x, 1, 1);
@@ -551,6 +606,8 @@ void GpuElasticFilter::invalidate_topology() noexcept
   if (impl_ != nullptr)
   {
     impl_->active_nv = 0;
+    impl_->cached_has_comp = false;
+    impl_->cached_src_comp_res = nullptr;
     impl_->call_count = 0;
   }
 }
@@ -587,7 +644,7 @@ Result<void> GpuElasticFilter::reserve(std::size_t max_sources, std::size_t max_
   if (max_sources == 0 && max_queries == 0)
     return {};
   const bool need_q = (max_queries > 0);
-  if (auto ok = impl_->ensure_capacity(max_sources, max_queries, need_q, nullptr); !ok)
+  if (auto ok = impl_->ensure_capacity(max_sources, max_queries, need_q, false, nullptr); !ok)
     return ok;
   impl_->last_stats.workspace_bytes = impl_->workspace_bytes;
   return {};
@@ -602,7 +659,9 @@ Result<void> GpuElasticFilter::apply_gpu(
     const DeviceBuffer &in_rhs,
     DeviceBuffer &out_lhs,
     const ElasticFilterOptions &opts,
-    const DeviceBuffer *source_radii)
+    const DeviceBuffer *source_radii,
+    const DeviceBuffer *source_component_ids,
+    const DeviceBuffer *query_component_ids)
 {
   if (!valid())
     return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid GpuElasticFilter"});
@@ -617,10 +676,24 @@ Result<void> GpuElasticFilter::apply_gpu(
   {
     return std::unexpected(Error{ErrorCode::InvalidArgument, "elastic_filter source/query count exceeds safe 32-bit limit"});
   }
+  if ((source_component_ids == nullptr) != (query_component_ids == nullptr))
+  {
+    return std::unexpected(Error{
+        ErrorCode::InvalidArgument,
+        "source_component_ids and query_component_ids must either both be provided or both be nullptr"});
+  }
+  if (opts.isolate_connected_components && source_component_ids == nullptr && (num_sources > 0 || num_queries > 0))
+  {
+    return std::unexpected(Error{
+        ErrorCode::InvalidArgument,
+        "isolate_connected_components requires component_ids when calling standalone elastic_filter; extract via extract_connected_components or pass triangle indices"});
+  }
   if (&out_lhs == &source_positions ||
       &out_lhs == &query_positions ||
       &out_lhs == &in_rhs ||
-      (source_radii != nullptr && &out_lhs == source_radii))
+      (source_radii != nullptr && &out_lhs == source_radii) ||
+      (source_component_ids != nullptr && &out_lhs == source_component_ids) ||
+      (query_component_ids != nullptr && &out_lhs == query_component_ids))
   {
     return std::unexpected(Error{ErrorCode::InvalidArgument, "out_lhs cannot alias input buffers"});
   }
@@ -632,9 +705,13 @@ Result<void> GpuElasticFilter::apply_gpu(
   auto src_bytes = ::barygrad::detail::checked_mul_size(*src_f, sizeof(float), "source_positions");
   auto qry_bytes = ::barygrad::detail::checked_mul_size(*qry_f, sizeof(float), "query_positions");
   auto rad_bytes = ::barygrad::detail::checked_mul_size(num_sources, sizeof(float), "source_radii");
+  auto scomp_bytes = ::barygrad::detail::checked_mul_size(num_sources, sizeof(uint32_t), "source_component_ids");
+  auto qcomp_bytes = ::barygrad::detail::checked_mul_size(num_queries, sizeof(uint32_t), "query_component_ids");
   if (!src_bytes) return std::unexpected(src_bytes.error());
   if (!qry_bytes) return std::unexpected(qry_bytes.error());
   if (!rad_bytes) return std::unexpected(rad_bytes.error());
+  if (!scomp_bytes) return std::unexpected(scomp_bytes.error());
+  if (!qcomp_bytes) return std::unexpected(qcomp_bytes.error());
 
   auto b_src = validate_dev_buf(ctx, &source_positions, *src_bytes, "source_positions");
   auto b_qry = validate_dev_buf(ctx, &query_positions, *qry_bytes, "query_positions");
@@ -655,6 +732,18 @@ Result<void> GpuElasticFilter::apply_gpu(
     b_rad = *r;
   }
 
+  GpuBuffer *b_src_comp = nullptr;
+  GpuBuffer *b_qry_comp = nullptr;
+  if (source_component_ids != nullptr)
+  {
+    auto rsc = validate_dev_buf(ctx, source_component_ids, *scomp_bytes, "source_component_ids");
+    auto rqc = validate_dev_buf(ctx, query_component_ids, *qcomp_bytes, "query_component_ids");
+    if (!rsc) return std::unexpected(rsc.error());
+    if (!rqc) return std::unexpected(rqc.error());
+    b_src_comp = *rsc;
+    b_qry_comp = *rqc;
+  }
+
   if (num_queries == 0)
     return {};
   if (num_sources == 0)
@@ -670,7 +759,7 @@ Result<void> GpuElasticFilter::apply_gpu(
     impl_->last_stats = ElasticFilterStats{
         num_sources, 1u, 1u, impl_->workspace_bytes, impl_->topology_builds, impl_->moment_refits};
     return elastic_filter_brute_gpu_impl(
-        ctx, num_sources, **b_src, num_queries, **b_qry, **b_rhs, **b_lhs, opts, b_rad);
+        ctx, num_sources, **b_src, num_queries, **b_qry, **b_rhs, **b_lhs, opts, b_rad, b_src_comp, b_qry_comp);
   }
 
   if (num_sources > kMaxGpuRadixSortElements || num_queries > kMaxGpuRadixSortElements)
@@ -681,9 +770,12 @@ Result<void> GpuElasticFilter::apply_gpu(
   }
 
   auto *cimpl = ctx.impl();
-  const bool self_queries = (&query_positions == &source_positions && num_queries == num_sources);
+  const bool has_comp = (b_src_comp != nullptr && b_qry_comp != nullptr);
+  const bool self_queries =
+      (&query_positions == &source_positions && num_queries == num_sources) &&
+      (!has_comp || b_qry_comp == b_src_comp);
   ScratchPool *retire = cimpl->in_batch ? &cimpl->scratch : nullptr;
-  if (auto ok = impl_->ensure_capacity(num_sources, self_queries ? 0ULL : num_queries, !self_queries, retire); !ok)
+  if (auto ok = impl_->ensure_capacity(num_sources, self_queries ? 0ULL : num_queries, !self_queries, has_comp, retire); !ok)
     return ok;
 
   const std::size_t max_q_chunk = cimpl->is_warp ? 65536ULL : 1'048'576ULL;
@@ -698,7 +790,7 @@ Result<void> GpuElasticFilter::apply_gpu(
       return ok;
     if (auto ok = elastic_filter_accel_record(
             cimpl, *impl_, num_sources, **b_src, num_queries, **b_qry, **b_rhs, **b_lhs,
-            opts, b_rad, q_off, q_len, first_chunk, first_chunk && !self_queries);
+            opts, b_rad, q_off, q_len, first_chunk, first_chunk && !self_queries, b_src_comp, b_qry_comp);
         !ok)
     {
       return ok;
@@ -718,9 +810,12 @@ Result<void> GpuElasticFilter::apply_gpu(
     const DeviceBuffer &in_rhs,
     DeviceBuffer &out_lhs,
     const ElasticFilterOptions &opts,
-    const DeviceBuffer *source_radii)
+    const DeviceBuffer *source_radii,
+    const DeviceBuffer *component_ids)
 {
-  return apply_gpu(ctx, num_vertices, positions, num_vertices, positions, in_rhs, out_lhs, opts, source_radii);
+  return apply_gpu(
+      ctx, num_vertices, positions, num_vertices, positions, in_rhs, out_lhs, opts,
+      source_radii, component_ids, component_ids);
 }
 
 Result<void> GpuElasticFilter::apply(
@@ -730,7 +825,9 @@ Result<void> GpuElasticFilter::apply(
     std::span<const float> in_rhs,
     std::span<float> out_lhs,
     const ElasticFilterOptions &opts,
-    std::span<const float> source_radii)
+    std::span<const float> source_radii,
+    std::span<const uint32_t> source_component_ids,
+    std::span<const uint32_t> query_component_ids)
 {
   if (!valid())
     return std::unexpected(Error{ErrorCode::InvalidArgument, "Invalid GpuElasticFilter"});
@@ -747,6 +844,25 @@ Result<void> GpuElasticFilter::apply(
   const std::size_t nw = query_positions.size() / 3;
   if (in_rhs.size() < nv * 3 || out_lhs.size() < nw * 3)
     return std::unexpected(Error{ErrorCode::DimensionMismatch, "in_rhs/out_lhs span too small"});
+  if (source_component_ids.empty() != query_component_ids.empty())
+  {
+    return std::unexpected(Error{
+        ErrorCode::InvalidArgument,
+        "source_component_ids and query_component_ids must either both be provided or both be empty"});
+  }
+  if (opts.isolate_connected_components && source_component_ids.empty() && (nv > 0 || nw > 0))
+  {
+    return std::unexpected(Error{
+        ErrorCode::InvalidArgument,
+        "isolate_connected_components requires component_ids when calling standalone elastic_filter; extract via extract_connected_components or pass triangle indices"});
+  }
+  if (!source_component_ids.empty())
+  {
+    if (source_component_ids.size() != nv)
+      return std::unexpected(Error{ErrorCode::DimensionMismatch, "source_component_ids length must match source count"});
+    if (query_component_ids.size() != nw)
+      return std::unexpected(Error{ErrorCode::DimensionMismatch, "query_component_ids length must match query count"});
+  }
   if (opts.radius_mode == ElasticRadiusMode::PerVertex)
   {
     if (source_radii.size() < nv)
@@ -789,9 +905,36 @@ Result<void> GpuElasticFilter::apply(
     rad_ptr = &d_rad;
   }
 
+  DeviceBuffer d_src_comp;
+  DeviceBuffer d_qry_comp;
+  const DeviceBuffer *src_comp_ptr = nullptr;
+  const DeviceBuffer *qry_comp_ptr = nullptr;
+  if (!source_component_ids.empty())
+  {
+    auto rsc = DeviceBuffer::from_span(ctx, source_component_ids.subspan(0, nv));
+    if (!rsc) return std::unexpected(rsc.error());
+    d_src_comp = std::move(*rsc);
+    src_comp_ptr = &d_src_comp;
+    if (query_component_ids.data() == source_component_ids.data() && nw == nv)
+    {
+      qry_comp_ptr = &d_src_comp;
+    }
+    else
+    {
+      auto rqc = DeviceBuffer::from_span(ctx, query_component_ids.subspan(0, nw));
+      if (!rqc) return std::unexpected(rqc.error());
+      d_qry_comp = std::move(*rqc);
+      qry_comp_ptr = &d_qry_comp;
+    }
+  }
+
   const DeviceBuffer &qry_buf = self_queries ? *d_src : d_qry;
-  if (auto ok = apply_gpu(ctx, nv, *d_src, nw, qry_buf, *d_rhs, *d_lhs, opts, rad_ptr); !ok)
+  if (auto ok = apply_gpu(
+          ctx, nv, *d_src, nw, qry_buf, *d_rhs, *d_lhs, opts, rad_ptr, src_comp_ptr, qry_comp_ptr);
+      !ok)
+  {
     return ok;
+  }
   return d_lhs->download(ctx, out_lhs.subspan(0, nw * 3));
 }
 
@@ -801,9 +944,10 @@ Result<void> GpuElasticFilter::apply(
     std::span<const float> in_rhs,
     std::span<float> out_lhs,
     const ElasticFilterOptions &opts,
-    std::span<const float> source_radii)
+    std::span<const float> source_radii,
+    std::span<const uint32_t> component_ids)
 {
-  return apply(ctx, positions, positions, in_rhs, out_lhs, opts, source_radii);
+  return apply(ctx, positions, positions, in_rhs, out_lhs, opts, source_radii, component_ids, component_ids);
 }
 
 Result<void> elastic_filter_gpu(
@@ -815,7 +959,9 @@ Result<void> elastic_filter_gpu(
     const DeviceBuffer &in_rhs,
     DeviceBuffer &out_lhs,
     const ElasticFilterOptions &opts,
-    const DeviceBuffer *source_radii)
+    const DeviceBuffer *source_radii,
+    const DeviceBuffer *source_component_ids,
+    const DeviceBuffer *query_component_ids)
 {
   if (auto ok = require_valid(ctx); !ok)
     return ok;
@@ -839,7 +985,8 @@ Result<void> elastic_filter_gpu(
   }
   auto *gf = static_cast<GpuElasticFilter *>(cimpl->elastic_workspace.get());
   return gf->apply_gpu(
-      ctx, num_sources, source_positions, num_queries, query_positions, in_rhs, out_lhs, opts, source_radii);
+      ctx, num_sources, source_positions, num_queries, query_positions, in_rhs, out_lhs, opts,
+      source_radii, source_component_ids, query_component_ids);
 }
 
 } // namespace barygrad::d3d12

@@ -429,6 +429,17 @@ namespace barygrad::cpu
         std::span<const float> in_vec3,
         std::span<float> out_vec3);
 
+    /// @brief 三角形メッシュの辺接続に基づき各頂点へ 0 始まりの連結成分 ID を割り当て、連結成分数を返す。
+    /// @details 連結成分 ID は各成分の最小頂点インデックス昇順で `0 .. C - 1` が振られ、孤立頂点は単独成分となる。
+    [[nodiscard]] Result<std::size_t> extract_connected_components(
+        const MeshView &mesh,
+        std::span<uint32_t> out_component_ids);
+
+    /// @brief 無向 CSR グラフに基づき各頂点へ 0 始まりの連結成分 ID を割り当て、連結成分数を返す。
+    [[nodiscard]] Result<std::size_t> extract_connected_components(
+        const GraphLaplacianCsr &csr,
+        std::span<uint32_t> out_component_ids);
+
     /// @brief 初期形状の微分座標を保持し、局所凹凸形状を保存する CPU グラフラプラシアン正則化器。
     class LaplacianRegularizer
     {
@@ -509,15 +520,17 @@ namespace barygrad::cpu
         std::span<float> out_radii,
         float min_radius = 1e-7f);
 
-    /// @brief 正則化 3 次元弾性グリーン関数（ケルビンレット）フィルターを総当たり `O(N_w * N_v)` で適用する。
-    /// @details クエリ点 `w_i` に対し `lhs_i = sum_j K(w_i - v_j; nu, eps_j) * rhs_j` を計算する（`r = 0` で `K = I` 正規化）。
+    /// @brief 正則化 3 次元弾性グリーン関数（ケルビンレット）フィルターを適用する（成分分離オプション対応）。
+    /// @details クエリ点 `w_i` に対し `lhs_i = sum_j K(w_i - v_j; nu, eps_j) * rhs_j` を計算する（成分 ID 指定時は一致成分のみ加算）。
     [[nodiscard]] Result<void> elastic_filter(
         std::span<const float> source_positions,
         std::span<const float> query_positions,
         std::span<const float> in_rhs,
         std::span<float> out_lhs,
         const ElasticFilterOptions &opts = {},
-        std::span<const float> source_radii = {});
+        std::span<const float> source_radii = {},
+        std::span<const uint32_t> source_component_ids = {},
+        std::span<const uint32_t> query_component_ids = {});
 
     /// @brief 自己メッシュ上（`wtx == vtx`）で弾性グリーン関数フィルターを適用する便利オーバーロード。
     [[nodiscard]] Result<void> elastic_filter(
@@ -525,7 +538,8 @@ namespace barygrad::cpu
         std::span<const float> in_rhs,
         std::span<float> out_lhs,
         const ElasticFilterOptions &opts = {},
-        std::span<const float> source_radii = {});
+        std::span<const float> source_radii = {},
+        std::span<const uint32_t> component_ids = {});
 
     /// @brief LBVH 空間構造・モーメント作業領域を保持し反復間のトポロジ再利用に対応する CPU 弾性フィルター。
     class ElasticFilter
@@ -544,14 +558,16 @@ namespace barygrad::cpu
         /// @brief 直近実行時の木構造サイズ・作業メモリ・再構築統計を取得する。
         [[nodiscard]] ElasticFilterStats stats() const noexcept;
 
-        /// @brief ソース点群・クエリ点群に対して弾性グリーン関数フィルターを適用する。
+        /// @brief ソース点群・クエリ点群に対して弾性グリーン関数フィルターを適用する（成分 ID 指定時は成分外結合を遮断）。
         [[nodiscard]] Result<void> apply(
             std::span<const float> source_positions,
             std::span<const float> query_positions,
             std::span<const float> in_rhs,
             std::span<float> out_lhs,
             const ElasticFilterOptions &opts = {},
-            std::span<const float> source_radii = {});
+            std::span<const float> source_radii = {},
+            std::span<const uint32_t> source_component_ids = {},
+            std::span<const uint32_t> query_component_ids = {});
 
         /// @brief 自己メッシュ（`query == source`）に対する弾性フィルター適用オーバーロード。
         [[nodiscard]] Result<void> apply(
@@ -559,13 +575,16 @@ namespace barygrad::cpu
             std::span<const float> in_rhs,
             std::span<float> out_lhs,
             const ElasticFilterOptions &opts = {},
-            std::span<const float> source_radii = {});
+            std::span<const float> source_radii = {},
+            std::span<const uint32_t> component_ids = {});
 
     private:
         struct Workspace
         {
             std::size_t nv = 0;
             uint32_t leaf_size = 32;
+            bool cached_has_comp = false;
+            uint64_t cached_comp_hash = 0;
             uint64_t call_count = 0;
             uint64_t topology_builds = 0;
             uint64_t moment_refits = 0;
@@ -581,6 +600,7 @@ namespace barygrad::cpu
             std::vector<uint32_t> qry_keys32_tmp;
             std::vector<uint32_t> qry_perm;
             std::vector<uint32_t> qry_perm_tmp;
+            std::vector<uint32_t> sorted_src_comp;
             std::vector<float> sorted_px;
             std::vector<float> sorted_py;
             std::vector<float> sorted_pz;
@@ -599,6 +619,8 @@ namespace barygrad::cpu
                 int32_t skip_next = -1;
                 uint32_t start = 0;
                 uint32_t count = 0;
+                uint32_t comp_min = 0;
+                uint32_t comp_max = 0;
                 float bmin[3]{};
                 float bmax[3]{};
                 float center[3]{};

@@ -105,6 +105,14 @@ if (auto r = opt.read_positions(optimized_pos); !r) return 1;
 
 `GpuStageSlot::GradientFilter` / `ParameterUpdate` コールバック内では `OptimizerGpuBuffers::substep`（`0 .. S-1`）と `num_substeps`（`S`）で現在のサブステップ番号を参照できます（`PostBackward` はイテレーションにつき 1 回のみ呼ばれ、`substep == 0` になります）。
 
+### 連結成分・グループ別分離評価（`isolate_connected_components` / `component_ids`）
+
+外殻メッシュの内部にある空洞・流路など独立した複数シェルを同時に最適化する場合、`ElasticFilterOptions::isolate_connected_components = true` を設定すると、異なる連結成分（グループ ID）間の弾性グリーン関数寄与を厳密に `0` に保ち、`ElasticRadiusMode::PerVertex` の適応半径が大きいままでも異種シェル間の干渉や外殻ドリフトを防げます。
+
+- **単体 API（CPU / D3D12）**: `barygrad::cpu::extract_connected_components` でメッシュや `GraphLaplacianCsr` から頂点ごとの成分 ID 列（各成分の最小頂点インデックス昇順に `0 .. C-1` を付与）を抽出し、`elastic_filter` / `ElasticFilter::apply` / `GpuElasticFilter::apply`（または GPU 常駐 `*_gpu` 版）の `component_ids`（非自己クエリ時は `source_component_ids`, `query_component_ids`）へ渡します。`BruteForce` / `BarnesHut` / `FastMultipole` すべてで異成分間の漏れを完全に遮断します（`component_ids` 未指定のまま `isolate_connected_components = true` とした場合は `ErrorCode::InvalidArgument`、配列長不一致は `ErrorCode::DimensionMismatch` を返します）。
+- **`d3d12::Optimizer`**: `set_scene` 時に自動抽出された連結成分 ID を保持してそのまま適用します。任意のグループ分けを上書きしたい場合は `opt.set_elastic_filter_components(component_ids)`（空スパン `{}` で自動抽出へ復帰）を使用できます。
+- **Python / PyTorch**: `barygrad.cpu.extract_connected_components(...)` に加え、`barygrad.torch.elastic_grad_filter(..., indices=idx, isolate_connected_components=True)` でインデックスからの自動成分分離が利用できます。
+
 ## 4. GPU タイムスタンプによるパス別プロファイリング
 
 `opt.profile(num_iterations, learning_rate)`（または `RunOptions::measure_stage_timings = true`）を呼び出すと、D3D12 の `D3D12_QUERY_HEAP_TYPE_TIMESTAMP` を用いて各コンピュートパスの実 GPU 実行時間（ms）を取得できます（通常の `opt.run()` には計測オーバーヘッドが一切入りません）。なお `update_substeps >= 2` のとき、`GradientFilter`（`ElasticFilter` / `CustomGradientFilter`）および `ParameterUpdate`（`VertexUpdate` / `UniformAdam` / `CustomParameterUpdate`）の各 `PassTiming` には 1 イテレーション内の全サブステップ分の合計時間が報告されます。

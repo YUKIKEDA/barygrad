@@ -1221,7 +1221,8 @@ struct alignas(16) ElasticFilterBruteCb
   float half_a;
   float b_val;
   float inv_denom;
-  float pad[2];
+  uint32_t use_components;
+  uint32_t pad;
 };
 static_assert(sizeof(ElasticFilterBruteCb) == 48);
 
@@ -1237,7 +1238,8 @@ static_assert(sizeof(ElasticBboxReduceCb) == 16);
 struct alignas(16) ElasticMortonCb
 {
   uint32_t count;
-  uint32_t pad[3];
+  uint32_t use_components;
+  uint32_t pad[2];
 };
 static_assert(sizeof(ElasticMortonCb) == 16);
 
@@ -1267,7 +1269,8 @@ struct alignas(16) ElasticGatherCb
   float min_radius;
   uint32_t write_leaf_keys;
   uint32_t key_is_32bit;
-  uint32_t pad[2];
+  uint32_t use_components;
+  uint32_t pad;
 };
 static_assert(sizeof(ElasticGatherCb) == 32);
 
@@ -1285,7 +1288,7 @@ struct alignas(16) ElasticLbvhMomentsCb
   uint32_t num_sources;
   uint32_t num_leaves;
   uint32_t multipole_order;
-  uint32_t pad;
+  uint32_t use_components;
 };
 static_assert(sizeof(ElasticLbvhMomentsCb) == 16);
 
@@ -1300,7 +1303,9 @@ struct alignas(16) ElasticEvalTreeCb
   float half_a;
   float b_val;
   float inv_denom;
-  uint32_t pad[3];
+  uint32_t use_components;
+  uint32_t self_queries;
+  uint32_t pad;
 };
 static_assert(sizeof(ElasticEvalTreeCb) == 48);
 
@@ -1572,7 +1577,17 @@ inline void accumulate_bitcast_u32(std::span<const uint32_t> src_u32, std::span<
     GpuBuffer &b_rhs,
     GpuBuffer &b_lhs,
     const ElasticFilterOptions &opts,
-    GpuBuffer *b_rad);
+    GpuBuffer *b_rad,
+    GpuBuffer *b_src_comp = nullptr,
+    GpuBuffer *b_qry_comp = nullptr);
+
+[[nodiscard]] Result<void> elastic_filter_ensure_capacity(
+    GpuElasticFilter::Impl &ws,
+    std::size_t req_sources,
+    std::size_t req_queries,
+    bool need_qry_perm,
+    bool need_64bit_keys,
+    ScratchPool *retire_pool);
 
 [[nodiscard]] Result<void> elastic_filter_accel_record(
     Context::Impl *cimpl,
@@ -1588,7 +1603,9 @@ inline void accumulate_bitcast_u32(std::span<const uint32_t> src_u32, std::span<
     std::size_t query_offset,
     std::size_t query_count,
     bool do_build_and_moments,
-    bool do_sort_queries);
+    bool do_sort_queries,
+    GpuBuffer *b_src_comp = nullptr,
+    GpuBuffer *b_qry_comp = nullptr);
 
 } // namespace detail
 

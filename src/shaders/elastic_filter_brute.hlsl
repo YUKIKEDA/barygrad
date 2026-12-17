@@ -13,17 +13,21 @@ cbuffer Constants : register(b0)
   float half_a;
   float b_val;
   float inv_denom;
-  float2 _pad;
+  uint use_components;
+  uint _pad;
 };
 
 StructuredBuffer<float> src_pos : register(t0);
 StructuredBuffer<float> qry_pos : register(t1);
 StructuredBuffer<float> in_rhs : register(t2);
 StructuredBuffer<float> src_rad : register(t3);
+StructuredBuffer<uint> src_comp : register(t4);
+StructuredBuffer<uint> qry_comp : register(t5);
 RWStructuredBuffer<float> out_lhs : register(u0);
 
 groupshared float4 gs_pos_eps2[256];
 groupshared float4 gs_rhs_norm[256];
+groupshared uint gs_comp[256];
 
 [numthreads(256, 1, 1)]
 void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
@@ -38,8 +42,13 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
     uint qi = query_offset + local_q;
 
     float3 w = float3(0.0f, 0.0f, 0.0f);
+    uint q_comp = 0u;
     if (valid_q)
+    {
       w = float3(qry_pos[3u * qi + 0u], qry_pos[3u * qi + 1u], qry_pos[3u * qi + 2u]);
+      if (use_components != 0u)
+        q_comp = qry_comp[qi];
+    }
 
     float3 acc = float3(0.0f, 0.0f, 0.0f);
 
@@ -59,6 +68,7 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
       }
       gs_pos_eps2[gtid.x] = float4(sp, seps * seps);
       gs_rhs_norm[gtid.x] = float4(sr, bsel(valid_s, seps * inv_denom, 0.0f));
+      gs_comp[gtid.x] = (use_components != 0u && valid_s) ? src_comp[sj] : 0u;
       GroupMemoryBarrierWithGroupSync();
 
       uint tile_len = min(256u, num_sources - st * 256u);
@@ -66,6 +76,8 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
       {
         for (uint t = 0u; t < tile_len; ++t)
         {
+          if (use_components != 0u && gs_comp[t] != q_comp)
+            continue;
           float4 pe = gs_pos_eps2[t];
           float4 rn = gs_rhs_norm[t];
           float3 r = w - pe.xyz;
