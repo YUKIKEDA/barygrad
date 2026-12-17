@@ -113,9 +113,16 @@ if (auto r = opt.read_positions(optimized_pos); !r) return 1;
 - **`d3d12::Optimizer`**: `set_scene` 時に自動抽出された連結成分 ID を保持してそのまま適用します。任意のグループ分けを上書きしたい場合は `opt.set_elastic_filter_components(component_ids)`（空スパン `{}` で自動抽出へ復帰）を使用できます。
 - **Python / PyTorch**: `barygrad.cpu.extract_connected_components(...)` に加え、`barygrad.torch.elastic_grad_filter(..., indices=idx, isolate_connected_components=True)` でインデックスからの自動成分分離が利用できます。
 
+### 多層 Depth Peeling 深度損失と半透明 Over 合成
+
+内部空洞を含む多層構造の深度監督や半透明メッシュの合成画像最適化を GPU 上だけで反復実行できます。
+
+- **多層ターゲット深度**: `opt.set_target_depth_layers(target_depths, layer_weights)` に `[K, H, W]` の深度配列と任意の層別重み `layer_weights`（空時は全層 `1.0f`）を設定すると、各反復で手前から `K` 層（`1 <= K <= 32`）を剥離し、層ごとに AA 付き深度損失・逆伝播を合算します（現在の設定層数は `opt.target_depth_layer_count()`、読み戻しは `opt.read_depth_layers(num_layers, out)`、`RunOptions::capture_depth = true` のスナップショットでは `IterationSnapshot::{num_depth_layers, depth_layers}` に格納）。既定の `loss.depth.foreground_only` は多層設定時に自動では背景も含む全画素評価（`false`）になります。
+- **半透明 Front-to-Back Over 合成**: `OverCompositingOptions`（または `opt.set_over_compositing_options(opts)`）で `enabled = true`・`num_layers = K` を設定すると、各層 $k = 0 \dots K-1$ を乗算済み $\alpha$ 空間へ変換して境界アンチエイリアス後に Front-to-Back で合成し（$\alpha$ は `layer_alphas` / `default_alpha` または `alpha_from_vertex_attr = true` の第 4 属性チャンネルから取得）、除算なしの逆順漸化式で全層の勾配を逆伝播します。多層深度監督と同時に使用することも可能です。
+
 ## 4. GPU タイムスタンプによるパス別プロファイリング
 
-`opt.profile(num_iterations, learning_rate)`（または `RunOptions::measure_stage_timings = true`）を呼び出すと、D3D12 の `D3D12_QUERY_HEAP_TYPE_TIMESTAMP` を用いて各コンピュートパスの実 GPU 実行時間（ms）を取得できます（通常の `opt.run()` には計測オーバーヘッドが一切入りません）。なお `update_substeps >= 2` のとき、`GradientFilter`（`ElasticFilter` / `CustomGradientFilter`）および `ParameterUpdate`（`VertexUpdate` / `UniformAdam` / `CustomParameterUpdate`）の各 `PassTiming` には 1 イテレーション内の全サブステップ分の合計時間が報告されます。
+`opt.profile(num_iterations, learning_rate)`（または `RunOptions::measure_stage_timings = true`）を呼び出すと、D3D12 の `D3D12_QUERY_HEAP_TYPE_TIMESTAMP` を用いて各コンピュートパスの実 GPU 実行時間（ms）を取得できます（通常の `opt.run()` には計測オーバーヘッドが一切入りません）。なお `update_substeps >= 2` や多層 Depth Peeling / Over 合成が有効なとき、同一パス名（`RasterizeDepthId`・`InterpolateFwd`・`OverComposite`・`ElasticFilter`・`VertexUpdate` 等）の `PassTiming` には 1 イテレーション内の全層・全サブステップ分の合計時間が報告されます。
 
 ```cpp
 auto timings = opt.profile(/*num_iterations=*/10, /*learning_rate=*/1e-4f);

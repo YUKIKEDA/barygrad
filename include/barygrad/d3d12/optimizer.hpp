@@ -55,7 +55,9 @@ namespace barygrad::d3d12
         int attr_channels = 0;        ///< 頂点属性チャンネル数。
         std::size_t num_vertices = 0; ///< メッシュ頂点数。
         std::vector<float> positions; ///< パラメータ更新後の頂点座標（`3 * num_vertices`）。
-        std::vector<float> depth;     ///< 順伝播深度マップ（`H * W`）。
+        std::vector<float> depth;     ///< 順伝播深度マップ（`H * W`、多層時は第 0 層）。
+        uint32_t num_depth_layers = 0;///< スナップショットに格納された多層深度の層数（単層・非取得時は `0`）。
+        std::vector<float> depth_layers; ///< 順伝播多層深度マップ（`num_depth_layers * H * W`）。
         std::vector<float> image;     ///< 順伝播レンダリング画像（`H * W * C`）。
         std::vector<float> silhouette;///< 順伝播シルエットマップ（`H * W`）。
     };
@@ -103,6 +105,7 @@ namespace barygrad::d3d12
         LaplacianRegularizerOptions laplacian{0.0f, false};
         NormalRegularizerOptions normal{0.0f, 1e-12f};
         ElasticFilterOptions elastic_filter{};
+        OverCompositingOptions over_compositing{};
         OptimizerKind optimizer_kind = OptimizerKind::Adam;
         AdamOptions adam{};
         UniformAdamOptions uniform_adam{};
@@ -287,6 +290,21 @@ namespace barygrad::d3d12
         /// @return 成功時は空の値、サイズ不一致や転送失敗時は `barygrad::Error`。
         [[nodiscard]] Result<void> set_target_depth(std::span<const float> target_depth, float depth_weight = 1.0f);
 
+        /// @brief 多層 Depth Peeling 用のターゲット深度マップ群および層別重みを設定する。
+        /// @details `target_depths` は `[K, H, W]` の行優先連結配列（`K >= 1`）、`layer_weights` が空の場合は全層 `1.0f` とする。
+        [[nodiscard]] Result<void> set_target_depth_layers(
+            std::span<const float> target_depths,
+            std::span<const float> layer_weights = {});
+
+        /// @brief 現在構成されているターゲット深度の層数を返す（既定・単層時は `1`）。
+        [[nodiscard]] uint32_t target_depth_layer_count() const noexcept;
+
+        /// @brief 多層半透明 Front-to-Back Over 合成オプションを設定する。
+        [[nodiscard]] Result<void> set_over_compositing_options(const OverCompositingOptions &opts);
+
+        /// @brief 現在の多層半透明 Over 合成オプションを取得する。
+        [[nodiscard]] OverCompositingOptions over_compositing_options() const;
+
         /// @brief 内部 GPU 常駐バッファ群への公開参照セットを返す。
         [[nodiscard]] OptimizerGpuBuffers gpu_buffers() noexcept;
         [[nodiscard]] DeviceBuffer &positions_buffer() noexcept;
@@ -331,6 +349,9 @@ namespace barygrad::d3d12
 
         /// @brief 現在の頂点座標・カメラ設定で描画したスカラー深度マップをホストメモリへ読み戻す。
         [[nodiscard]] Result<void> read_depth(std::span<float> out_depth) const;
+
+        /// @brief 現在の頂点座標・カメラ設定で多層 Depth Peeling した深度マップ群をホストメモリへ読み戻す（`num_layers * H * W`）。
+        [[nodiscard]] Result<void> read_depth_layers(uint32_t num_layers, std::span<float> out_depths) const;
 
         /// @brief 現在の頂点座標・カメラ設定で描画した属性画像（AA 適用済み）をホストメモリへ読み戻す。
         [[nodiscard]] Result<void> read_image(std::span<float> out_image) const;

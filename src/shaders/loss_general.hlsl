@@ -72,8 +72,10 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     uint idx = pj * resolution.x + pi;
     uint n_pixels = resolution.x * resolution.y;
     uint fg_count = loss_and_fg_u32[1];
+    bool depth_from_pred = (depth_flags & 8u) != 0u;
     bool need_geom = ((img_flags & 4u) != 0u) |
-                     ((depth_flags & 5u) != 0u) |
+                     ((depth_flags & 4u) != 0u) |
+                     (((depth_flags & 1u) != 0u) & (!depth_from_pred)) |
                      ((sil_flags & 12u) != 0u);
     bool is_fg = need_geom ? (geom_buf[idx].tri_id != 0u) : true;
 
@@ -106,7 +108,8 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     bool depth_l1 = (depth_flags & 2u) != 0u;
     if (depth_active)
     {
-      float d_diff = geom_buf[idx].depth - target_depth[idx];
+      float pred_d = depth_from_pred ? pred_sil[idx] : geom_buf[idx].depth;
+      float d_diff = pred_d - target_depth[idx];
       local_depth_loss += depth_scale * bsel(depth_l1, abs(d_diff), d_diff * d_diff);
       if ((write_mask & 2u) != 0u)
       {

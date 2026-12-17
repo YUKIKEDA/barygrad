@@ -16,7 +16,10 @@ set(_test_sources
 )
 
 if(BARYGRAD_ENABLE_D3D12)
-  list(APPEND _test_sources test_d3d12_parity.cpp)
+  list(APPEND _test_sources
+    test_d3d12_parity.cpp
+    test_optimizer_multilayer.cpp
+  )
 endif()
 
 add_executable(barygrad_tests ${_test_sources})

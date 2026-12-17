@@ -1094,5 +1094,84 @@ def test_elastic_component_isolation():
     assert torch.all(t_pos.grad[6] == 0.0)
 
 
+def test_optimizer_multilayer_peeling_and_over():
+    if not bg.HAS_D3D12:
+        pytest.skip("D3D12 backend is not enabled in this build")
+
+    ctx = bg.d3d12.Context()
+    res = bg.Resolution(24, 24)
+    opts = bg.make_peel_rasterize_options()
+    mvp = np.array(
+        [
+            [1.5, 0.0, 0.0, 0.0],
+            [0.0, 1.5, 0.0, 0.0],
+            [0.0, 0.0, -0.5, -0.2],
+            [0.0, 0.0, -1.0, 2.5],
+        ],
+        dtype=np.float32,
+    ).T.copy()
+
+    # Two overlapping quads at distinct depths
+    pos_tgt = np.array(
+        [
+            [-0.7, -0.7, 0.35],
+            [0.7, -0.7, 0.35],
+            [0.7, 0.7, 0.35],
+            [-0.7, 0.7, 0.35],
+            [-0.5, -0.5, -0.25],
+            [0.5, -0.5, -0.25],
+            [0.5, 0.5, -0.25],
+            [-0.5, 0.5, -0.25],
+        ],
+        dtype=np.float32,
+    )
+    idx = np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]], dtype=np.uint32)
+    attr = np.ones((8, 4), dtype=np.float32) * 0.5
+    attr[:4, :3] = [0.8, 0.2, 0.1]
+    attr[4:, :3] = [0.1, 0.8, 0.3]
+
+    opt = bg.d3d12.Optimizer(ctx, res, 4)
+    opt.set_scene(pos_tgt, idx, attr, mvp, opts)
+    tgt_layers = opt.read_depth_layers(3)
+    assert tgt_layers.shape == (3, 24, 24)
+
+    pos_init = pos_tgt.copy()
+    pos_init[4:, 2] -= 0.12
+    opt.write_positions(pos_init)
+    cfg = opt.pipeline_config()
+    cfg.loss.image.enabled = False
+    opt.set_pipeline_config(cfg)
+    opt.set_target_depth_layers(tgt_layers, np.array([1.0, 0.5, 0.25], dtype=np.float32))
+    assert opt.target_depth_layer_count() == 3
+
+    ro = bg.d3d12.RunOptions(
+        learning_rate=0.02,
+        record_loss_history=True,
+        snapshot_include_last=True,
+        capture_depth=True,
+        measure_stage_timings=True,
+    )
+    r = opt.run_with_options(4, ro)
+    assert r.final_loss < float(r.loss_history[0])
+    assert len(r.snapshots) == 1
+    assert r.snapshots[0].num_depth_layers == 3
+    assert r.snapshots[0].depth_layers.shape == (3, 24, 24)
+
+    over = bg.OverCompositingOptions(
+        enabled=True,
+        num_layers=2,
+        alpha_from_vertex_attr=True,
+        background_color=[0.05, 0.1, 0.15, 1.0],
+    )
+    opt.set_over_compositing_options(over)
+    assert opt.over_compositing_options().num_layers == 2
+    img = opt.read_image()
+    assert img.shape == (24, 24, 4)
+    opt.set_target_image(np.zeros((24, 24, 4), dtype=np.float32))
+    r2 = opt.run_with_options(2, bg.d3d12.RunOptions(learning_rate=0.01, record_loss_history=True))
+    assert r2.final_loss <= float(r2.loss_history[0]) + 1e-5
+
+
+
 
 

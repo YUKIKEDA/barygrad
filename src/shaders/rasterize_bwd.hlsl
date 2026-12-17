@@ -22,6 +22,7 @@ StructuredBuffer<float2> dL_d_uv_buf : register(t3);
 StructuredBuffer<float> dL_d_depth_buf : register(t4);
 
 RWStructuredBuffer<uint> dL_d_positions_u32 : register(u0);
+RWStructuredBuffer<int64_t> pos_accum_i64 : register(u1);
 
 float3 load_pos(uint vi)
 {
@@ -188,9 +189,16 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float3 g2 = WaveActiveSum(gm[2]);
     if (WaveIsFirstLane())
     {
-      atomicAddFloat3(dL_d_positions_u32, i0, g0);
-      atomicAddFloat3(dL_d_positions_u32, i1, g1);
-      atomicAddFloat3(dL_d_positions_u32, i2, g2);
+      if ((flags & 4u) != 0u)
+      {
+        atomicAddGradFixed64_Tri3(pos_accum_i64, dL_d_positions_u32, i0, i1, i2, g0, g1, g2);
+      }
+      else
+      {
+        atomicAddFloat3(dL_d_positions_u32, i0, g0);
+        atomicAddFloat3(dL_d_positions_u32, i1, g1);
+        atomicAddFloat3(dL_d_positions_u32, i2, g2);
+      }
     }
   }
   else
@@ -229,9 +237,16 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     if (do_emit)
     {
-      atomicAddFloat3(dL_d_positions_u32, i0, gm[0]);
-      atomicAddFloat3(dL_d_positions_u32, i1, gm[1]);
-      atomicAddFloat3(dL_d_positions_u32, i2, gm[2]);
+      if ((flags & 4u) != 0u)
+      {
+        atomicAddGradFixed64_Tri3(pos_accum_i64, dL_d_positions_u32, i0, i1, i2, gm[0], gm[1], gm[2]);
+      }
+      else
+      {
+        atomicAddFloat3(dL_d_positions_u32, i0, gm[0]);
+        atomicAddFloat3(dL_d_positions_u32, i1, gm[1]);
+        atomicAddFloat3(dL_d_positions_u32, i2, gm[2]);
+      }
     }
   }
 }

@@ -112,6 +112,7 @@ enum class ShaderId : std::size_t
   ElasticLbvhMoments,
   ElasticEvalBh,
   ElasticEvalFmm,
+  OverComposite,
   ScaleCopyF32,
   Count
 };
@@ -1361,6 +1362,18 @@ struct alignas(16) ScaleCopyF32Cb
   uint32_t pad[2];
 };
 static_assert(sizeof(ScaleCopyF32Cb) == 16);
+
+struct alignas(16) OverCompositeCb
+{
+  uint32_t num_pixels;
+  uint32_t img_channels;
+  uint32_t mode;
+  uint32_t flags;
+  float layer_alpha;
+  float pad[3];
+  float bg_color[4];
+};
+static_assert(sizeof(OverCompositeCb) == 48);
 
 struct alignas(16) InterpRastBwdCb
 {

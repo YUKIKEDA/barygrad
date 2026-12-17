@@ -34,6 +34,7 @@
 #include "loss_mse_dxil.h"
 #include "normal_reg_fwd_bwd_dxil.h"
 #include "normal_reg_gather_bwd_dxil.h"
+#include "over_composite_dxil.h"
 #include "project_clip_vertices_dxil.h"
 #include "project_vertices_dxil.h"
 #include "project_vertices_general_dxil.h"
@@ -646,6 +647,7 @@ Result<Context> Context::create(const ContextOptions &opts)
       {ShaderId::ElasticLbvhMoments, g_elastic_lbvh_moments_dxil, sizeof(g_elastic_lbvh_moments_dxil), "elastic_lbvh_moments"},
       {ShaderId::ElasticEvalBh, g_elastic_eval_bh_dxil, sizeof(g_elastic_eval_bh_dxil), "elastic_eval_bh"},
       {ShaderId::ElasticEvalFmm, g_elastic_eval_fmm_dxil, sizeof(g_elastic_eval_fmm_dxil), "elastic_eval_fmm"},
+      {ShaderId::OverComposite, g_over_composite_dxil, sizeof(g_over_composite_dxil), "over_composite"},
       {ShaderId::ScaleCopyF32, g_scale_copy_f32_dxil, sizeof(g_scale_copy_f32_dxil), "scale_copy_f32"},
   }};
 

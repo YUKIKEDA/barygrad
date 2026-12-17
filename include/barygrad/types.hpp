@@ -392,6 +392,23 @@ namespace barygrad
         float background_value = 0.0f;
     };
 
+    /// @brief 多層 Depth Peeling による半透明 Front-to-Back Over 合成の設定。
+    struct OverCompositingOptions
+    {
+        /// @brief Over 合成モードを有効化するかどうか。
+        bool enabled = false;
+        /// @brief 手前から奥へ剥離して合成する層数 `K`（`1 <= num_layers <= 32`）。
+        uint32_t num_layers = 1;
+        /// @brief `true` の場合、頂点属性の最終チャンネル（`attr_channels >= 4`）を各点の不透明度 $\alpha$ として使用する。
+        bool alpha_from_vertex_attr = false;
+        /// @brief `layer_alphas` 未指定時かつ `alpha_from_vertex_attr == false` 時に各層へ適用する不透明度 `[0, 1]`。
+        float default_alpha = 0.5f;
+        /// @brief 層ごとの不透明度配列（空でない場合は要素数 `num_layers`、各値 `[0, 1]`）。
+        std::vector<float> layer_alphas{};
+        /// @brief 背後背景色 $C_{\text{bg}}$（最大 4 チャンネル、余剰チャンネルは `0.0f` 扱い）。
+        std::array<float, 4> background_color{0.0f, 0.0f, 0.0f, 0.0f};
+    };
+
     /// @brief 公開 API から @ref Result を通じて返されるエラー種別コード。
     /// @note すべての公開 API は例外を送出せず、代わりにこの列挙値を含む @ref Error を返す。
     enum class ErrorCode : uint8_t
