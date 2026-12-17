@@ -20,7 +20,7 @@ cbuffer Constants : register(b0)
 StructuredBuffer<float> qry_pos : register(t0);
 StructuredBuffer<uint> qry_perm : register(t1);
 StructuredBuffer<float4> sorted_pos_eps : register(t2);
-StructuredBuffer<float4> sorted_rhs : register(t3);
+StructuredBuffer<uint4> sorted_rhs : register(t3);
 StructuredBuffer<uint> node_topo : register(t4);
 StructuredBuffer<float4> node_data : register(t5);
 RWStructuredBuffer<float> out_lhs : register(u0);
@@ -75,7 +75,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     uint qi = qry_perm[query_offset + k];
     float3 w = float3(qry_pos[3u * qi + 0u], qry_pos[3u * qi + 1u], qry_pos[3u * qi + 2u]);
     uint qc = (use_components != 0u)
-                  ? ((self_queries != 0u) ? asuint(sorted_rhs[query_offset + k].w) : sorted_qkeys[query_offset + k].y)
+                  ? ((self_queries != 0u) ? sorted_rhs[query_offset + k].w : sorted_qkeys[query_offset + k].y)
                   : 0u;
     float3 acc = float3(0.0f, 0.0f, 0.0f);
 
@@ -98,11 +98,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
         bool check_leaf_comp = (use_components != 0u) && (nc.x != nc.y);
         for (uint i = 0u; i < right_or_cnt; ++i)
         {
-          float4 rhs4 = sorted_rhs[left_or_start + i];
-          if (check_leaf_comp && asuint(rhs4.w) != qc)
+          uint4 rhs_u = sorted_rhs[left_or_start + i];
+          if (check_leaf_comp && rhs_u.w != qc)
             continue;
           float4 pe = sorted_pos_eps[left_or_start + i];
-          float3 rhs = rhs4.xyz;
+          float3 rhs = asfloat(rhs_u.xyz);
           float3 r = w - pe.xyz;
           float e2 = pe.w * pe.w;
           float r2e = dot(r, r) + e2;

@@ -2779,7 +2779,10 @@ Result<void> Optimizer::set_pipeline_config(const OptimizerPipelineConfig &confi
   impl_->loss_opts = config.loss;
   impl_->laplacian_opts = config.laplacian;
   impl_->normal_opts = config.normal;
+  const bool prev_iso = impl_->elastic_opts.isolate_connected_components;
   impl_->elastic_opts = config.elastic_filter;
+  if (prev_iso != config.elastic_filter.isolate_connected_components && impl_->elastic_filter)
+    impl_->elastic_filter->invalidate_topology();
   impl_->opt_kind = config.optimizer_kind;
   impl_->adam_opts = config.adam;
   impl_->uadam_opts = config.uniform_adam;
@@ -2992,6 +2995,7 @@ Result<void> Optimizer::set_elastic_filter_components(std::span<const uint32_t> 
   copy_to_default(cimpl->cmd_list.Get(), impl_->d_elastic_custom_comp, *up, bytes);
   if (auto ok = cimpl->submit_and_wait(); !ok)
     return ok;
+  impl_->d_elastic_custom_comp.generation = next_gpu_buffer_generation();
   impl_->custom_elastic_comp_ready = true;
   if (impl_->elastic_filter)
     impl_->elastic_filter->invalidate_topology();
@@ -3293,6 +3297,7 @@ Result<void> Optimizer::set_scene(
   copy_to_default(cmd, impl_->d_norm_inc_offsets, *up_norm_inc_off, norm_inc_off_bytes);
   copy_to_default(cmd, impl_->d_norm_inc_entries, *up_norm_inc_ent, norm_inc_ent_bytes);
   copy_to_default(cmd, impl_->d_elastic_auto_comp, *up_auto_comp, comp_bytes);
+  impl_->d_elastic_auto_comp.generation = next_gpu_buffer_generation();
 
   const UINT64 num_pos_u32 = static_cast<UINT64>(impl_->num_vertices) * 3ULL;
   if (auto ok = cimpl->fill_u32(raw_gpu(impl_->dev_dL_d_pos), num_pos_u32, 0u); !ok)
