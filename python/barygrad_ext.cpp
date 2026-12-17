@@ -104,10 +104,14 @@ namespace
 
     barygrad::MeshView to_mesh_view(const FloatArrayC &positions, const Uint32ArrayC &indices)
     {
-        if (positions.ndim() != 2 || positions.shape(1) != 3)
-            throw nb::value_error("positions must be a contiguous float32 array of shape (V, 3)");
-        if (indices.ndim() != 2 || indices.shape(1) != 3)
-            throw nb::value_error("indices must be a contiguous uint32 array of shape (T, 3)");
+        const bool pos_ok = (positions.ndim() == 2 && positions.shape(1) == 3) ||
+                            (positions.ndim() == 1 && (positions.size() % 3) == 0);
+        if (!pos_ok)
+            throw nb::value_error("positions must be a contiguous float32 array of shape (V, 3) or (3*V,)");
+        const bool idx_ok = (indices.ndim() == 2 && indices.shape(1) == 3) ||
+                            (indices.ndim() == 1 && (indices.size() % 3) == 0);
+        if (!idx_ok)
+            throw nb::value_error("indices must be a contiguous uint32 array of shape (T, 3) or (3*T,)");
         return barygrad::MeshView{
             std::span<const float>(positions.data(), positions.size()),
             std::span<const uint32_t>(indices.data(), indices.size())};
