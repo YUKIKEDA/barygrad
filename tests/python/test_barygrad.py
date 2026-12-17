@@ -974,6 +974,18 @@ def test_depth_peeling_and_torch_depth_peeler():
         bg.d3d12.rasterize_layers_gpu(ctx, gm, mvp, res, out_bufs, opts=peel_opts)
         np.testing.assert_array_equal(out_bufs[1].download_geometry(ctx, res, opts=peel_opts).tri_id(), layers[1].tri_id())
 
+        # Incremental GPU peel sanity check mirroring DepthPeeler.__enter__ / rasterize_next_layer
+        n_pix = max(1, int(res.num_pixels))
+        inc_pos = bg.d3d12.DeviceBuffer.from_numpy(ctx, np.ascontiguousarray(pos, dtype=np.float32))
+        inc_idx = bg.d3d12.DeviceBuffer.from_numpy(ctx, np.ascontiguousarray(idx, dtype=np.uint32))
+        inc_gm = bg.d3d12.GpuMeshView(inc_pos, inc_idx, pos.shape[0], idx.shape[0])
+        inc_geom = bg.d3d12.DeviceBuffer.create(ctx, n_pix * 16)
+        inc_ping = [bg.d3d12.DeviceBuffer.create(ctx, n_pix * 8), bg.d3d12.DeviceBuffer.create(ctx, n_pix * 8)]
+        bg.d3d12.rasterize_peel_layer_gpu(ctx, inc_gm, mvp, res, inc_geom, inc_ping[0], None, opts=peel_opts)
+        np.testing.assert_array_equal(inc_geom.download_geometry(ctx, res, opts=peel_opts).tri_id(), layers[0].tri_id())
+        bg.d3d12.rasterize_peel_layer_gpu(ctx, inc_gm, mvp, res, inc_geom, inc_ping[1], inc_ping[0], opts=peel_opts)
+        np.testing.assert_array_equal(inc_geom.download_geometry(ctx, res, opts=peel_opts).tri_id(), layers[1].tri_id())
+
     try:
         import torch
         import barygrad.torch as bgt
