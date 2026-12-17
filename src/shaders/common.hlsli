@@ -33,6 +33,7 @@ static const uint kRasterFlagClipWMatrixSign = 1u << 6;
 static const uint kRasterFlagRayPlane = 1u << 7;
 static const uint kRasterFlagClipNearPlane = 1u << 8;
 static const uint kRasterFlagUseProjVerts = 1u << 9;
+static const uint kRasterFlagPeelPrevKey = 1u << 10;
 
 float bsel(bool cond, float t_val, float f_val)
 {
@@ -570,10 +571,12 @@ void compute_scanline_span(
 
 bool clip_triangle_sub_branchless(
     float4 c0, float4 c1, float4 c2,
+    uint3 orig_ids,
     float d0, float d1, float d2,
     uint sub_idx,
     out float4 oa, out float4 ob, out float4 oc,
-    out float3 ba, out float3 bb, out float3 bc)
+    out float3 ba, out float3 bb, out float3 bc,
+    out uint3 out_tl_ids)
 {
   float3 b0 = float3(1.0f, 0.0f, 0.0f);
   float3 b1 = float3(0.0f, 1.0f, 0.0f);
@@ -596,6 +599,8 @@ bool clip_triangle_sub_branchless(
   float3 qa = bsel3(r1, b1, bsel3(r2, b2, b0));
   float3 qb = bsel3(r1, b2, bsel3(r2, b0, b1));
   float3 qc = bsel3(r1, b0, bsel3(r2, b1, b2));
+  uint ia = r1 ? orig_ids.y : (r2 ? orig_ids.z : orig_ids.x);
+  uint ib = r1 ? orig_ids.z : (r2 ? orig_ids.x : orig_ids.y);
   float  da = bsel(r1, d1, bsel(r2, d2, d0));
   float  db = bsel(r1, d2, bsel(r2, d0, d1));
   float  dc = bsel(r1, d0, bsel(r2, d1, d2));
@@ -625,7 +630,26 @@ bool clip_triangle_sub_branchless(
   oc = bsel4(all_in, c2, bsel4(use_second, m_ac, bsel4(one_in, m_ac, m_bc)));
   bc = bsel3(all_in, b2, bsel3(use_second, b_ac, bsel3(one_in, b_ac, b_bc)));
 
+  // Preserve original vertex IDs on unclipped edges while ensuring the internal quad-split
+  // diagonal (oc->oa in sub 0 vs oa->ob in sub 1) canonicalizes identically on both halves.
+  out_tl_ids.x = all_in ? orig_ids.x : ia;
+  out_tl_ids.y = all_in ? orig_ids.y : (one_in ? 0xFFFFFFFEu : (use_second ? 0xFFFFFFFEu : ib));
+  out_tl_ids.z = all_in ? orig_ids.z : (use_second ? 0xFFFFFFFFu : (one_in ? 0xFFFFFFFFu : 0xFFFFFFFEu));
+
   return ((all_in | one_in) & (sub_idx == 0u)) | (two_in & (sub_idx < 2u));
+}
+
+bool clip_triangle_sub_branchless(
+    float4 c0, float4 c1, float4 c2,
+    float d0, float d1, float d2,
+    uint sub_idx,
+    out float4 oa, out float4 ob, out float4 oc,
+    out float3 ba, out float3 bb, out float3 bc)
+{
+  uint3 dummy_ids;
+  return clip_triangle_sub_branchless(
+      c0, c1, c2, uint3(0u, 1u, 2u), d0, d1, d2, sub_idx,
+      oa, ob, oc, ba, bb, bc, dummy_ids);
 }
 
 #endif // BARYGRAD_COMMON_HLSLI

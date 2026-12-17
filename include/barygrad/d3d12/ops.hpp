@@ -47,6 +47,27 @@ namespace barygrad::d3d12
         GeometryBuffer &out_geom,
         const RasterizeOptions &opts = {});
 
+    /// @brief GPU 上で三角形メッシュを手前から奥へ多層剥離（Depth Peeling）し、`num_layers` 層分のジオメトリバッファを出力する。
+    [[nodiscard]] Result<void> rasterize_layers(
+        Context &ctx,
+        const MeshView &mesh,
+        const Mat4 &mvp,
+        Resolution res,
+        std::size_t num_layers,
+        std::span<GeometryBuffer> out_layers,
+        const RasterizeOptions &opts = make_peel_rasterize_options());
+
+    /// @brief GPU 上で複数カメラ（タイル分割ビューポート群）の多層ラスタライズ（Depth Peeling）を実行する。
+    [[nodiscard]] Result<void> rasterize_layers(
+        Context &ctx,
+        const MeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        Resolution canvas_res,
+        std::size_t num_layers,
+        std::span<GeometryBuffer> out_layers,
+        const RasterizeOptions &opts = make_peel_rasterize_options());
+
     /// @brief GPU 上で頂点属性（任意チャンネル数 `C`）を透視補正補間する。
     /// @param[in,out] ctx 有効な D3D12 コンテキスト。
     /// @param[in] mesh 入力三角形メッシュビュー。
@@ -383,13 +404,15 @@ namespace barygrad::d3d12
         const RasterizeOptions &opts = {});
 
     /// @brief GPU 常駐バッファで Pass 1（深度＋1始まり三角形IDのパッキング結果 `uint64_t`）のみを実行する。
+    /// @param[in] prev_depth_id 非 null 指定時は前層キーとして参照し、`key <= prev_key` および同一 `tri_id` を棄却する。
     [[nodiscard]] Result<void> rasterize_depth_id_gpu(
         Context &ctx,
         const GpuMeshView &mesh,
         const Mat4 &mvp,
         Resolution res,
         DeviceBuffer &out_depth_id,
-        const RasterizeOptions &opts = {});
+        const RasterizeOptions &opts = {},
+        const DeviceBuffer *prev_depth_id = nullptr);
 
     /// @brief GPU 常駐バッファで複数カメラ・複数ビューポートの Pass 1 のみを実行する。
     [[nodiscard]] Result<void> rasterize_depth_id_gpu(
@@ -399,7 +422,52 @@ namespace barygrad::d3d12
         std::span<const Viewport> viewports,
         Resolution canvas_res,
         DeviceBuffer &out_depth_id,
-        const RasterizeOptions &opts = {});
+        const RasterizeOptions &opts = {},
+        const DeviceBuffer *prev_depth_id = nullptr);
+
+    /// @brief GPU 常駐バッファで 1 層分の Depth Peeling（Pass 1 剥離＋Pass 2 ジオメトリ構築）を実行する。
+    [[nodiscard]] Result<void> rasterize_peel_layer_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        const Mat4 &mvp,
+        Resolution res,
+        DeviceBuffer &out_geom,
+        DeviceBuffer &out_depth_id,
+        const DeviceBuffer *prev_depth_id = nullptr,
+        const RasterizeOptions &opts = make_peel_rasterize_options());
+
+    /// @brief GPU 常駐バッファで複数カメラ・複数ビューポートの 1 層分 Depth Peeling を実行する。
+    [[nodiscard]] Result<void> rasterize_peel_layer_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        Resolution canvas_res,
+        DeviceBuffer &out_geom,
+        DeviceBuffer &out_depth_id,
+        const DeviceBuffer *prev_depth_id = nullptr,
+        const RasterizeOptions &opts = make_peel_rasterize_options());
+
+    /// @brief GPU 常駐バッファで単一コマンドリスト／バッチ内の多層 Depth Peeling を実行し `out_layers` へ書き出す。
+    [[nodiscard]] Result<void> rasterize_layers_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        const Mat4 &mvp,
+        Resolution res,
+        std::size_t num_layers,
+        std::span<DeviceBuffer> out_layers,
+        const RasterizeOptions &opts = make_peel_rasterize_options());
+
+    /// @brief GPU 常駐バッファで複数カメラ・複数ビューポートの多層 Depth Peeling を実行する。
+    [[nodiscard]] Result<void> rasterize_layers_gpu(
+        Context &ctx,
+        const GpuMeshView &mesh,
+        std::span<const Mat4> mvps,
+        std::span<const Viewport> viewports,
+        Resolution canvas_res,
+        std::size_t num_layers,
+        std::span<DeviceBuffer> out_layers,
+        const RasterizeOptions &opts = make_peel_rasterize_options());
 
     /// @brief GPU 常駐バッファで頂点属性の透視補正補間を実行する。
     [[nodiscard]] Result<void> interpolate_gpu(

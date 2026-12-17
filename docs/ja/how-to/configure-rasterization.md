@@ -30,3 +30,17 @@
 | 三角形 ID マップまたは深度マップだけが欲しい | `pix2tri` / `pix2depth` | 呼び出し側のコードが簡潔になり、`GeometryBuffer` を意識せずに済む |
 
 深度に対して勾配を流したい場合は、`rasterize` で得た `GeometryBuffer` と `extract_depth` を組み合わせ、計算した `dL_d_depth` を `RasterizeBackwardInput` 経由で `rasterize_backward` へ渡してください。
+
+## 5. 多層ラスタライズ（Depth Peeling / `rasterize_layers`）
+
+外殻メッシュの内部にある空洞・多層構造を可視化して微分するには、`cpu::rasterize_layers` / `d3d12::rasterize_layers`（または PyTorch ブリッジの `barygrad.torch.rasterize_layers`・`barygrad.torch.DepthPeeler`）を使用します。
+
+- **推奨オプション（`make_peel_rasterize_options()`）**: `CullMode::None`・`edge_epsilon = 0.0f`・`FillRule::TopLeft` を設定します。`FillRule::EdgeEpsilon`（`1e-6f`）では隣接三角形の共有辺上で同一画素へ 2 回ヒットし、手前の層の隣接三角形が次層へ漏れることがあるため、`TopLeft` の使用を推奨します。
+- **決定論的剥離条件**: 64-bit 順序保存キーと 1 始まり三角形 ID 比較（`key <= prev_key || tri_id == prev_tri_id`）により、深度イプシロン調整なしに薄肉内壁や `clip_near_plane = true` の分割対角線上の重複ヒットを防止します。
+- **内部構造の深度勾配（`AnalyticalBlend` 推奨）**: 多層深度マップの各層を 1 チャンネル `ImageBuffer` として `antialias(..., AntialiasMode::AnalyticalBlend)` へ通し、`antialias_backward` と `rasterize_backward` を合算することで、外殻に遮蔽された内部頂点に対しても高精度な XY 輪郭勾配と Z/傾き勾配が到達します。
+- **`barygrad.torch.DepthPeeler`**:
+  ```python
+  with barygrad.torch.DepthPeeler(positions, indices, mvp, (128, 128), ctx=ctx) as peeler:
+      for k in range(4):
+          geom_k, depth_k = peeler.rasterize_next_layer()
+  ```

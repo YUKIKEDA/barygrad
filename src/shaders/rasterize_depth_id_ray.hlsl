@@ -24,6 +24,7 @@ cbuffer Constants : register(b0)
 StructuredBuffer<float> positions : register(t0);
 StructuredBuffer<uint> indices : register(t1);
 StructuredBuffer<float4> proj_verts_v4 : register(t2);
+StructuredBuffer<uint64_t> prev_depth_id_buf : register(t4);
 RWStructuredBuffer<uint64_t> depth_id_buf : register(u0);
 RWStructuredBuffer<uint2> large_tile_queue : register(u1);
 RWStructuredBuffer<uint> large_tile_args : register(u2);
@@ -61,7 +62,7 @@ void emit_subtri_ray(
     float d0, float d1, float d2,
     float inv_w0, float inv_w1, float inv_w2,
     int vp_xmin, int vp_ymin, int vp_xmax, int vp_ymax,
-    bool y_down, bool top_left, bool no_clip_depth,
+    bool y_down, bool top_left, bool no_clip_depth, bool peel_prev,
     bool w_abs_mode, float w_valid_sign,
     uint depth_xor_mask, float y_sign, float neg_edge_eps, float span_eps,
     bool allow_large_enqueue)
@@ -175,6 +176,12 @@ void emit_subtri_ray(
 
         uint pix = row + (uint)pi;
         uint64_t key = ((uint64_t)(float_to_ordered_uint(depth) ^ depth_xor_mask) << 32) | tri_low;
+        if (peel_prev)
+        {
+          uint64_t prev_key = prev_depth_id_buf[pix];
+          if ((key <= prev_key) | (tri_low == (prev_key & 0xFFFFFFFFull)))
+            continue;
+        }
         if (key < depth_id_buf[pix])
           InterlockedMin(depth_id_buf[pix], key);
       }
@@ -209,6 +216,12 @@ void emit_subtri_ray(
 
         uint pix = row + (uint)pi;
         uint64_t key = ((uint64_t)(float_to_ordered_uint(depth) ^ depth_xor_mask) << 32) | tri_low;
+        if (peel_prev)
+        {
+          uint64_t prev_key = prev_depth_id_buf[pix];
+          if ((key <= prev_key) | (tri_low == (prev_key & 0xFFFFFFFFull)))
+            continue;
+        }
         if (key < depth_id_buf[pix])
           InterlockedMin(depth_id_buf[pix], key);
       }
@@ -232,6 +245,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
   bool is_mat_sign_w = (raster_flags & kRasterFlagClipWMatrixSign) != 0u;
   bool is_neg_w = (raster_flags & kRasterFlagClipWNegative) != 0u;
   bool use_proj_verts = (raster_flags & kRasterFlagUseProjVerts) != 0u;
+  bool peel_prev = (raster_flags & kRasterFlagPeelPrevKey) != 0u;
 
   uint depth_xor_mask = depth_greater ? 0xFFFFFFFFu : 0u;
   float y_sign = bsel(y_down, -1.0f, 1.0f);
@@ -266,7 +280,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             tri, i0, i1, i2, pv0.xy, pv1.xy, pv2.xy, pv0.z, pv1.z, pv2.z,
             pv0.w, pv1.w, pv2.w,
             vp_xmin, vp_ymin, vp_xmax, vp_ymax,
-            y_down, top_left, no_clip_depth, w_abs_mode, w_valid_sign,
+            y_down, top_left, no_clip_depth, peel_prev, w_abs_mode, w_valid_sign,
             depth_xor_mask, y_sign, neg_edge_eps, span_eps,
             true);
         continue;
@@ -298,7 +312,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
           c0.z * inv_w0, c1.z * inv_w1, c2.z * inv_w2,
           inv_w0, inv_w1, inv_w2,
           vp_xmin, vp_ymin, vp_xmax, vp_ymax,
-          y_down, top_left, no_clip_depth, w_abs_mode, w_valid_sign,
+          y_down, top_left, no_clip_depth, peel_prev, w_abs_mode, w_valid_sign,
           depth_xor_mask, y_sign, neg_edge_eps, span_eps,
           false);
     }
@@ -325,7 +339,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             c0.z * inv_w0, c1.z * inv_w1, c2.z * inv_w2,
             inv_w0, inv_w1, inv_w2,
             vp_xmin, vp_ymin, vp_xmax, vp_ymax,
-            y_down, top_left, no_clip_depth, w_abs_mode, w_valid_sign,
+            y_down, top_left, no_clip_depth, peel_prev, w_abs_mode, w_valid_sign,
             depth_xor_mask, y_sign, neg_edge_eps, span_eps,
             false);
       }
@@ -337,23 +351,24 @@ void main(uint3 dtid : SV_DispatchThreadID)
         {
           float4 ca, cb, cc;
           float3 ba, bb, bc;
+          uint3 tl_ids;
           bool sub_ok = clip_triangle_sub_branchless(
-              c0, c1, c2, d0_near, d1_near, d2_near, sp,
-              ca, cb, cc, ba, bb, bc);
+              c0, c1, c2, uint3(i0, i1, i2), d0_near, d1_near, d2_near, sp,
+              ca, cb, cc, ba, bb, bc, tl_ids);
           if (!sub_ok)
             break;
           float inv_w0 = 1.0f / ca.w;
           float inv_w1 = 1.0f / cb.w;
           float inv_w2 = 1.0f / cc.w;
           emit_subtri_ray(
-              tri, i0, i1, i2,
+              tri, tl_ids.x, tl_ids.y, tl_ids.z,
               ndc_to_viewport_screen(ca.xy * inv_w0, viewport, sample_offset, y_down),
               ndc_to_viewport_screen(cb.xy * inv_w1, viewport, sample_offset, y_down),
               ndc_to_viewport_screen(cc.xy * inv_w2, viewport, sample_offset, y_down),
               ca.z * inv_w0, cb.z * inv_w1, cc.z * inv_w2,
               inv_w0, inv_w1, inv_w2,
               vp_xmin, vp_ymin, vp_xmax, vp_ymax,
-              y_down, top_left, no_clip_depth, w_abs_mode, w_valid_sign,
+              y_down, top_left, no_clip_depth, peel_prev, w_abs_mode, w_valid_sign,
               depth_xor_mask, y_sign, neg_edge_eps, span_eps,
               false);
         }

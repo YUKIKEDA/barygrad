@@ -25,6 +25,7 @@ cbuffer Constants : register(b0)
 StructuredBuffer<float> positions : register(t0); // 3 * num_vertices
 StructuredBuffer<uint> indices : register(t1);    // 3 * num_triangles
 StructuredBuffer<float4> proj_verts_v4 : register(t2);
+StructuredBuffer<uint64_t> prev_depth_id_buf : register(t4);
 RWStructuredBuffer<uint64_t> depth_id_buf : register(u0);
 
 float3 load_pos(uint vi)
@@ -46,6 +47,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
   bool is_mat_sign_w = (raster_flags & kRasterFlagClipWMatrixSign) != 0u;
   bool is_neg_w = (raster_flags & kRasterFlagClipWNegative) != 0u;
   bool use_proj_verts = (raster_flags & kRasterFlagUseProjVerts) != 0u;
+  bool peel_prev = (raster_flags & kRasterFlagPeelPrevKey) != 0u;
 
   uint depth_xor_mask = depth_greater ? 0xFFFFFFFFu : 0u;
   float neg_edge_eps = -edge_epsilon;
@@ -161,6 +163,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
         uint pix = row + (uint)pi;
         uint64_t key = ((uint64_t)(float_to_ordered_uint(depth) ^ depth_xor_mask) << 32) | tri_low;
+        if (peel_prev)
+        {
+          uint64_t prev_key = prev_depth_id_buf[pix];
+          if ((key <= prev_key) | (tri_low == (prev_key & 0xFFFFFFFFull)))
+            continue;
+        }
         if (key < depth_id_buf[pix])
         {
           InterlockedMin(depth_id_buf[pix], key);
