@@ -975,7 +975,8 @@ def test_depth_peeling_and_torch_depth_peeler():
         np.testing.assert_array_equal(out_bufs[1].download_geometry(ctx, res, opts=peel_opts).tri_id(), layers[1].tri_id())
 
         # Incremental GPU peel sanity check mirroring DepthPeeler.__enter__ / rasterize_next_layer
-        n_pix = max(1, int(res.num_pixels))
+        res_obj = bg.Resolution(res[0], res[1])
+        n_pix = max(1, int(res_obj.num_pixels))
         inc_pos = bg.d3d12.DeviceBuffer.from_numpy(ctx, np.ascontiguousarray(pos, dtype=np.float32))
         inc_idx = bg.d3d12.DeviceBuffer.from_numpy(ctx, np.ascontiguousarray(idx, dtype=np.uint32))
         inc_gm = bg.d3d12.GpuMeshView(inc_pos, inc_idx, pos.shape[0], idx.shape[0])
