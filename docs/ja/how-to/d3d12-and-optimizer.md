@@ -23,12 +23,16 @@ int main()
 
 `Context::create()` は次の優先順位でアダプタを選択します。
 
-1. `BARYGRAD_D3D12_WARP` が未設定（または `0`）の場合: Shader Model 6.6 をサポートする高性能ハードウェア GPU。
+1. `BARYGRAD_D3D12_WARP` が未設定（または `0`）の場合: Shader Model 6.6 に加え、必須の任意機能（`WaveOps`・`Int64ShaderOps`・Root Signature 1.1）をすべて満たす高性能ハードウェア GPU（`AdapterInfo::supports_barygrad == true`）。
 2. 対応ハードウェア GPU が見つからない場合、または `BARYGRAD_D3D12_WARP=1` / `true` が設定されている場合: **Microsoft WARP** ソフトウェアアダプタ。
 
 CI ランナーやリモートデスクトップ等のヘッドレス環境では、`BARYGRAD_D3D12_WARP=1` を指定することでハードウェア GPU なしでも D3D12 パス全体をテストできます。
 
-利用可能なアダプタや選択されたデバイスの情報は `barygrad::d3d12::enumerate_adapters()` および `ctx.adapter_info()` で取得できます。`AdapterInfo::driver_version` には UMD ドライバーバージョン（`a.b.c.d` の 4 要素配列、Python では 4 要素タプル）が格納され、WARP 等のソフトウェアアダプタや取得できない環境では `std::nullopt`（Python では `None`）になります。
+利用可能なアダプタや選択されたデバイスの機能フラグ・ドライバー情報は `barygrad::d3d12::enumerate_adapters()` および `ctx.adapter_info()` で取得できます。
+
+- `supports_shader_model_6_6` / `supports_wave_ops` / `supports_int64_shader_ops` / `supports_barygrad`: それぞれ SM 6.6、`D3D12_OPTIONS1::WaveOps`、`D3D12_OPTIONS1::Int64ShaderOps`、および Barygrad の実行可否総合判定を表します。
+- `supports_atomic_int64_group_shared`: `D3D12_OPTIONS9::AtomicInt64OnGroupSharedSupported` の対応有無です。未対応（`false`）の環境や `ContextOptions::disable_group_shared_int64_atomics = true` を指定した場合は、`tri_normals_backward` が `groupshared int64_t` を使わないグローバルアトミック版 PSO へ自動的にフォールバックします（実際の選択状態は `ctx.uses_group_shared_int64_atomics()` で確認可能）。
+- `driver_version`: UMD ドライバーバージョン（`a.b.c.d` の 4 要素配列、Python では 4 要素タプル）が格納され、WARP 等のソフトウェアアダプタや取得できない環境では `std::nullopt`（Python では `None`）になります。
 
 ## 2. 単体オペレータの呼び出し
 

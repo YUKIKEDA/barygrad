@@ -39,6 +39,14 @@ namespace barygrad::d3d12
         uint64_t shared_system_memory_bytes = 0;
         bool is_software = false;
         bool supports_shader_model_6_6 = false;
+        /// @brief HLSL 6.0 ウェーブ組込み関数（`D3D12_OPTIONS1::WaveOps`）への対応有無。
+        bool supports_wave_ops = false;
+        /// @brief シェーダ内 64 ビット整数演算（`D3D12_OPTIONS1::Int64ShaderOps`）への対応有無。
+        bool supports_int64_shader_ops = false;
+        /// @brief `groupshared` 64 ビット整数アトミック（`D3D12_OPTIONS9::AtomicInt64OnGroupSharedSupported`）への対応有無。
+        bool supports_atomic_int64_group_shared = false;
+        /// @brief Barygrad の全 D3D12 パス（SM 6.6 + RootSignature 1.1 + WaveOps + Int64ShaderOps）を実行可能かどうか。
+        bool supports_barygrad = false;
         /// @brief UMD ドライバーバージョン（`a.b.c.d`）。WARP 等のソフトウェアアダプタや取得不可時は `std::nullopt`。
         std::optional<std::array<uint16_t, 4>> driver_version{};
     };
@@ -76,6 +84,8 @@ namespace barygrad::d3d12
         WarpFallbackPolicy warp_fallback = WarpFallbackPolicy::RespectEnv;
         /// @brief 1 回のコマンドリスト実行あたりの最大反復数（0 の場合は自動チャンク分割）。
         int max_iterations_per_submit = 0;
+        /// @brief `true` の場合、`AtomicInt64OnGroupSharedSupported` 対応環境でも `groupshared` 64-bit アトミックを使わないフォールバック PSO を使用する。
+        bool disable_group_shared_int64_atomics = false;
     };
 
     /// @brief 環境で利用可能な DXGI アダプタと Shader Model 6.6 対応状況の一覧を取得する。
@@ -118,6 +128,10 @@ namespace barygrad::d3d12
         /// @brief 現在の実行デバイスが Microsoft WARP ソフトウェアアダプタであるかを返す。
         /// @return WARP 上で動作していれば true。
         [[nodiscard]] bool is_warp() const noexcept;
+
+        /// @brief `tri_normals_backward` 等で `groupshared` 64-bit アトミック集約 PSO が有効であるかを返す。
+        /// @return `AtomicInt64OnGroupSharedSupported` 対応かつ無効化されていない場合は true、グローバルアトミックへのフォールバック時は false。
+        [[nodiscard]] bool uses_group_shared_int64_atomics() const noexcept;
 
         /// @brief GPU 常駐演算を単一コマンドリスト（必要に応じて TDR 回避自動分割）へ記録開始する。
         /// @return 成功時は空の値、既に記録中またはコンテキスト無効時は `barygrad::Error`。

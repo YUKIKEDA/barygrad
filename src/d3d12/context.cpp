@@ -2,6 +2,7 @@
 
 #ifdef _WIN32
 
+#include "d3d12/d3d12_caps_internal.hpp"
 #include "d3d12/d3d12_internal.hpp"
 
 // Embedded DXIL bytecodes generated at build time via DXC -Fh
@@ -56,6 +57,7 @@
 #include "texture_bwd_dxil.h"
 #include "texture_fwd_dxil.h"
 #include "tri_normals_bwd_dxil.h"
+#include "tri_normals_bwd_global_dxil.h"
 #include "tri_normals_fwd_dxil.h"
 #include "uniform_adam_apply_dxil.h"
 #include "uniform_adam_reduce_dxil.h"
@@ -92,7 +94,8 @@ namespace
 [[nodiscard]] AdapterInfo inspect_adapter(
     IDXGIAdapter1 *adapter,
     uint32_t index,
-    ComPtr<ID3D12Device> *out_device = nullptr)
+    ComPtr<ID3D12Device> *out_device = nullptr,
+    std::string *out_missing_reason = nullptr)
 {
   AdapterInfo info{};
   info.index = index;
@@ -124,17 +127,48 @@ namespace
   }
 
   ComPtr<ID3D12Device> dev;
-  if (SUCCEEDED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev))))
+  const HRESULT hr_dev = D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev));
+  if (FAILED(hr_dev))
   {
-    D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_6};
-    if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) &&
-        sm.HighestShaderModel >= D3D_SHADER_MODEL_6_6)
+    if (out_missing_reason != nullptr)
     {
-      info.supports_shader_model_6_6 = true;
-      if (out_device != nullptr)
-        *out_device = std::move(dev);
+      *out_missing_reason = std::format(
+          "D3D12CreateDevice(D3D_FEATURE_LEVEL_12_0) failed (HRESULT 0x{:08X})",
+          static_cast<uint32_t>(hr_dev));
     }
+    return info;
   }
+
+  RawD3D12FeatureCaps caps{};
+  D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_6};
+  if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))))
+  {
+    caps.highest_shader_model = static_cast<uint32_t>(sm.HighestShaderModel);
+    caps.has_shader_model_6_6 = (sm.HighestShaderModel >= D3D_SHADER_MODEL_6_6);
+  }
+
+  D3D12_FEATURE_DATA_ROOT_SIGNATURE rs{D3D_ROOT_SIGNATURE_VERSION_1_1};
+  if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_ROOT_SIGNATURE, &rs, sizeof(rs))))
+  {
+    caps.has_root_signature_1_1 = (rs.HighestVersion >= D3D_ROOT_SIGNATURE_VERSION_1_1);
+  }
+
+  D3D12_FEATURE_DATA_D3D12_OPTIONS1 opts1{};
+  if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &opts1, sizeof(opts1))))
+  {
+    caps.wave_ops = (opts1.WaveOps != FALSE);
+    caps.int64_shader_ops = (opts1.Int64ShaderOps != FALSE);
+  }
+
+  D3D12_FEATURE_DATA_D3D12_OPTIONS9 opts9{};
+  if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS9, &opts9, sizeof(opts9))))
+  {
+    caps.atomic_int64_group_shared = (opts9.AtomicInt64OnGroupSharedSupported != FALSE);
+  }
+
+  apply_adapter_capabilities(info, caps, out_missing_reason);
+  if (info.supports_barygrad && out_device != nullptr)
+    *out_device = std::move(dev);
   return info;
 }
 
@@ -149,26 +183,16 @@ namespace
   if (FAILED(hr))
     return std::unexpected(make_hr_error("EnumWarpAdapter failed", hr));
 
-  out_info = inspect_adapter(warp_adapter.Get(), adapter_index, &out_device);
+  std::string missing_reason;
+  out_info = inspect_adapter(warp_adapter.Get(), adapter_index, &out_device, &missing_reason);
   out_info.is_software = true;
   out_info.driver_version.reset();
   if (!out_device)
   {
-    // Re-run explicit device creation to capture exact error details
-    ComPtr<ID3D12Device> dev;
-    hr = D3D12CreateDevice(warp_adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev));
-    if (FAILED(hr))
-      return std::unexpected(make_hr_error("D3D12CreateDevice(WARP) failed", hr));
-    D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_6};
-    if (FAILED(dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) ||
-        sm.HighestShaderModel < D3D_SHADER_MODEL_6_6)
-    {
-      return std::unexpected(Error{
-          ErrorCode::DeviceError,
-          std::format("WARP adapter does not support Shader Model 6.6 (highest: 0x{:X})",
-                      static_cast<unsigned>(sm.HighestShaderModel))});
-    }
-    return std::unexpected(Error{ErrorCode::DeviceError, "WARP adapter device creation failed"});
+    return std::unexpected(Error{
+        ErrorCode::DeviceError,
+        std::format("WARP adapter cannot run barygrad: {}",
+                    missing_reason.empty() ? "device creation failed" : missing_reason)});
   }
   return {};
 }
@@ -272,6 +296,11 @@ bool Context::is_warp() const noexcept
   return impl_ != nullptr && impl_->is_warp;
 }
 
+bool Context::uses_group_shared_int64_atomics() const noexcept
+{
+  return impl_ != nullptr && impl_->uses_group_shared_int64_atomics;
+}
+
 Result<void> Context::begin_batch()
 {
   if (!valid())
@@ -365,13 +394,16 @@ Result<Context> Context::create(const ContextOptions &opts)
     if (FAILED(hr))
       return std::unexpected(make_hr_error("EnumAdapterByGpuPreference failed", hr));
 
-    impl->adapter_info = inspect_adapter(adapter.Get(), opts.adapter_index, &impl->device);
+    std::string missing_reason;
+    impl->adapter_info = inspect_adapter(adapter.Get(), opts.adapter_index, &impl->device, &missing_reason);
     if (!impl->device)
     {
       return std::unexpected(Error{
           ErrorCode::DeviceError,
-          std::format("Adapter index {} ('{}') failed D3D12 initialization or lacks Shader Model 6.6",
-                      opts.adapter_index, impl->adapter_info.name)});
+          std::format("Adapter index {} ('{}') cannot run barygrad: {}",
+                      opts.adapter_index,
+                      impl->adapter_info.name,
+                      missing_reason.empty() ? "D3D12 initialization failed" : missing_reason)});
     }
     impl->is_warp = impl->adapter_info.is_software;
     break;
@@ -379,6 +411,7 @@ Result<Context> Context::create(const ContextOptions &opts)
   case AdapterPreference::ByLuid:
   {
     bool found = false;
+    std::string missing_reason;
     for (UINT idx = 0;; ++idx)
     {
       ComPtr<IDXGIAdapter1> adapter;
@@ -389,8 +422,15 @@ Result<Context> Context::create(const ContextOptions &opts)
       {
         break;
       }
+      DXGI_ADAPTER_DESC1 desc{};
+      if (SUCCEEDED(adapter->GetDesc1(&desc)))
+      {
+        const AdapterLuid cand_luid{desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart};
+        if (!(cand_luid == opts.adapter_luid))
+          continue;
+      }
       ComPtr<ID3D12Device> dev;
-      AdapterInfo info = inspect_adapter(adapter.Get(), idx, &dev);
+      AdapterInfo info = inspect_adapter(adapter.Get(), idx, &dev, &missing_reason);
       if (info.luid == opts.adapter_luid)
       {
         found = true;
@@ -405,10 +445,14 @@ Result<Context> Context::create(const ContextOptions &opts)
       if (SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp_adapter))))
       {
         ComPtr<ID3D12Device> dev;
-        AdapterInfo info = inspect_adapter(warp_adapter.Get(), 0u, &dev);
+        std::string warp_reason;
+        AdapterInfo info = inspect_adapter(warp_adapter.Get(), 0u, &dev, &warp_reason);
+        info.is_software = true;
+        info.driver_version.reset();
         if (info.luid == opts.adapter_luid)
         {
           found = true;
+          missing_reason = std::move(warp_reason);
           impl->adapter_info = std::move(info);
           impl->device = std::move(dev);
         }
@@ -425,8 +469,9 @@ Result<Context> Context::create(const ContextOptions &opts)
     {
       return std::unexpected(Error{
           ErrorCode::DeviceError,
-          std::format("Adapter '{}' failed D3D12 initialization or lacks Shader Model 6.6",
-                      impl->adapter_info.name)});
+          std::format("Adapter '{}' cannot run barygrad: {}",
+                      impl->adapter_info.name,
+                      missing_reason.empty() ? "D3D12 initialization failed" : missing_reason)});
     }
     impl->is_warp = impl->adapter_info.is_software;
     break;
@@ -471,7 +516,7 @@ Result<Context> Context::create(const ContextOptions &opts)
       {
         return std::unexpected(Error{
             ErrorCode::BackendUnavailable,
-            "No Shader Model 6.6 hardware D3D12 adapter found and WARP fallback is forbidden"});
+            "No hardware D3D12 adapter supporting Shader Model 6.6 with WaveOps and Int64ShaderOps found, and WARP fallback is forbidden"});
       }
       if (auto ok = create_warp_device(factory.Get(), 0u, impl->device, impl->adapter_info); !ok)
         return std::unexpected(ok.error());
@@ -527,6 +572,9 @@ Result<Context> Context::create(const ContextOptions &opts)
       return std::unexpected(make_hr_error("CreateCommandSignature(Dispatch) failed", hr));
   }
 
+  impl->uses_group_shared_int64_atomics =
+      should_use_group_shared_int64_atomics(impl->adapter_info, opts);
+
   struct ShaderEntry
   {
     ShaderId id;
@@ -534,6 +582,11 @@ Result<Context> Context::create(const ContextOptions &opts)
     std::size_t size;
     const char *name;
   };
+  const ShaderEntry tri_normals_bwd_entry =
+      impl->uses_group_shared_int64_atomics
+          ? ShaderEntry{ShaderId::TriNormalsBwd, g_tri_normals_bwd_dxil, sizeof(g_tri_normals_bwd_dxil), "tri_normals_bwd"}
+          : ShaderEntry{ShaderId::TriNormalsBwd, g_tri_normals_bwd_global_dxil, sizeof(g_tri_normals_bwd_global_dxil), "tri_normals_bwd_global"};
+
   const std::array<ShaderEntry, static_cast<std::size_t>(ShaderId::Count)> shaders = {{
       {ShaderId::ProjectVertices, g_project_vertices_dxil, sizeof(g_project_vertices_dxil), "project_vertices"},
       {ShaderId::ProjectVerticesGeneral, g_project_vertices_general_dxil, sizeof(g_project_vertices_general_dxil), "project_vertices_general"},
@@ -570,7 +623,7 @@ Result<Context> Context::create(const ContextOptions &opts)
       {ShaderId::LossGeneral, g_loss_general_dxil, sizeof(g_loss_general_dxil), "loss_general"},
       {ShaderId::LaplacianMul, g_laplacian_mul_dxil, sizeof(g_laplacian_mul_dxil), "laplacian_mul"},
       {ShaderId::TriNormalsFwd, g_tri_normals_fwd_dxil, sizeof(g_tri_normals_fwd_dxil), "tri_normals_fwd"},
-      {ShaderId::TriNormalsBwd, g_tri_normals_bwd_dxil, sizeof(g_tri_normals_bwd_dxil), "tri_normals_bwd"},
+      tri_normals_bwd_entry,
       {ShaderId::NormalRegFwdBwd, g_normal_reg_fwd_bwd_dxil, sizeof(g_normal_reg_fwd_bwd_dxil), "normal_reg_fwd_bwd"},
       {ShaderId::NormalRegGatherBwd, g_normal_reg_gather_bwd_dxil, sizeof(g_normal_reg_gather_bwd_dxil), "normal_reg_gather_bwd"},
       {ShaderId::ResolveGradI64, g_resolve_grad_i64_dxil, sizeof(g_resolve_grad_i64_dxil), "resolve_grad_i64"},

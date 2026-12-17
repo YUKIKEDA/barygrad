@@ -48,6 +48,7 @@ function(barygrad_compile_shaders TARGET_NAME OUT_HEADER_DIR)
     laplacian_mul
     tri_normals_fwd
     tri_normals_bwd
+    tri_normals_bwd_global
     normal_reg_fwd_bwd
     normal_reg_gather_bwd
     resolve_grad_i64
