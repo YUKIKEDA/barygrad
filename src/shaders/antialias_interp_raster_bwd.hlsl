@@ -9,7 +9,7 @@ cbuffer Constants : register(b0)
   float4x4 model_view_proj;
   uint2 resolution;
   uint num_channels;
-  uint flags; // bit 0: direct float32 CAS output (bypass pos_accum_i64)
+  uint flags_unused;
   uint num_vertices;
   uint num_triangles;
   uint2 _pad2;
@@ -250,10 +250,7 @@ float eval_and_scatter_pair_bwd(
         0.0f,
         sxk * half_w * (-clip_k.x * inv_cw2) + syk * half_h * (-clip_k.y * inv_cw2));
     float3 gm = mul(model_view_proj, dL_dclip).xyz;
-    if ((flags & 1u) != 0u)
-      atomicAddFloat3(dL_d_positions_u32, vi, gm);
-    else
-      atomicAddGradFixed64_3(pos_accum_i64, dL_d_positions_u32, vi, gm);
+    atomicAddGradFixed64_3(pos_accum_i64, dL_d_positions_u32, vi, gm);
   }
   return t;
 }
@@ -617,7 +614,6 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3
   }
   else
   {
-    uint lane = WaveGetLaneIndex();
     [loop] for (int stage = 0; stage < 2; ++stage)
     {
       uint4 pmask = WaveActiveBallot(pending);
@@ -629,7 +625,7 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3
       float3 c0_sum = WaveActiveSum(match ? dclip[0] : float3(0.0f, 0.0f, 0.0f));
       float3 c1_sum = WaveActiveSum(match ? dclip[1] : float3(0.0f, 0.0f, 0.0f));
       float3 c2_sum = WaveActiveSum(match ? dclip[2] : float3(0.0f, 0.0f, 0.0f));
-      if (lane == leader)
+      if (lane_idx == leader)
       {
         dclip[0] = c0_sum;
         dclip[1] = c1_sum;
@@ -647,15 +643,6 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3
     float3 g0 = mul(model_view_proj, float4(dclip[0].x, dclip[0].y, 0.0f, dclip[0].z)).xyz;
     float3 g1 = mul(model_view_proj, float4(dclip[1].x, dclip[1].y, 0.0f, dclip[1].z)).xyz;
     float3 g2 = mul(model_view_proj, float4(dclip[2].x, dclip[2].y, 0.0f, dclip[2].z)).xyz;
-    if ((flags & 1u) != 0u)
-    {
-      atomicAddFloat3(dL_d_positions_u32, i0, g0);
-      atomicAddFloat3(dL_d_positions_u32, i1, g1);
-      atomicAddFloat3(dL_d_positions_u32, i2, g2);
-    }
-    else
-    {
-      atomicAddGradFixed64_Tri3(pos_accum_i64, dL_d_positions_u32, i0, i1, i2, g0, g1, g2);
-    }
+    atomicAddGradFixed64_Tri3(pos_accum_i64, dL_d_positions_u32, i0, i1, i2, g0, g1, g2);
   }
 }
