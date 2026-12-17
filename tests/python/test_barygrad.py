@@ -1012,6 +1012,19 @@ def test_depth_peeling_and_torch_depth_peeler():
         loss.backward()
         assert t_pos.grad is not None and torch.any(t_pos.grad[4:] != 0)
 
+        # Also accept 1D flattened positions (3 * V,) in DepthPeeler and rasterize_layers
+        t_pos_1d = torch.tensor(pos.reshape(-1), requires_grad=True)
+        _, depths_1d = bgt.rasterize_layers(t_pos_1d, idx, mvp, res, 2, opts=peel_opts, ctx=d_ctx)
+        assert torch.allclose(depths_1d, depths.detach())
+        with bgt.DepthPeeler(t_pos_1d, idx, mvp, res, opts=peel_opts, ctx=d_ctx) as peeler_1d:
+            g1d_0, d1d_0 = peeler_1d.rasterize_next_layer()
+            g1d_1, d1d_1 = peeler_1d.rasterize_next_layer()
+            assert torch.allclose(torch.stack([d1d_0, d1d_1], dim=0), depths.detach())
+            assert g1d_0.tri_id().shape == (32, 32)
+            assert g1d_1.tri_id().shape == (32, 32)
+            d1d_1.sum().backward()
+            assert t_pos_1d.grad is not None and t_pos_1d.grad.shape == (pos.size,)
+
     run_torch(None)
     if bg.HAS_D3D12:
         run_torch(bg.d3d12.Context())

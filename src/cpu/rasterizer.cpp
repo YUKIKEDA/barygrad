@@ -44,6 +44,7 @@ struct ClipVert
 {
     Vec4 clip;
     Vec3 bary; // original triangle barycentric weights (b0, u, v)
+    uint32_t tl_id = 0u;
 };
 
 [[nodiscard]] std::size_t clip_triangle_near_plane(
@@ -57,6 +58,7 @@ struct ClipVert
 {
     const ClipVert in[3] = {v0, v1, v2};
     std::size_t out_n = 0;
+    uint32_t next_clip_id = 0xFFFFFFFEu;
 
     for (int i = 0; i < 3; ++i)
     {
@@ -80,6 +82,7 @@ struct ClipVert
                 mid.clip[k] = a.clip[k] + t * (b.clip[k] - a.clip[k]);
             for (int k = 0; k < 3; ++k)
                 mid.bary[k] = a.bary[k] + t * (b.bary[k] - a.bary[k]);
+            mid.tl_id = next_clip_id++;
             out_poly[out_n++] = mid;
         }
         else if (!ina && inb)
@@ -91,6 +94,7 @@ struct ClipVert
                 mid.clip[k] = a.clip[k] + t * (b.clip[k] - a.clip[k]);
             for (int k = 0; k < 3; ++k)
                 mid.bary[k] = a.bary[k] + t * (b.bary[k] - a.bary[k]);
+            mid.tl_id = next_clip_id++;
             out_poly[out_n++] = mid;
             out_poly[out_n++] = b;
         }
@@ -602,9 +606,9 @@ Result<void> rasterize(
                     const uint32_t i2 = mesh.indices[3 * t + 2];
                     std::array<ClipVert, 4> poly{};
                     const std::size_t n = clip_triangle_near_plane(
-                        ClipVert{proj.clip[i0], Vec3{1.0f, 0.0f, 0.0f}},
-                        ClipVert{proj.clip[i1], Vec3{0.0f, 1.0f, 0.0f}},
-                        ClipVert{proj.clip[i2], Vec3{0.0f, 0.0f, 1.0f}},
+                        ClipVert{proj.clip[i0], Vec3{1.0f, 0.0f, 0.0f}, i0},
+                        ClipVert{proj.clip[i1], Vec3{0.0f, 1.0f, 0.0f}, i1},
+                        ClipVert{proj.clip[i2], Vec3{0.0f, 0.0f, 1.0f}, i2},
                         opts.clip_w_mode, m11, opts.near_w_epsilon, poly);
                     if (n >= 3)
                     {
@@ -613,12 +617,12 @@ Result<void> rasterize(
                         const Vec3 p1{mesh.positions[3 * i1 + 0], mesh.positions[3 * i1 + 1], mesh.positions[3 * i1 + 2]};
                         const Vec3 p2{mesh.positions[3 * i2 + 0], mesh.positions[3 * i2 + 1], mesh.positions[3 * i2 + 2]};
                         rasterize_clipped_subtriangle(
-                            poly[0], poly[1], poly[2], tri_id, i0, i1, i2,
+                            poly[0], poly[1], poly[2], tri_id, poly[0].tl_id, poly[1].tl_id, poly[2].tl_id,
                             mvp, ndc2world_ptr, p0, p1, p2, vp, canvas_res, opts, zbuf, out_geom);
                         if (n == 4)
                         {
                             rasterize_clipped_subtriangle(
-                                poly[0], poly[2], poly[3], tri_id, i0, i1, i2,
+                                poly[0], poly[2], poly[3], tri_id, poly[0].tl_id, poly[2].tl_id, poly[3].tl_id,
                                 mvp, ndc2world_ptr, p0, p1, p2, vp, canvas_res, opts, zbuf, out_geom);
                         }
                     }
@@ -706,9 +710,9 @@ Result<void> rasterize(
                 const uint32_t i2 = mesh.indices[3 * t + 2];
                 std::array<ClipVert, 4> poly{};
                 const std::size_t n = clip_triangle_near_plane(
-                    ClipVert{proj.clip[i0], Vec3{1.0f, 0.0f, 0.0f}},
-                    ClipVert{proj.clip[i1], Vec3{0.0f, 1.0f, 0.0f}},
-                    ClipVert{proj.clip[i2], Vec3{0.0f, 0.0f, 1.0f}},
+                    ClipVert{proj.clip[i0], Vec3{1.0f, 0.0f, 0.0f}, i0},
+                    ClipVert{proj.clip[i1], Vec3{0.0f, 1.0f, 0.0f}, i1},
+                    ClipVert{proj.clip[i2], Vec3{0.0f, 0.0f, 1.0f}, i2},
                     opts.clip_w_mode, m11, opts.near_w_epsilon, poly);
                 if (n >= 3)
                 {
@@ -717,12 +721,12 @@ Result<void> rasterize(
                     const Vec3 p1{mesh.positions[3 * i1 + 0], mesh.positions[3 * i1 + 1], mesh.positions[3 * i1 + 2]};
                     const Vec3 p2{mesh.positions[3 * i2 + 0], mesh.positions[3 * i2 + 1], mesh.positions[3 * i2 + 2]};
                     rasterize_clipped_subtriangle(
-                        poly[0], poly[1], poly[2], tri_id, i0, i1, i2,
+                        poly[0], poly[1], poly[2], tri_id, poly[0].tl_id, poly[1].tl_id, poly[2].tl_id,
                         mvp, ndc2world_ptr, p0, p1, p2, vp, canvas_res, opts, zbuf, out_geom);
                     if (n == 4)
                     {
                         rasterize_clipped_subtriangle(
-                            poly[0], poly[2], poly[3], tri_id, i0, i1, i2,
+                            poly[0], poly[2], poly[3], tri_id, poly[0].tl_id, poly[2].tl_id, poly[3].tl_id,
                             mvp, ndc2world_ptr, p0, p1, p2, vp, canvas_res, opts, zbuf, out_geom);
                     }
                 }
@@ -1102,9 +1106,9 @@ struct CameraPeelBands
                 const uint32_t i2 = mesh.indices[3 * t + 2];
                 std::array<ClipVert, 4> poly{};
                 const std::size_t n = clip_triangle_near_plane(
-                    ClipVert{proj.clip[i0], Vec3{1.0f, 0.0f, 0.0f}},
-                    ClipVert{proj.clip[i1], Vec3{0.0f, 1.0f, 0.0f}},
-                    ClipVert{proj.clip[i2], Vec3{0.0f, 0.0f, 1.0f}},
+                    ClipVert{proj.clip[i0], Vec3{1.0f, 0.0f, 0.0f}, i0},
+                    ClipVert{proj.clip[i1], Vec3{0.0f, 1.0f, 0.0f}, i1},
+                    ClipVert{proj.clip[i2], Vec3{0.0f, 0.0f, 1.0f}, i2},
                     opts.clip_w_mode, m11, opts.near_w_epsilon, poly);
                 if (n >= 3)
                 {
@@ -1395,9 +1399,9 @@ void peel_camera_band_chunk(
                 if (use_top_left)
                 {
                     const float qx = static_cast<float>(pi);
-                    if (!top_left_inside_edge(sub.i2, sub.i0, sub.s2, sub.s0, qx, qy, sub.sgn, opts.y_direction) ||
-                        !top_left_inside_edge(sub.i0, sub.i1, sub.s0, sub.s1, qx, qy, sub.sgn, opts.y_direction) ||
-                        !top_left_inside_edge(sub.i1, sub.i2, sub.s1, sub.s2, qx, qy, sub.sgn, opts.y_direction))
+                    if (!top_left_inside_edge(sub.c.tl_id, sub.a.tl_id, sub.s2, sub.s0, qx, qy, sub.sgn, opts.y_direction) ||
+                        !top_left_inside_edge(sub.a.tl_id, sub.b.tl_id, sub.s0, sub.s1, qx, qy, sub.sgn, opts.y_direction) ||
+                        !top_left_inside_edge(sub.b.tl_id, sub.c.tl_id, sub.s1, sub.s2, qx, qy, sub.sgn, opts.y_direction))
                         continue;
                 }
                 else if (su < -eps || sv < -eps || sb0 < -eps)
