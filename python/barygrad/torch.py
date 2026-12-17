@@ -536,11 +536,15 @@ class DepthPeeler:
         if self._ctx is not None:
             if _d3d12 is None:
                 raise RuntimeError("Direct3D 12 backend is not available")
-            n_pix = max(1, int(self._res_obj.num_pixels()))
+            n_pix = max(1, int(self._res_obj.num_pixels))
             nv = int(self._pos_np.shape[0])
             nt = int(self._idx_np.shape[0]) if self._idx_np.ndim == 2 else int(self._idx_np.size // 3)
-            self._d3d_pos = _d3d12.DeviceBuffer.from_f32(self._ctx, self._pos_np.reshape(-1))
-            self._d3d_idx = _d3d12.DeviceBuffer.from_u32(self._ctx, self._idx_np.reshape(-1))
+            self._d3d_pos = _d3d12.DeviceBuffer.from_numpy(
+                self._ctx, np.ascontiguousarray(self._pos_np, dtype=np.float32)
+            )
+            self._d3d_idx = _d3d12.DeviceBuffer.from_numpy(
+                self._ctx, np.ascontiguousarray(self._idx_np, dtype=np.uint32)
+            )
             self._d3d_gmesh = _d3d12.GpuMeshView(self._d3d_pos, self._d3d_idx, nv, nt)
             self._d3d_geom = _d3d12.DeviceBuffer.create(self._ctx, n_pix * 16)
             self._d3d_ping = [
