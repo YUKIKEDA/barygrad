@@ -987,6 +987,30 @@ def test_depth_peeling_and_torch_depth_peeler():
         bg.d3d12.rasterize_peel_layer_gpu(ctx, inc_gm, mvp, res, inc_geom, inc_ping[1], inc_ping[0], opts=peel_opts)
         np.testing.assert_array_equal(inc_geom.download_geometry(ctx, res, opts=peel_opts).tri_id(), layers[1].tri_id())
 
+        gpu_layers_1d = bg.d3d12.rasterize_layers(
+            ctx,
+            np.ascontiguousarray(pos.reshape(-1), dtype=np.float32),
+            np.ascontiguousarray(idx.reshape(-1), dtype=np.uint32),
+            mvp,
+            res,
+            3,
+            opts=peel_opts,
+        )
+        for k in range(3):
+            np.testing.assert_array_equal(gpu_layers_1d[k].tri_id(), layers[k].tri_id())
+
+    pos_1d = np.ascontiguousarray(pos.reshape(-1), dtype=np.float32)
+    idx_1d = np.ascontiguousarray(idx.reshape(-1), dtype=np.uint32)
+    layers_1d = bg.cpu.rasterize_layers(pos_1d, idx_1d, mvp, res, 3, opts=peel_opts)
+    for k in range(3):
+        np.testing.assert_array_equal(layers_1d[k].tri_id(), layers[k].tri_id())
+        np.testing.assert_array_equal(layers_1d[k].depth(), layers[k].depth())
+    peeler_cpu_1d = bg.cpu.DepthPeeler.create(pos_1d, idx_1d, mvp, res, opts=peel_opts)
+    np.testing.assert_array_equal(peeler_cpu_1d.next_layer().tri_id(), layers[0].tri_id())
+    g_1d = bg.cpu.rasterize_backward(pos_1d, idx_1d, mvp, layers[0], dL_d_depth=np.ones(res, dtype=np.float32))
+    g_2d = bg.cpu.rasterize_backward(pos, idx, mvp, layers[0], dL_d_depth=np.ones(res, dtype=np.float32))
+    np.testing.assert_allclose(g_1d, g_2d, atol=1e-6)
+
     try:
         import torch
         import barygrad.torch as bgt

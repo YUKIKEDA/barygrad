@@ -58,6 +58,10 @@ def _from_np(arr: np.ndarray, ref: torch.Tensor) -> torch.Tensor:
     return torch.from_numpy(np.ascontiguousarray(arr)).to(device=ref.device, dtype=ref.dtype)
 
 
+def _from_grad_np(arr: np.ndarray, ref: torch.Tensor) -> torch.Tensor:
+    return torch.from_numpy(np.ascontiguousarray(arr)).reshape(ref.shape).to(device=ref.device, dtype=ref.dtype)
+
+
 class _RasterizeDepthFn(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -102,7 +106,7 @@ class _RasterizeDepthFn(torch.autograd.Function):
                 dL_d_depth=g_depth_np,
                 viewports=ctx_autograd.viewports,
             )
-        return _from_np(g_pos_np, ctx_autograd.pos_ref), None, None, None, None, None
+        return _from_grad_np(g_pos_np, ctx_autograd.pos_ref), None, None, None, None, None
 
 
 class _InterpolateFn(torch.autograd.Function):
@@ -190,7 +194,7 @@ class _InterpolateFn(torch.autograd.Function):
                     dL_d_clip_w=g_clip_w_np,
                     viewports=ctx_autograd.viewports,
                 )
-            grad_pos = _from_np(g_pos_np, ctx_autograd.pos_ref)
+            grad_pos = _from_grad_np(g_pos_np, ctx_autograd.pos_ref)
 
         grad_attr = _from_np(g_attr_np, ctx_autograd.attr_ref) if ctx_autograd.needs_input_grad[1] else None
         return grad_pos, grad_attr, None, None, None, None, None, None
@@ -313,7 +317,7 @@ class _AntialiasFn(torch.autograd.Function):
                 mode=ctx_autograd.mode,
                 viewports=ctx_autograd.viewports,
             )
-        grad_pos = _from_np(g_pos_np, ctx_autograd.pos_ref) if ctx_autograd.needs_input_grad[0] else None
+        grad_pos = _from_grad_np(g_pos_np, ctx_autograd.pos_ref) if ctx_autograd.needs_input_grad[0] else None
         grad_img = _from_np(g_img_np, ctx_autograd.img_ref) if ctx_autograd.needs_input_grad[1] else None
         return grad_pos, grad_img, None, None, None, None, None, None
 
@@ -385,7 +389,7 @@ class _SilhouetteFn(torch.autograd.Function):
                 mode=ctx_autograd.mode,
                 viewports=ctx_autograd.viewports,
             )
-        return _from_np(g_pos_np, ctx_autograd.pos_ref), None, None, None, None, None, None
+        return _from_grad_np(g_pos_np, ctx_autograd.pos_ref), None, None, None, None, None, None
 
 
 def rasterize(
@@ -440,7 +444,7 @@ class _RasterizeLayersDepthFn(torch.autograd.Function):
         if grad_depths is None or not ctx_autograd.needs_input_grad[0]:
             return None, None, None, None, None, None
         g_depths_np = _to_f32_np(grad_depths)
-        g_pos_sum = np.zeros_like(ctx_autograd.pos_np, dtype=np.float32)
+        g_pos_sum = np.zeros((ctx_autograd.pos_np.size // 3, 3), dtype=np.float32)
         for k, geom in enumerate(ctx_autograd.layers):
             tri = geom.tri_id()
             if not np.any(tri):
@@ -465,7 +469,7 @@ class _RasterizeLayersDepthFn(torch.autograd.Function):
                     dL_d_depth=g_k,
                     viewports=ctx_autograd.viewports,
                 )
-        return _from_np(g_pos_sum, ctx_autograd.pos_ref), None, None, None, None, None
+        return _from_grad_np(g_pos_sum, ctx_autograd.pos_ref), None, None, None, None, None
 
 
 def rasterize_layers(
@@ -687,7 +691,7 @@ class _GraphLaplacianFn(torch.autograd.Function):
         g_in = _to_f32_np(grad_out)
         # Symmetric L^T = L
         g_pos = _cpu.multiply_graph_laplacian(ctx_autograd.csr, g_in)
-        return _from_np(g_pos, ctx_autograd.pos_ref), None
+        return _from_grad_np(g_pos, ctx_autograd.pos_ref), None
 
 
 class _LaplacianLossFn(torch.autograd.Function):
@@ -709,7 +713,7 @@ class _LaplacianLossFn(torch.autograd.Function):
         if grad_loss is None or not ctx_autograd.needs_input_grad[0]:
             return None, None, None
         scale = float(grad_loss.detach().to(device="cpu").item())
-        return _from_np(ctx_autograd.g_pos_np * scale, ctx_autograd.pos_ref), None, None
+        return _from_grad_np(ctx_autograd.g_pos_np * scale, ctx_autograd.pos_ref), None, None
 
 
 class _TriNormalsFn(torch.autograd.Function):
@@ -740,7 +744,7 @@ class _TriNormalsFn(torch.autograd.Function):
             g_pos_np = _d3d12.tri_normals_backward(ctx_autograd.d3d12_ctx, ctx_autograd.pos_np, ctx_autograd.indices_np, g_nrm_np)
         else:
             g_pos_np = _cpu.tri_normals_backward(ctx_autograd.pos_np, ctx_autograd.indices_np, g_nrm_np)
-        return _from_np(g_pos_np, ctx_autograd.pos_ref), None, None
+        return _from_grad_np(g_pos_np, ctx_autograd.pos_ref), None, None
 
 
 class _NormalLossFn(torch.autograd.Function):
@@ -762,7 +766,7 @@ class _NormalLossFn(torch.autograd.Function):
         if grad_loss is None or not ctx_autograd.needs_input_grad[0]:
             return None, None, None
         scale = float(grad_loss.detach().to(device="cpu").item())
-        return _from_np(ctx_autograd.g_pos_np * scale, ctx_autograd.pos_ref), None, None
+        return _from_grad_np(ctx_autograd.g_pos_np * scale, ctx_autograd.pos_ref), None, None
 
 
 def graph_laplacian(
@@ -807,7 +811,7 @@ def laplacian_loss(
                 if grad_loss is None or not ca.needs_input_grad[0]:
                     return None
                 scale = float(grad_loss.detach().to(device="cpu").item())
-                return _from_np(ca.g_np * scale, ca.p_ref)
+                return _from_grad_np(ca.g_np * scale, ca.p_ref)
 
         return _GpuLapBridge.apply(positions)
     return _LaplacianLossFn.apply(positions, regularizer, l_opts)
@@ -849,7 +853,7 @@ def normal_loss(
                 if grad_loss is None or not ca.needs_input_grad[0]:
                     return None
                 scale = float(grad_loss.detach().to(device="cpu").item())
-                return _from_np(ca.g_np * scale, ca.p_ref)
+                return _from_grad_np(ca.g_np * scale, ca.p_ref)
 
         return _GpuNormBridge.apply(positions)
     return _NormalLossFn.apply(positions, regularizer, n_opts)
@@ -1028,7 +1032,7 @@ class _ElasticGradFilterFn(torch.autograd.Function):
             if d3d is not None
             else _cpu.elastic_filter(ctx_autograd.pos_np, g_np, None, f_opts, rad_np, component_ids=comp_np)
         )
-        return _from_np(out_np, ctx_autograd.pos_ref), None, None, None, None, None
+        return _from_grad_np(out_np, ctx_autograd.pos_ref), None, None, None, None, None
 
 
 def elastic_grad_filter(
