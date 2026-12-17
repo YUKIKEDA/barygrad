@@ -179,8 +179,11 @@ def test_d3d12_adapters_and_batch_gpu_loop():
     adapters = bg.d3d12.enumerate_adapters()
     assert len(adapters) >= 1
     assert [a.luid for a in adapters] == [a.luid for a in bg.d3d12_enumerate_adapters()]
-    sm66 = [a for a in adapters if a.supports_shader_model_6_6]
+    sm66 = [a for a in adapters if a.supports_barygrad]
     assert len(sm66) >= 1
+    for a in sm66:
+        assert a.supports_shader_model_6_6 and a.supports_wave_ops and a.supports_int64_shader_ops
+        assert isinstance(a.supports_atomic_int64_group_shared, bool)
 
     opts = bg.d3d12.ContextOptions()
     opts.preference = bg.d3d12.AdapterPreference.ByLuid
@@ -842,7 +845,22 @@ def test_issue30_substeps_driver_version_and_zero_to_one_depth():
     warp_opts.preference = bg.d3d12.AdapterPreference.ForceWarp
     warp_ctx = bg.d3d12.Context(warp_opts)
     assert warp_ctx.adapter_info.is_software
+    assert warp_ctx.adapter_info.supports_barygrad
+    assert warp_ctx.adapter_info.supports_wave_ops
+    assert warp_ctx.adapter_info.supports_int64_shader_ops
     assert warp_ctx.adapter_info.driver_version is None
+
+    fb_opts = bg.d3d12.ContextOptions()
+    fb_opts.disable_group_shared_int64_atomics = True
+    fb_ctx = bg.d3d12.Context(fb_opts)
+    assert not fb_ctx.uses_group_shared_int64_atomics
+    p_n, i_n, _, _ = _sample_triangle()
+    gn = np.array([[0.3, -0.5, 0.7]], dtype=np.float32)
+    np.testing.assert_allclose(
+        bg.d3d12.tri_normals_backward(fb_ctx, p_n, i_n, gn),
+        bg.cpu.tri_normals_backward(p_n, i_n, gn),
+        atol=1e-5,
+    )
 
     ctx = bg.d3d12.Context()
     pos, idx, attr, mvp = _sample_triangle()

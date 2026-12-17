@@ -603,6 +603,7 @@ struct Context::Impl
   HANDLE fence_event = nullptr;
   UINT64 fence_value = 0;
   bool is_warp = false;
+  bool uses_group_shared_int64_atomics = false;
   AdapterInfo adapter_info{};
   ContextOptions options{};
   bool in_batch = false;

@@ -1,4 +1,5 @@
 #include "barygrad/barygrad.hpp"
+#include "../src/d3d12/d3d12_caps_internal.hpp"
 
 #include <gtest/gtest.h>
 
@@ -26,6 +27,89 @@ Mat4 make_perspective_mvp() noexcept
   return m;
 }
 #endif // BARYGRAD_HAS_D3D12
+
+TEST(InputValidationTest, D3D12OptionalCapabilityEvaluationAndFallbackPolicy)
+{
+  using barygrad::d3d12::AdapterInfo;
+  using barygrad::d3d12::ContextOptions;
+  using barygrad::d3d12::detail::RawD3D12FeatureCaps;
+  using barygrad::d3d12::detail::apply_adapter_capabilities;
+  using barygrad::d3d12::detail::should_use_group_shared_int64_atomics;
+
+  // 1. SM 6.5 even with WaveOps & Int64ShaderOps -> rejected with ShaderModel6_6 diagnostic
+  {
+    AdapterInfo info{};
+    std::string reason;
+    RawD3D12FeatureCaps caps{};
+    caps.highest_shader_model = 0x65u;
+    caps.has_shader_model_6_6 = false;
+    caps.has_root_signature_1_1 = true;
+    caps.wave_ops = true;
+    caps.int64_shader_ops = true;
+    caps.atomic_int64_group_shared = true;
+    apply_adapter_capabilities(info, caps, &reason);
+    EXPECT_FALSE(info.supports_shader_model_6_6);
+    EXPECT_FALSE(info.supports_barygrad);
+    EXPECT_NE(reason.find("ShaderModel6_6 (highest=0x65)"), std::string::npos);
+  }
+
+  // 2. SM 6.6 missing WaveOps -> rejected even though supports_shader_model_6_6 is true
+  {
+    AdapterInfo info{};
+    std::string reason;
+    RawD3D12FeatureCaps caps{0x66u, true, true, false, true, true};
+    apply_adapter_capabilities(info, caps, &reason);
+    EXPECT_TRUE(info.supports_shader_model_6_6);
+    EXPECT_FALSE(info.supports_wave_ops);
+    EXPECT_TRUE(info.supports_int64_shader_ops);
+    EXPECT_FALSE(info.supports_barygrad);
+    EXPECT_NE(reason.find("WaveOps"), std::string::npos);
+    EXPECT_EQ(reason.find("Int64ShaderOps"), std::string::npos);
+  }
+
+  // 3. SM 6.6 missing Int64ShaderOps & RootSignature 1.1 -> rejected with both listed
+  {
+    AdapterInfo info{};
+    std::string reason;
+    RawD3D12FeatureCaps caps{0x66u, true, false, true, false, false};
+    apply_adapter_capabilities(info, caps, &reason);
+    EXPECT_TRUE(info.supports_shader_model_6_6);
+    EXPECT_TRUE(info.supports_wave_ops);
+    EXPECT_FALSE(info.supports_int64_shader_ops);
+    EXPECT_FALSE(info.supports_barygrad);
+    EXPECT_NE(reason.find("RootSignature1_1"), std::string::npos);
+    EXPECT_NE(reason.find("Int64ShaderOps"), std::string::npos);
+  }
+
+  // 4. SM 6.6 + RS 1.1 + WaveOps + Int64ShaderOps, WITHOUT AtomicInt64OnGroupSharedSupported -> accepted via global fallback
+  {
+    AdapterInfo info{};
+    std::string reason = "non-empty";
+    RawD3D12FeatureCaps caps{0x66u, true, true, true, true, false};
+    apply_adapter_capabilities(info, caps, &reason);
+    EXPECT_TRUE(info.supports_shader_model_6_6);
+    EXPECT_TRUE(info.supports_wave_ops);
+    EXPECT_TRUE(info.supports_int64_shader_ops);
+    EXPECT_FALSE(info.supports_atomic_int64_group_shared);
+    EXPECT_TRUE(info.supports_barygrad);
+    EXPECT_TRUE(reason.empty());
+    EXPECT_FALSE(should_use_group_shared_int64_atomics(info, ContextOptions{}));
+  }
+
+  // 5. Full capabilities + ContextOptions::disable_group_shared_int64_atomics override
+  {
+    AdapterInfo info{};
+    RawD3D12FeatureCaps caps{0x67u, true, true, true, true, true};
+    apply_adapter_capabilities(info, caps, nullptr);
+    EXPECT_TRUE(info.supports_barygrad);
+    EXPECT_TRUE(info.supports_atomic_int64_group_shared);
+    EXPECT_TRUE(should_use_group_shared_int64_atomics(info, ContextOptions{}));
+
+    ContextOptions forced_no_lds{};
+    forced_no_lds.disable_group_shared_int64_atomics = true;
+    EXPECT_FALSE(should_use_group_shared_int64_atomics(info, forced_no_lds));
+  }
+}
 
 TEST(InputValidationTest, CpuInvalidInputsRejected)
 {
@@ -179,19 +263,35 @@ TEST(D3D12DeviceAndSafetyTest, AdapterEnumAndSelection)
       EXPECT_FALSE(a.driver_version.has_value());
     else
       EXPECT_TRUE(a.driver_version.has_value());
-    if (a.supports_shader_model_6_6 && sm66_adapter == nullptr)
-      sm66_adapter = &a;
+    if (a.supports_barygrad)
+    {
+      EXPECT_TRUE(a.supports_shader_model_6_6);
+      EXPECT_TRUE(a.supports_wave_ops);
+      EXPECT_TRUE(a.supports_int64_shader_ops);
+      if (sm66_adapter == nullptr)
+        sm66_adapter = &a;
+    }
   }
   ASSERT_NE(sm66_adapter, nullptr);
 
-  // ForceWarp must select WARP and report driver_version as std::nullopt
+  // ForceWarp must select WARP, satisfy all required caps, and report driver_version as std::nullopt
   d3d12::ContextOptions warp_opts{};
   warp_opts.preference = d3d12::AdapterPreference::ForceWarp;
   auto warp_ctx = d3d12::Context::create(warp_opts);
   ASSERT_TRUE(warp_ctx.has_value()) << warp_ctx.error().message;
   EXPECT_TRUE(warp_ctx->is_warp());
   EXPECT_TRUE(warp_ctx->adapter_info().is_software);
+  EXPECT_TRUE(warp_ctx->adapter_info().supports_barygrad);
+  EXPECT_TRUE(warp_ctx->adapter_info().supports_wave_ops);
+  EXPECT_TRUE(warp_ctx->adapter_info().supports_int64_shader_ops);
   EXPECT_FALSE(warp_ctx->adapter_info().driver_version.has_value());
+
+  // disable_group_shared_int64_atomics must force global-atomic fallback PSO cleanly
+  d3d12::ContextOptions no_lds_opts{};
+  no_lds_opts.disable_group_shared_int64_atomics = true;
+  auto no_lds_ctx = d3d12::Context::create(no_lds_opts);
+  ASSERT_TRUE(no_lds_ctx.has_value()) << no_lds_ctx.error().message;
+  EXPECT_FALSE(no_lds_ctx->uses_group_shared_int64_atomics());
 
   // Conflict: ForceWarp + Forbid must fail
   d3d12::ContextOptions bad_warp_opts{};

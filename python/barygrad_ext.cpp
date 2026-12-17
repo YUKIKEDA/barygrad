@@ -1549,6 +1549,10 @@ NB_MODULE(_barygrad, m)
         .def_ro("shared_system_memory_bytes", &barygrad::d3d12::AdapterInfo::shared_system_memory_bytes)
         .def_ro("is_software", &barygrad::d3d12::AdapterInfo::is_software)
         .def_ro("supports_shader_model_6_6", &barygrad::d3d12::AdapterInfo::supports_shader_model_6_6)
+        .def_ro("supports_wave_ops", &barygrad::d3d12::AdapterInfo::supports_wave_ops)
+        .def_ro("supports_int64_shader_ops", &barygrad::d3d12::AdapterInfo::supports_int64_shader_ops)
+        .def_ro("supports_atomic_int64_group_shared", &barygrad::d3d12::AdapterInfo::supports_atomic_int64_group_shared)
+        .def_ro("supports_barygrad", &barygrad::d3d12::AdapterInfo::supports_barygrad)
         .def_prop_ro("driver_version", [](const barygrad::d3d12::AdapterInfo &info) -> nb::object
                      {
                          if (!info.driver_version.has_value())
@@ -1557,7 +1561,12 @@ NB_MODULE(_barygrad, m)
                          return nb::make_tuple(v[0], v[1], v[2], v[3]);
                      })
         .def("__repr__", [](const barygrad::d3d12::AdapterInfo &info)
-             { return "AdapterInfo(index=" + std::to_string(info.index) + ", name='" + info.name + "', sm66=" + (info.supports_shader_model_6_6 ? "True" : "False") + ")"; });
+             {
+                 return "AdapterInfo(index=" + std::to_string(info.index) +
+                        ", name='" + info.name +
+                        "', sm66=" + (info.supports_shader_model_6_6 ? "True" : "False") +
+                        ", supported=" + (info.supports_barygrad ? "True" : "False") + ")";
+             });
 
     nb::enum_<barygrad::d3d12::AdapterPreference>(d3d12, "AdapterPreference")
         .value("HighPerformance", barygrad::d3d12::AdapterPreference::HighPerformance)
@@ -1576,7 +1585,8 @@ NB_MODULE(_barygrad, m)
         .def_rw("adapter_index", &barygrad::d3d12::ContextOptions::adapter_index)
         .def_rw("adapter_luid", &barygrad::d3d12::ContextOptions::adapter_luid)
         .def_rw("warp_fallback", &barygrad::d3d12::ContextOptions::warp_fallback)
-        .def_rw("max_iterations_per_submit", &barygrad::d3d12::ContextOptions::max_iterations_per_submit);
+        .def_rw("max_iterations_per_submit", &barygrad::d3d12::ContextOptions::max_iterations_per_submit)
+        .def_rw("disable_group_shared_int64_atomics", &barygrad::d3d12::ContextOptions::disable_group_shared_int64_atomics);
 
     d3d12.def("enumerate_adapters", []()
               { return unwrap_result(barygrad::d3d12::enumerate_adapters()); });
@@ -1600,6 +1610,7 @@ NB_MODULE(_barygrad, m)
         .def("valid", &barygrad::d3d12::Context::valid)
         .def_prop_ro("adapter_info", &barygrad::d3d12::Context::adapter_info, nb::rv_policy::reference_internal)
         .def_prop_ro("is_warp", &barygrad::d3d12::Context::is_warp)
+        .def_prop_ro("uses_group_shared_int64_atomics", &barygrad::d3d12::Context::uses_group_shared_int64_atomics)
         .def("begin_batch", [](barygrad::d3d12::Context &self)
              {
                  nb::gil_scoped_release release;

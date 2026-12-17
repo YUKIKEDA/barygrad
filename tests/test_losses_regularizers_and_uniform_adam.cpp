@@ -561,6 +561,58 @@ TEST(NormalRegularizerTest, TriNormalsDegenerateMaskFiniteDiffAndD3D12Parity)
     ASSERT_TRUE(cpu::tri_normals_backward(MeshView{def_pos, indices}, w_n, cpu_gn).has_value());
     for (std::size_t i = 0; i < 15; ++i)
       EXPECT_NEAR(gpu_gn[i], cpu_gn[i], 1e-5f);
+
+    // Also verify global-atomic fallback PSO (AtomicInt64OnGroupSharedSupported == FALSE path)
+    // across both the small mesh and a multi-threadgroup (>512 triangles) shared-vertex grid.
+    d3d12::ContextOptions fb_opts{};
+    fb_opts.disable_group_shared_int64_atomics = true;
+    auto fb_ctx_res = d3d12::Context::create(fb_opts);
+    ASSERT_TRUE(fb_ctx_res.has_value()) << fb_ctx_res.error().message;
+    EXPECT_FALSE(fb_ctx_res->uses_group_shared_int64_atomics());
+
+    std::vector<float> fb_gn(15, 0.0f);
+    ASSERT_TRUE(d3d12::tri_normals_backward(*fb_ctx_res, MeshView{def_pos, indices}, w_n, fb_gn).has_value());
+    for (std::size_t i = 0; i < 15; ++i)
+      EXPECT_NEAR(fb_gn[i], cpu_gn[i], 1e-5f);
+
+    constexpr int kGrid = 25; // 24 * 24 * 2 = 1,152 triangles (> 2 threadgroups of 512 tris)
+    std::vector<float> g_pos(kGrid * kGrid * 3);
+    std::vector<uint32_t> g_idx;
+    g_idx.reserve((kGrid - 1) * (kGrid - 1) * 6);
+    for (int y = 0; y < kGrid; ++y)
+    {
+      for (int x = 0; x < kGrid; ++x)
+      {
+        const std::size_t v = static_cast<std::size_t>(y * kGrid + x);
+        g_pos[3 * v + 0] = 0.05f * static_cast<float>(x);
+        g_pos[3 * v + 1] = 0.05f * static_cast<float>(y);
+        g_pos[3 * v + 2] = 0.02f * std::sin(0.3f * static_cast<float>(x) + 0.2f * static_cast<float>(y));
+      }
+    }
+    for (int y = 0; y < kGrid - 1; ++y)
+    {
+      for (int x = 0; x < kGrid - 1; ++x)
+      {
+        const uint32_t i0 = static_cast<uint32_t>(y * kGrid + x);
+        const uint32_t i1 = i0 + 1u;
+        const uint32_t i2 = i0 + static_cast<uint32_t>(kGrid);
+        const uint32_t i3 = i2 + 1u;
+        g_idx.insert(g_idx.end(), {i0, i1, i3, i0, i3, i2});
+      }
+    }
+    std::vector<float> g_wn(g_idx.size());
+    for (std::size_t i = 0; i < g_wn.size(); ++i)
+      g_wn[i] = 0.1f * std::cos(0.17f * static_cast<float>(i));
+
+    std::vector<float> cpu_big(g_pos.size(), 0.0f), lds_big(g_pos.size(), 0.0f), fb_big(g_pos.size(), 0.0f);
+    ASSERT_TRUE(cpu::tri_normals_backward(MeshView{g_pos, g_idx}, g_wn, cpu_big).has_value());
+    ASSERT_TRUE(d3d12::tri_normals_backward(ctx, MeshView{g_pos, g_idx}, g_wn, lds_big).has_value());
+    ASSERT_TRUE(d3d12::tri_normals_backward(*fb_ctx_res, MeshView{g_pos, g_idx}, g_wn, fb_big).has_value());
+    for (std::size_t i = 0; i < g_pos.size(); ++i)
+    {
+      EXPECT_NEAR(fb_big[i], cpu_big[i], 1e-4f);
+      EXPECT_NEAR(fb_big[i], lds_big[i], 1e-5f);
+    }
   }
 
   auto greg_res = d3d12::GpuNormalRegularizer::create(ctx, init_mesh, 1e-12f);
