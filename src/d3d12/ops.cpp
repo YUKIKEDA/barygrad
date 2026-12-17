@@ -43,7 +43,7 @@ struct alignas(16) RasterDepthCb
   float sample_offset_x;
   float sample_offset_y;
   float m11;
-  uint32_t sub_pass;
+  uint32_t max_large_tiles;
   float pad[2];
 };
 static_assert(sizeof(RasterDepthCb) == 208);
@@ -168,7 +168,7 @@ struct alignas(16) TextureBwdCb
   uint32_t num_channels;
   uint32_t filter_mode;
   uint32_t boundary_mode;
-  uint32_t pad;
+  uint32_t write_tex;
 };
 
 struct alignas(16) LossMseCb
@@ -278,12 +278,15 @@ static_assert(sizeof(ExtractSilCb) == 16);
   const uint32_t z_init_enc = encode_depth_u32_host(effective_z_init(opts), opts.depth_compare);
   const bool use_proj = (num_triangles >= 64 && num_vertices > 0);
   const uint32_t depth_rflags = rflags | (use_proj ? kRasterFlagUseProjVerts : 0u);
+  constexpr uint32_t kMaxLargeTiles = 65535u;
+  if (!impl->ensure_large_tile_scratch(kMaxLargeTiles))
+    return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate scratch large_tile buffers"});
 
   GpuBuffer *d_proj = nullptr;
   std::vector<GpuBuffer *> proj_cbs;
   if (use_proj)
   {
-    const UINT64 proj_bytes = static_cast<UINT64>(num_vertices) * (opts.clip_near_plane ? 32ULL : 16ULL);
+    const UINT64 proj_bytes = static_cast<UINT64>(num_vertices) * 16ULL;
     d_proj = impl->ensure_proj_scratch(proj_bytes);
     if (d_proj == nullptr)
       return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate scratch proj_verts buffer"});
@@ -291,9 +294,6 @@ static_assert(sizeof(ExtractSilCb) == 16);
   }
 
   std::vector<GpuBuffer *> depth_cbs(mvps.size(), nullptr);
-  std::vector<GpuBuffer *> depth_cbs_p1;
-  if (opts.clip_near_plane)
-    depth_cbs_p1.assign(mvps.size(), nullptr);
 
   for (std::size_t cam = 0; cam < mvps.size(); ++cam)
   {
@@ -339,14 +339,9 @@ static_assert(sizeof(ExtractSilCb) == 16);
     depth_cb.sample_offset_x = opts.sample_offset_x;
     depth_cb.sample_offset_y = opts.sample_offset_y;
     depth_cb.m11 = mvps[cam][11];
-    depth_cb.sub_pass = 0u;
+    depth_cb.max_large_tiles = use_proj ? kMaxLargeTiles : 0u;
     depth_cbs[cam] = impl->scratch.acquire_cbv(dev, &depth_cb, sizeof(depth_cb));
-    if (opts.clip_near_plane)
-    {
-      depth_cb.sub_pass = 1u;
-      depth_cbs_p1[cam] = impl->scratch.acquire_cbv(dev, &depth_cb, sizeof(depth_cb));
-    }
-    if (!depth_cbs[cam] || (opts.clip_near_plane && !depth_cbs_p1[cam]))
+    if (!depth_cbs[cam])
       return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate D3D12 Pass 1 CBV"});
   }
 
@@ -369,25 +364,57 @@ static_assert(sizeof(ExtractSilCb) == 16);
     if (use_proj)
     {
       transition_uav(cmd, *d_proj);
+      transition_uav(cmd, impl->large_tile_args);
       cmd->SetPipelineState(impl->pso(ShaderId::ProjectVerticesGeneral));
       cmd->SetComputeRootConstantBufferView(kRootCbv0, proj_cbs[cam]->gpu_va());
       cmd->SetComputeRootShaderResourceView(kRootSrv0, pos_buf.gpu_va());
       cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_proj->gpu_va());
-      cmd->Dispatch(dispatch_groups_1d(num_vertices), 1, 1);
+      cmd->SetComputeRootUnorderedAccessView(kRootUav1, impl->large_tile_args.gpu_va());
+      {
+        detail::ScopedGpuTs ts(impl, "ProjectVerticesGeneral");
+        cmd->Dispatch(dispatch_groups_1d(num_vertices), 1, 1);
+      }
       transition(cmd, *d_proj, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      uav_barrier(cmd, impl->large_tile_args.resource.Get());
       cmd->SetPipelineState(impl->pso(depth_shader));
     }
 
+    transition_uav(cmd, impl->large_tile_queue);
+    if (!use_proj)
+      transition_uav(cmd, impl->large_tile_args);
     cmd->SetComputeRootConstantBufferView(kRootCbv0, depth_cbs[cam]->gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv0, pos_buf.gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv1, idx_buf.gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv2, use_proj ? d_proj->gpu_va() : pos_buf.gpu_va());
     cmd->SetComputeRootUnorderedAccessView(kRootUav0, depth_id_buf.gpu_va());
-    cmd->Dispatch(dispatch_groups_1d(num_triangles), 1, 1);
-    if (opts.clip_near_plane)
+    cmd->SetComputeRootUnorderedAccessView(kRootUav1, impl->large_tile_queue.gpu_va());
+    cmd->SetComputeRootUnorderedAccessView(kRootUav2, impl->large_tile_args.gpu_va());
     {
-      cmd->SetComputeRootConstantBufferView(kRootCbv0, depth_cbs_p1[cam]->gpu_va());
+      detail::ScopedGpuTs ts(impl, "RasterDepthId");
       cmd->Dispatch(dispatch_groups_1d(num_triangles), 1, 1);
+    }
+    if (use_proj && impl->indirect_dispatch_sig)
+    {
+      transition(cmd, impl->large_tile_queue, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      transition(cmd, impl->large_tile_args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+      cmd->SetPipelineState(impl->pso(ShaderId::RasterizeLargeTri));
+      cmd->SetComputeRootConstantBufferView(kRootCbv0, depth_cbs[cam]->gpu_va());
+      cmd->SetComputeRootShaderResourceView(kRootSrv0, pos_buf.gpu_va());
+      cmd->SetComputeRootShaderResourceView(kRootSrv1, idx_buf.gpu_va());
+      cmd->SetComputeRootShaderResourceView(kRootSrv2, d_proj->gpu_va());
+      cmd->SetComputeRootShaderResourceView(kRootSrv3, impl->large_tile_queue.gpu_va());
+      cmd->SetComputeRootUnorderedAccessView(kRootUav0, depth_id_buf.gpu_va());
+      {
+        detail::ScopedGpuTs ts(impl, "RasterizeLargeTri");
+        cmd->ExecuteIndirect(
+            impl->indirect_dispatch_sig.Get(),
+            1,
+            impl->large_tile_args.resource.Get(),
+            0,
+            nullptr,
+            0);
+      }
+      uav_barrier(cmd, depth_id_buf.resource.Get());
     }
   }
   return {};
@@ -1549,6 +1576,7 @@ Result<void> texture_backward(
   cb_data.num_channels = static_cast<uint32_t>(tex.num_channels);
   cb_data.filter_mode = static_cast<uint32_t>(opts.filter_mode);
   cb_data.boundary_mode = static_cast<uint32_t>(opts.boundary_mode);
+  cb_data.write_tex = write_tex ? 1u : 0u;
   auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
 
   if (!up_tex || !up_uv || !up_geom || !up_gimg ||
@@ -1567,6 +1595,8 @@ Result<void> texture_backward(
     return ok;
   if (auto ok = impl->fill_u32(*d_guv, n_pixels * 2ULL, 0u); !ok)
     return ok;
+  if (auto ok = impl->prepare_grad_accum(write_tex ? tex.data.size() : 1ULL, 0ULL); !ok)
+    return ok;
 
   transition(cmd, *d_tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_uv, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -1574,6 +1604,7 @@ Result<void> texture_backward(
   transition(cmd, *d_gimg, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition_uav(cmd, *d_gtex);
   transition_uav(cmd, *d_guv);
+  transition_uav(cmd, impl->grad_accum_0);
 
   cmd->SetPipelineState(impl->pso(ShaderId::TextureBwd));
   cmd->SetComputeRootConstantBufferView(kRootCbv0, cb->gpu_va());
@@ -1583,13 +1614,28 @@ Result<void> texture_backward(
   cmd->SetComputeRootShaderResourceView(kRootSrv3, d_gimg->gpu_va());
   cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_gtex->gpu_va());
   cmd->SetComputeRootUnorderedAccessView(kRootUav1, d_guv->gpu_va());
+  cmd->SetComputeRootUnorderedAccessView(kRootUav2, impl->grad_accum_0.gpu_va());
   cmd->Dispatch(
       div_ceil(static_cast<UINT>(geom.resolution.width), 8),
       div_ceil(static_cast<UINT>(geom.resolution.height), 8),
       1);
 
   if (write_tex)
+  {
+    impl->grad_accum_dirty = true;
+    if (auto ok = impl->record_resolve_grad_i64(
+            *d_gtex,
+            *d_gtex,
+            static_cast<uint32_t>(tex.data.size()),
+            0u);
+        !ok)
+      return ok;
     copy_to_readback(cmd, *rb_gtex, *d_gtex, tex_bytes);
+  }
+  else
+  {
+    impl->grad_accum_dirty = false;
+  }
   if (write_uv)
     copy_to_readback(cmd, *rb_guv, *d_guv, uv_bytes);
 
@@ -3503,6 +3549,11 @@ Result<void> texture_backward_gpu(
       return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate scratch dL_d_uv_image buffer"});
   }
 
+  const bool write_tex = (dL_d_tex != nullptr);
+  const std::size_t tex_elems = tex_res.num_pixels() * static_cast<std::size_t>(num_channels);
+  if (auto ok = impl->prepare_grad_accum(write_tex ? tex_elems : 1ULL, 0ULL); !ok)
+    return ok;
+
   TextureBwdCb cb_data{};
   cb_data.res_x = static_cast<uint32_t>(img_res.width);
   cb_data.res_y = static_cast<uint32_t>(img_res.height);
@@ -3511,6 +3562,7 @@ Result<void> texture_backward_gpu(
   cb_data.num_channels = static_cast<uint32_t>(num_channels);
   cb_data.filter_mode = static_cast<uint32_t>(opts.filter_mode);
   cb_data.boundary_mode = static_cast<uint32_t>(opts.boundary_mode);
+  cb_data.write_tex = write_tex ? 1u : 0u;
   auto cb = impl->scratch.acquire_cbv(dev, &cb_data, sizeof(cb_data));
   if (!cb)
     return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate texture_backward_gpu CBV"});
@@ -3521,6 +3573,7 @@ Result<void> texture_backward_gpu(
   transition(cmd, **gimg_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition_uav(cmd, *gtex_buf);
   transition_uav(cmd, *guv_buf);
+  transition_uav(cmd, impl->grad_accum_0);
 
   cmd->SetPipelineState(impl->pso(ShaderId::TextureBwd));
   cmd->SetComputeRootConstantBufferView(kRootCbv0, cb->gpu_va());
@@ -3530,10 +3583,24 @@ Result<void> texture_backward_gpu(
   cmd->SetComputeRootShaderResourceView(kRootSrv3, (*gimg_buf)->gpu_va());
   cmd->SetComputeRootUnorderedAccessView(kRootUav0, gtex_buf->gpu_va());
   cmd->SetComputeRootUnorderedAccessView(kRootUav1, guv_buf->gpu_va());
+  cmd->SetComputeRootUnorderedAccessView(kRootUav2, impl->grad_accum_0.gpu_va());
   cmd->Dispatch(div_ceil(static_cast<UINT>(img_res.width), 8), div_ceil(static_cast<UINT>(img_res.height), 8), 1);
 
-  if (dL_d_tex != nullptr)
-    uav_barrier(cmd, gtex_buf->resource.Get());
+  if (write_tex)
+  {
+    impl->grad_accum_dirty = true;
+    if (auto ok = impl->record_resolve_grad_i64(
+            *gtex_buf,
+            *gtex_buf,
+            static_cast<uint32_t>(tex_elems),
+            0u);
+        !ok)
+      return ok;
+  }
+  else
+  {
+    impl->grad_accum_dirty = false;
+  }
   if (dL_d_uv_image != nullptr)
     uav_barrier(cmd, guv_buf->resource.Get());
 

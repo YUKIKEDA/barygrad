@@ -512,16 +512,26 @@ namespace barygrad::cpu
             uint64_t moment_refits = 0;
             std::vector<uint64_t> src_keys;
             std::vector<uint64_t> src_keys_tmp;
+            std::vector<uint32_t> src_keys32;
+            std::vector<uint32_t> src_keys32_tmp;
             std::vector<uint32_t> src_perm;
             std::vector<uint32_t> src_perm_tmp;
             std::vector<uint64_t> qry_keys;
             std::vector<uint64_t> qry_keys_tmp;
+            std::vector<uint32_t> qry_keys32;
+            std::vector<uint32_t> qry_keys32_tmp;
             std::vector<uint32_t> qry_perm;
             std::vector<uint32_t> qry_perm_tmp;
-            std::vector<float> sorted_pos;
+            std::vector<float> sorted_px;
+            std::vector<float> sorted_py;
+            std::vector<float> sorted_pz;
             std::vector<float> sorted_eps;
-            std::vector<float> sorted_rhs;
+            std::vector<float> sorted_fx;
+            std::vector<float> sorted_fy;
+            std::vector<float> sorted_fz;
             std::vector<uint64_t> leaf_keys;
+            std::vector<uint32_t> leaf_keys32;
+            std::vector<int32_t> bfs_order;
             struct Node
             {
                 int32_t left = -1;

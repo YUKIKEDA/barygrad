@@ -1,6 +1,7 @@
 #pragma once
 
 #include "barygrad/types.hpp"
+#include "core/parallel.hpp"
 
 #include <algorithm>
 #include <array>
@@ -339,36 +340,60 @@ struct ProjectedVertices
   std::vector<Vec2> scr;
 };
 
+inline void project_vertices_viewport_into(
+    const MeshView &mesh,
+    const Mat4 &mvp,
+    const Viewport &vp,
+    const RasterizeOptions &opts,
+    ProjectedVertices &out)
+{
+  const std::size_t nv = mesh.num_vertices();
+  out.clip.resize(nv);
+  out.scr.resize(nv);
+  const float m11 = mvp[11];
+
+  const float vp_x = static_cast<float>(vp.x) - opts.sample_offset_x;
+  const float vp_y = static_cast<float>(vp.y) - opts.sample_offset_y;
+  const float half_w = 0.5f * static_cast<float>(vp.width);
+  const float half_h = 0.5f * static_cast<float>(vp.height);
+  const bool y_down = (opts.y_direction == YDirection::Down);
+
+  auto kernel = [&](std::size_t begin, std::size_t end)
+  {
+    const float * __restrict pos_p = mesh.positions.data();
+    Vec4 * __restrict clip_p = out.clip.data();
+    Vec2 * __restrict scr_p = out.scr.data();
+    for (std::size_t vi = begin; vi < end; ++vi)
+    {
+      const Vec4 pos{pos_p[3 * vi + 0], pos_p[3 * vi + 1], pos_p[3 * vi + 2], 1.0f};
+      const Vec4 c = apply_mvp(pos, mvp);
+      clip_p[vi] = c;
+      if (is_valid_clip_w(c[3], opts.clip_w_mode, m11))
+      {
+        const float inv_w = 1.0f / c[3];
+        const float ndc_x = c[0] * inv_w;
+        const float ndc_y = c[1] * inv_w;
+        const float sx = vp_x + (ndc_x + 1.0f) * half_w;
+        const float sy = vp_y + (y_down ? (1.0f - ndc_y) : (ndc_y + 1.0f)) * half_h;
+        scr_p[vi] = Vec2{sx, sy};
+      }
+      else
+      {
+        scr_p[vi] = Vec2{-1e10f, -1e10f};
+      }
+    }
+  };
+  parallel_for(nv, kernel, 4096);
+}
+
 [[nodiscard]] inline ProjectedVertices project_vertices_viewport(
     const MeshView &mesh,
     const Mat4 &mvp,
     const Viewport &vp,
     const RasterizeOptions &opts)
 {
-  const std::size_t nv = mesh.num_vertices();
   ProjectedVertices out;
-  out.clip.resize(nv);
-  out.scr.resize(nv);
-  const float m11 = mvp[11];
-
-  for (std::size_t vi = 0; vi < nv; ++vi)
-  {
-    const Vec4 pos{
-        mesh.positions[3 * vi + 0],
-        mesh.positions[3 * vi + 1],
-        mesh.positions[3 * vi + 2],
-        1.0f};
-    const Vec4 c = apply_mvp(pos, mvp);
-    out.clip[vi] = c;
-    if (is_valid_clip_w(c[3], opts.clip_w_mode, m11))
-    {
-      out.scr[vi] = ndc_to_viewport_screen(Vec2{c[0] / c[3], c[1] / c[3]}, vp, opts);
-    }
-    else
-    {
-      out.scr[vi] = Vec2{-1e10f, -1e10f};
-    }
-  }
+  project_vertices_viewport_into(mesh, mvp, vp, opts, out);
   return out;
 }
 

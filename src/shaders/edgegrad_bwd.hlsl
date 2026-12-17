@@ -23,6 +23,9 @@ StructuredBuffer<float> dL_d_aa : register(t4);
 
 RWStructuredBuffer<uint> dL_d_positions_u32 : register(u0);
 
+groupshared uint gs_tri[9][9];
+groupshared uint gs_tile_has_edge;
+
 struct EdgeGradTri
 {
   uint3 vidx;
@@ -155,15 +158,14 @@ bool w2p_jacobian_transpose_mul(float3 xyz, float3 g_pix, out float3 out_g_world
 
 void scatter_tri_world_grad(EdgeGradTri tri, float3 b, float3 g_world)
 {
-  atomicAddFloat(dL_d_positions_u32, 3u * tri.vidx.x + 0u, b.x * g_world.x);
-  atomicAddFloat(dL_d_positions_u32, 3u * tri.vidx.x + 1u, b.x * g_world.y);
-  atomicAddFloat(dL_d_positions_u32, 3u * tri.vidx.x + 2u, b.x * g_world.z);
-  atomicAddFloat(dL_d_positions_u32, 3u * tri.vidx.y + 0u, b.y * g_world.x);
-  atomicAddFloat(dL_d_positions_u32, 3u * tri.vidx.y + 1u, b.y * g_world.y);
-  atomicAddFloat(dL_d_positions_u32, 3u * tri.vidx.y + 2u, b.y * g_world.z);
-  atomicAddFloat(dL_d_positions_u32, 3u * tri.vidx.z + 0u, b.z * g_world.x);
-  atomicAddFloat(dL_d_positions_u32, 3u * tri.vidx.z + 1u, b.z * g_world.y);
-  atomicAddFloat(dL_d_positions_u32, 3u * tri.vidx.z + 2u, b.z * g_world.z);
+  [loop] for (uint k = 0u; k < 9u; ++k)
+  {
+    uint vi = (k < 3u) ? tri.vidx.x : ((k < 6u) ? tri.vidx.y : tri.vidx.z);
+    float bw = (k < 3u) ? b.x : ((k < 6u) ? b.y : b.z);
+    uint comp = k % 3u;
+    float gw = (comp == 0u) ? g_world.x : ((comp == 1u) ? g_world.y : g_world.z);
+    atomicAddFloat(dL_d_positions_u32, 3u * vi + comp, bw * gw);
+  }
 }
 
 void scatter_overhang_grad(EdgeGradTri tri, float2 pix_center, float3 g_pix)
@@ -216,10 +218,8 @@ void scatter_intersection_grad(
     scatter_tri_world_grad(tri1, b1, gw1);
 }
 
-void eval_edge(uint idx0, uint idx1, float2 pix0, float2 pix1, int axis)
+void eval_edge(uint itri0, uint itri1, uint idx0, uint idx1, float2 pix0, float2 pix1, int axis)
 {
-  uint itri0 = geometry_buffer[idx0].tri_id;
-  uint itri1 = geometry_buffer[idx1].tri_id;
   if (itri0 == itri1)
     return;
 
@@ -263,17 +263,55 @@ void eval_edge(uint idx0, uint idx1, float2 pix0, float2 pix1, int axis)
 }
 
 [numthreads(8, 8, 1)]
-void main(uint3 dtid : SV_DispatchThreadID)
+void main(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
 {
+  uint flat_tid = gtid.y * 8u + gtid.x;
+  if (flat_tid == 0u)
+    gs_tile_has_edge = 0u;
+  uint base_vx = gid.x * 8u;
+  uint base_vy = gid.y * 8u;
+  for (uint i = flat_tid; i < 81u; i += 64u)
+  {
+    uint sx = i % 9u;
+    uint sy = i / 9u;
+    uint vx = base_vx + sx;
+    uint vy = base_vy + sy;
+    uint tid_val = 0u;
+    if (vx < viewport.z && vy < viewport.w)
+      tid_val = geometry_buffer[(viewport.y + vy) * resolution.x + (viewport.x + vx)].tri_id;
+    gs_tri[sy][sx] = tid_val;
+  }
+  GroupMemoryBarrierWithGroupSync();
+
   uint lx = dtid.x, ly = dtid.y;
-  if (lx >= viewport.z || ly >= viewport.w)
+  bool in_bounds = (lx < viewport.z && ly < viewport.w);
+  uint tri0 = gs_tri[gtid.y][gtid.x];
+  uint tri_r = (in_bounds && (lx + 1u < viewport.z)) ? gs_tri[gtid.y][gtid.x + 1u] : tri0;
+  uint tri_d = (in_bounds && (ly + 1u < viewport.w)) ? gs_tri[gtid.y + 1u][gtid.x] : tri0;
+  bool diff_h = in_bounds && (tri0 != tri_r);
+  bool diff_v = in_bounds && (tri0 != tri_d);
+  bool has_diff = diff_h || diff_v;
+  if (WaveActiveAnyTrue(has_diff) && WaveIsFirstLane())
+    gs_tile_has_edge = 1u;
+  GroupMemoryBarrierWithGroupSync();
+
+  if (gs_tile_has_edge == 0u || !has_diff)
     return;
+
   uint px = viewport.x + lx;
   uint py = viewport.y + ly;
   uint idx0 = py * resolution.x + px;
   float2 p0 = float2((float)lx + sample_offset_x, (float)ly + sample_offset_y);
-  if (lx + 1u < viewport.z)
-    eval_edge(idx0, idx0 + 1u, p0, float2((float)(lx + 1u) + sample_offset_x, (float)ly + sample_offset_y), 0);
-  if (ly + 1u < viewport.w)
-    eval_edge(idx0, idx0 + resolution.x, p0, float2((float)lx + sample_offset_x, (float)(ly + 1u) + sample_offset_y), 1);
+  [loop] for (int axis = 0; axis < 2; ++axis)
+  {
+    bool do_axis = (axis == 0) ? diff_h : diff_v;
+    if (!do_axis)
+      continue;
+    uint itri1 = (axis == 0) ? tri_r : tri_d;
+    uint idx1 = (axis == 0) ? (idx0 + 1u) : (idx0 + resolution.x);
+    float2 p1 = (axis == 0)
+        ? float2((float)(lx + 1u) + sample_offset_x, (float)ly + sample_offset_y)
+        : float2((float)lx + sample_offset_x, (float)(ly + 1u) + sample_offset_y);
+    eval_edge(tri0, itri1, idx0, idx1, p0, p1, axis);
+  }
 }

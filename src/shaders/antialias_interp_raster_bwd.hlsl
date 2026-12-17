@@ -26,6 +26,9 @@ RWStructuredBuffer<uint> dL_d_positions_u32 : register(u0);
 RWStructuredBuffer<int64_t> pos_accum_i64 : register(u1);
 
 groupshared uint gs_tri[10][10];
+groupshared float gs_th[8][9];
+groupshared float gs_tv[9][8];
+groupshared uint gs_tile_has_edge;
 
 struct EdgeInfo
 {
@@ -75,68 +78,118 @@ EdgeInfo find_silhouette_edge(float px, float py, float qx, float qy, uint tri_p
   best.valid = 0;
   float best_score = 1e30f;
 
-  uint tris[2] = {tri_p, tri_q};
-  [unroll] for (int t = 0; t < 2; ++t)
+  bool p_valid = (tri_p != 0u) && (tri_p <= num_triangles);
+  bool q_valid = (tri_q != 0u) && (tri_q <= num_triangles);
+
+  uint p0 = 0u, p1 = 0u, p2 = 0u;
+  float2 sp0 = float2(0.0f, 0.0f), sp1 = float2(0.0f, 0.0f), sp2 = float2(0.0f, 0.0f);
+  bool p_loaded = false;
+
+  if (p_valid)
   {
-    if (tris[t] == 0 || tris[t] > num_triangles)
-      continue;
-    uint ti = tris[t] - 1;
-    uint v0 = indices[3 * ti + 0], v1 = indices[3 * ti + 1], v2 = indices[3 * ti + 2];
-    if (v0 >= num_vertices || v1 >= num_vertices || v2 >= num_vertices)
-      continue;
-    float2 s0 = proj_verts[v0].scr;
-    float2 s1 = proj_verts[v1].scr;
-    float2 s2 = proj_verts[v2].scr;
-    try_edge_candidate(v0, v1, s0, s1, px, py, qx, qy, best, best_score);
-    try_edge_candidate(v1, v2, s1, s2, px, py, qx, qy, best, best_score);
-    try_edge_candidate(v2, v0, s2, s0, px, py, qx, qy, best, best_score);
+    uint ti = tri_p - 1u;
+    p0 = indices[3u * ti + 0u];
+    p1 = indices[3u * ti + 1u];
+    p2 = indices[3u * ti + 2u];
+    if (p0 < num_vertices && p1 < num_vertices && p2 < num_vertices)
+    {
+      sp0 = proj_verts[p0].scr;
+      sp1 = proj_verts[p1].scr;
+      sp2 = proj_verts[p2].scr;
+      try_edge_candidate(p0, p1, sp0, sp1, px, py, qx, qy, best, best_score);
+      try_edge_candidate(p1, p2, sp1, sp2, px, py, qx, qy, best, best_score);
+      try_edge_candidate(p2, p0, sp2, sp0, px, py, qx, qy, best, best_score);
+      p_loaded = true;
+    }
+  }
+
+  if (q_valid)
+  {
+    uint tj = tri_q - 1u;
+    uint q0 = indices[3u * tj + 0u];
+    uint q1 = indices[3u * tj + 1u];
+    uint q2 = indices[3u * tj + 2u];
+    if (q0 < num_vertices && q1 < num_vertices && q2 < num_vertices)
+    {
+      if (!p_loaded)
+      {
+        float2 sq0 = proj_verts[q0].scr;
+        float2 sq1 = proj_verts[q1].scr;
+        float2 sq2 = proj_verts[q2].scr;
+        try_edge_candidate(q0, q1, sq0, sq1, px, py, qx, qy, best, best_score);
+        try_edge_candidate(q1, q2, sq1, sq2, px, py, qx, qy, best, best_score);
+        try_edge_candidate(q2, q0, sq2, sq0, px, py, qx, qy, best, best_score);
+      }
+      else
+      {
+        float2 sq0 = (q0 == p0) ? sp0 : ((q0 == p1) ? sp1 : ((q0 == p2) ? sp2 : proj_verts[q0].scr));
+        float2 sq1 = (q1 == p0) ? sp0 : ((q1 == p1) ? sp1 : ((q1 == p2) ? sp2 : proj_verts[q1].scr));
+        float2 sq2 = (q2 == p0) ? sp0 : ((q2 == p1) ? sp1 : ((q2 == p2) ? sp2 : proj_verts[q2].scr));
+
+        uint2 pe0 = uint2(min(p0, p1), max(p0, p1));
+        uint2 pe1 = uint2(min(p1, p2), max(p1, p2));
+        uint2 pe2 = uint2(min(p2, p0), max(p2, p0));
+
+        uint2 qe0 = uint2(min(q0, q1), max(q0, q1));
+        uint2 qe1 = uint2(min(q1, q2), max(q1, q2));
+        uint2 qe2 = uint2(min(q2, q0), max(q2, q0));
+
+        bool dup0 = all(qe0 == pe0) || all(qe0 == pe1) || all(qe0 == pe2);
+        bool dup1 = all(qe1 == pe0) || all(qe1 == pe1) || all(qe1 == pe2);
+        bool dup2 = all(qe2 == pe0) || all(qe2 == pe1) || all(qe2 == pe2);
+
+        if (!dup0) try_edge_candidate(q0, q1, sq0, sq1, px, py, qx, qy, best, best_score);
+        if (!dup1) try_edge_candidate(q1, q2, sq1, sq2, px, py, qx, qy, best, best_score);
+        if (!dup2) try_edge_candidate(q2, q0, sq2, sq0, px, py, qx, qy, best, best_score);
+      }
+    }
   }
   return best;
 }
 
-// Processes one canonical silhouette pair (lo, hi):
-// - Updates register-resident image gradient weights (w_self, w_other) for the current pixel
-// - When self_is_lo == true, scatters analytical silhouette position gradients to dL_d_positions_u32
-void process_pair_bwd(
+// Evaluates canonical silhouette pair (lo, hi) once per pair for cooperative tile cache
+// and scatters analytical vertex gradients only for interior tile pairs (do_scatter == true).
+float eval_and_scatter_pair_bwd(
     uint base_lo, uint base_hi,
     uint tri_lo, uint tri_hi,
     float lx, float ly, float hx, float hy,
-    bool self_is_lo,
-    inout float w_self,
-    out float w_other)
+    bool do_scatter)
 {
-  w_other = 0.0f;
   if (tri_lo == tri_hi)
-    return;
+    return -1.0f;
 
   EdgeInfo edge = find_silhouette_edge(lx, ly, hx, hy, tri_lo, tri_hi);
   if (!edge.valid)
-    return;
+    return -1.0f;
 
   float s = edge.f_p - edge.f_q;
   float t = edge.f_p / s;
+  if (!do_scatter)
+    return t;
+
   float alpha_p = max(0.0f, 0.5f - t);
   float alpha_q = max(0.0f, t - 0.5f);
 
-  if (self_is_lo)
+  float dL_d_alpha_p = 0.0f;
+  float dL_d_alpha_q = 0.0f;
+  if (num_channels == 3u)
   {
-    w_self -= alpha_p;
-    w_other = alpha_q;
+    float3 img_lo = float3(in_image[base_lo + 0u], in_image[base_lo + 1u], in_image[base_lo + 2u]);
+    float3 img_hi = float3(in_image[base_hi + 0u], in_image[base_hi + 1u], in_image[base_hi + 2u]);
+    float3 aa_lo = float3(dL_d_aa[base_lo + 0u], dL_d_aa[base_lo + 1u], dL_d_aa[base_lo + 2u]);
+    float3 aa_hi = float3(dL_d_aa[base_hi + 0u], dL_d_aa[base_hi + 1u], dL_d_aa[base_hi + 2u]);
+    float3 diff3 = img_hi - img_lo;
+    dL_d_alpha_p = dot(diff3, aa_lo);
+    dL_d_alpha_q = -dot(diff3, aa_hi);
   }
   else
   {
-    w_self -= alpha_q;
-    w_other = alpha_p;
-    return;
-  }
-
-  float dL_d_alpha_p = 0.0f;
-  float dL_d_alpha_q = 0.0f;
-  for (uint c = 0; c < num_channels; ++c)
-  {
-    float diff = in_image[base_hi + c] - in_image[base_lo + c];
-    dL_d_alpha_p += diff * dL_d_aa[base_lo + c];
-    dL_d_alpha_q += -diff * dL_d_aa[base_hi + c];
+    for (uint c = 0; c < num_channels; ++c)
+    {
+      float diff = in_image[base_hi + c] - in_image[base_lo + c];
+      dL_d_alpha_p += diff * dL_d_aa[base_lo + c];
+      dL_d_alpha_q += -diff * dL_d_aa[base_hi + c];
+    }
   }
 
   float inv_s2 = 1.0f / (s * s);
@@ -152,7 +205,7 @@ void process_pair_bwd(
     dL_d_fq += dL_d_alpha_q * edge.f_p * inv_s2;
   }
   if (abs(dL_d_fp) < 1e-20f && abs(dL_d_fq) < 1e-20f)
-    return;
+    return t;
 
   ProjectedVertex pa = proj_verts[edge.va];
   ProjectedVertex pb = proj_verts[edge.vb];
@@ -174,36 +227,41 @@ void process_pair_bwd(
 
   float half_w = 0.5f * (float)resolution.x;
   float half_h = 0.5f * (float)resolution.y;
-  uint vids[2] = {edge.va, edge.vb};
-  float4 clips[2] = {pa.clip, pb.clip};
-  float inv_ws[2] = {pa.inv_w, pb.inv_w};
-  float dL_dsx[2] = {dL_d_fp * dfp_dax + dL_d_fq * dfq_dax, dL_d_fp * dfp_dbx + dL_d_fq * dfq_dbx};
-  float dL_dsy[2] = {dL_d_fp * dfp_day + dL_d_fq * dfq_day, dL_d_fp * dfp_dby + dL_d_fq * dfq_dby};
+  float dL_dsxa = dL_d_fp * dfp_dax + dL_d_fq * dfq_dax;
+  float dL_dsya = dL_d_fp * dfp_day + dL_d_fq * dfq_day;
+  float dL_dsxb = dL_d_fp * dfp_dbx + dL_d_fq * dfq_dbx;
+  float dL_dsyb = dL_d_fp * dfp_dby + dL_d_fq * dfq_dby;
 
-  [unroll] for (int k = 0; k < 2; ++k)
+  [loop] for (int k = 0; k < 2; ++k)
   {
-    if (clips[k].w <= 0.0f)
+    float4 clip_k = (k == 0) ? pa.clip : pb.clip;
+    if (clip_k.w <= 0.0f)
       continue;
-    uint vi = vids[k];
-    float inv_cw = inv_ws[k];
+    uint vi = (k == 0) ? edge.va : edge.vb;
+    float inv_cw = (k == 0) ? pa.inv_w : pb.inv_w;
     float inv_cw2 = inv_cw * inv_cw;
+    float sxk = (k == 0) ? dL_dsxa : dL_dsxb;
+    float syk = (k == 0) ? dL_dsya : dL_dsyb;
     float4 dL_dclip = float4(
-        dL_dsx[k] * half_w * inv_cw,
-        dL_dsy[k] * half_h * inv_cw,
+        sxk * half_w * inv_cw,
+        syk * half_h * inv_cw,
         0.0f,
-        dL_dsx[k] * half_w * (-clips[k].x * inv_cw2) + dL_dsy[k] * half_h * (-clips[k].y * inv_cw2));
+        sxk * half_w * (-clip_k.x * inv_cw2) + syk * half_h * (-clip_k.y * inv_cw2));
     float3 gm = mul(model_view_proj, dL_dclip).xyz;
     atomicAddGradFixed64_3(pos_accum_i64, dL_d_positions_u32, vi, gm);
   }
+  return t;
 }
 
 [numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
 {
   // Cooperatively populate 10x10 tri_id tile (8x8 interior + 1-pixel halo)
+  uint flat_tid = gtid.y * 8 + gtid.x;
+  if (flat_tid == 0u)
+    gs_tile_has_edge = 0u;
   int base_x = (int)(gid.x * 8) - 1;
   int base_y = (int)(gid.y * 8) - 1;
-  uint flat_tid = gtid.y * 8 + gtid.x;
   for (uint i = flat_tid; i < 100u; i += 64u)
   {
     uint lx = i % 10u;
@@ -218,52 +276,92 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3
   GroupMemoryBarrierWithGroupSync();
 
   uint px = dtid.x, py = dtid.y;
-  if (px >= resolution.x || py >= resolution.y)
+  bool in_bounds = (px < resolution.x && py < resolution.y);
+  uint sx = gtid.x + 1u;
+  uint sy = gtid.y + 1u;
+  uint tri_p = gs_tri[sy][sx];
+  bool has_diff = false;
+  if (in_bounds)
+  {
+    uint tri_r = (px + 1u < resolution.x) ? gs_tri[sy][sx + 1u] : tri_p;
+    uint tri_l = (px > 0u) ? gs_tri[sy][sx - 1u] : tri_p;
+    uint tri_d = (py + 1u < resolution.y) ? gs_tri[sy + 1u][sx] : tri_p;
+    uint tri_u = (py > 0u) ? gs_tri[sy - 1u][sx] : tri_p;
+    has_diff = (tri_p != tri_r) || (tri_p != tri_l) || (tri_p != tri_d) || (tri_p != tri_u);
+  }
+  if (WaveActiveAnyTrue(has_diff) && WaveIsFirstLane())
+    gs_tile_has_edge = 1u;
+  GroupMemoryBarrierWithGroupSync();
+
+  bool tile_has_edge = (gs_tile_has_edge != 0u);
+  if (tile_has_edge)
+  {
+    for (uint p = flat_tid; p < 144u; p += 64u)
+    {
+      bool is_v = (p >= 72u);
+      uint q = is_v ? (p - 72u) : p;
+      uint ly = is_v ? (q / 8u) : (q / 9u);
+      uint lx = is_v ? (q % 8u) : (q % 9u);
+      int gx_lo = base_x + (is_v ? (1 + (int)lx) : (int)lx);
+      int gy_lo = base_y + (is_v ? (int)ly : (1 + (int)ly));
+      bool valid_pair = is_v
+          ? (gx_lo >= 0 && gx_lo < (int)resolution.x && gy_lo >= 0 && (gy_lo + 1) < (int)resolution.y)
+          : (gx_lo >= 0 && (gx_lo + 1) < (int)resolution.x && gy_lo >= 0 && gy_lo < (int)resolution.y);
+      float t_val = -1.0f;
+      if (valid_pair)
+      {
+        uint t_lo = is_v ? gs_tri[ly][lx + 1u] : gs_tri[ly + 1u][lx];
+        uint t_hi = gs_tri[ly + 1u][lx + 1u];
+        if (t_lo != t_hi)
+        {
+          uint idx_lo = (uint)gy_lo * resolution.x + (uint)gx_lo;
+          uint b_lo = idx_lo * num_channels;
+          uint b_hi = (idx_lo + (is_v ? resolution.x : 1u)) * num_channels;
+          float fx = (float)gx_lo;
+          float fy = (float)gy_lo;
+          bool do_scatter = is_v ? (ly >= 1u) : (lx >= 1u);
+          t_val = eval_and_scatter_pair_bwd(
+              b_lo, b_hi, t_lo, t_hi, fx, fy,
+              is_v ? fx : (fx + 1.0f),
+              is_v ? (fy + 1.0f) : fy,
+              do_scatter);
+        }
+      }
+      if (is_v)
+        gs_tv[ly][lx] = t_val;
+      else
+        gs_th[ly][lx] = t_val;
+    }
+    GroupMemoryBarrierWithGroupSync();
+  }
+
+  if (!in_bounds || tri_p == 0u || tri_p > num_triangles)
     return;
 
   uint idx = py * resolution.x + px;
   uint base_p = idx * num_channels;
 
-  uint sx = gtid.x + 1u;
-  uint sy = gtid.y + 1u;
-  uint tri_p = gs_tri[sy][sx];
-  uint tri_r = (px + 1 < resolution.x) ? gs_tri[sy][sx + 1u] : tri_p;
-  uint tri_l = (px > 0) ? gs_tri[sy][sx - 1u] : tri_p;
-  uint tri_d = (py + 1 < resolution.y) ? gs_tri[sy + 1u][sx] : tri_p;
-  uint tri_u = (py > 0) ? gs_tri[sy - 1u][sx] : tri_p;
-
   float w_self = 1.0f;
   float w_r = 0.0f, w_l = 0.0f, w_d = 0.0f, w_u = 0.0f;
+  if (tile_has_edge)
+  {
+    float tr = gs_th[gtid.y][gtid.x + 1u];
+    float tl = gs_th[gtid.y][gtid.x];
+    float td = gs_tv[gtid.y + 1u][gtid.x];
+    float tu = gs_tv[gtid.y][gtid.x];
 
-  uint base_r = (idx + 1) * num_channels;
-  uint base_l = (idx - 1) * num_channels;
+    if (tr >= 0.0f) { w_self -= max(0.0f, 0.5f - tr); w_r = max(0.0f, tr - 0.5f); }
+    if (td >= 0.0f) { w_self -= max(0.0f, 0.5f - td); w_d = max(0.0f, td - 0.5f); }
+    if (tl >= 0.0f) { w_self -= max(0.0f, tl - 0.5f); w_l = max(0.0f, 0.5f - tl); }
+    if (tu >= 0.0f) { w_self -= max(0.0f, tu - 0.5f); w_u = max(0.0f, 0.5f - tu); }
+  }
+
+  uint base_r = (idx + 1u) * num_channels;
+  uint base_l = (idx - 1u) * num_channels;
   uint base_d = (idx + resolution.x) * num_channels;
   uint base_u = (idx - resolution.x) * num_channels;
 
-  if (tri_p != tri_r || tri_p != tri_l || tri_p != tri_d || tri_p != tri_u)
-  {
-    float fpx = (float)px;
-    float fpy = (float)py;
-    if (tri_p != tri_r)
-      process_pair_bwd(base_p, base_r, tri_p, tri_r, fpx, fpy, fpx + 1.0f, fpy, true, w_self, w_r);
-    if (tri_p != tri_d)
-      process_pair_bwd(base_p, base_d, tri_p, tri_d, fpx, fpy, fpx, fpy + 1.0f, true, w_self, w_d);
-    // Background pixels (tri_p == 0) do not need image gradients from L/U neighbors
-    if (tri_p == 0)
-      return;
-    if (tri_p != tri_l)
-      process_pair_bwd(base_l, base_p, tri_l, tri_p, fpx - 1.0f, fpy, fpx, fpy, false, w_self, w_l);
-    if (tri_p != tri_u)
-      process_pair_bwd(base_u, base_p, tri_u, tri_p, fpx, fpy - 1.0f, fpx, fpy, false, w_self, w_u);
-  }
-  else if (tri_p == 0)
-  {
-    return;
-  }
-
   // Directly execute InterpolateBwd + RasterizeBwd using register-resident dL_d_img (g_c)
-  if (tri_p == 0 || tri_p > num_triangles)
-    return;
   GeometryPixel gp = geometry_buffer[idx];
   uint tri = tri_p - 1;
   uint i0 = indices[3 * tri + 0];
@@ -297,32 +395,56 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3
   float dL_du = 0.0f;
   float dL_dv = 0.0f;
 
-  for (uint c = 0; c < num_channels; ++c)
+  if (num_channels == 3u)
   {
-    float g_c = w_self * dL_d_aa[base_p + c];
-    if (w_r != 0.0f)
-      g_c += w_r * dL_d_aa[base_r + c];
-    if (w_l != 0.0f)
-      g_c += w_l * dL_d_aa[base_l + c];
-    if (w_d != 0.0f)
-      g_c += w_d * dL_d_aa[base_d + c];
-    if (w_u != 0.0f)
-      g_c += w_u * dL_d_aa[base_u + c];
+    float3 g3 = w_self * float3(dL_d_aa[base_p + 0u], dL_d_aa[base_p + 1u], dL_d_aa[base_p + 2u]);
+    if (w_r != 0.0f) g3 += w_r * float3(dL_d_aa[base_r + 0u], dL_d_aa[base_r + 1u], dL_d_aa[base_r + 2u]);
+    if (w_l != 0.0f) g3 += w_l * float3(dL_d_aa[base_l + 0u], dL_d_aa[base_l + 1u], dL_d_aa[base_l + 2u]);
+    if (w_d != 0.0f) g3 += w_d * float3(dL_d_aa[base_d + 0u], dL_d_aa[base_d + 1u], dL_d_aa[base_d + 2u]);
+    if (w_u != 0.0f) g3 += w_u * float3(dL_d_aa[base_u + 0u], dL_d_aa[base_u + 1u], dL_d_aa[base_u + 2u]);
 
-    if (g_c == 0.0f)
-      continue;
+    if (any(g3 != 0.0f))
+    {
+      float3 a0 = float3(vtx_attr[base0 + 0u], vtx_attr[base0 + 1u], vtx_attr[base0 + 2u]) * inv_w0;
+      float3 a1 = float3(vtx_attr[base1 + 0u], vtx_attr[base1 + 1u], vtx_attr[base1 + 2u]) * inv_w1;
+      float3 a2 = float3(vtx_attr[base2 + 0u], vtx_attr[base2 + 1u], vtx_attr[base2 + 2u]) * inv_w2;
+      float3 n3 = b0 * a0 + u * a1 + v * a2;
+      float3 val3 = n3 * w_interp;
+      float3 dn3 = g3 * w_interp;
+      dL_d_inv_w = -dot(g3, val3) * w_interp;
+      dL_du = dot(dn3, a1 - a0);
+      dL_dv = dot(dn3, a2 - a0);
+    }
+  }
+  else
+  {
+    for (uint c = 0; c < num_channels; ++c)
+    {
+      float g_c = w_self * dL_d_aa[base_p + c];
+      if (w_r != 0.0f)
+        g_c += w_r * dL_d_aa[base_r + c];
+      if (w_l != 0.0f)
+        g_c += w_l * dL_d_aa[base_l + c];
+      if (w_d != 0.0f)
+        g_c += w_d * dL_d_aa[base_d + c];
+      if (w_u != 0.0f)
+        g_c += w_u * dL_d_aa[base_u + c];
 
-    float A0_iw0 = vtx_attr[base0 + c] * inv_w0;
-    float A1_iw1 = vtx_attr[base1 + c] * inv_w1;
-    float A2_iw2 = vtx_attr[base2 + c] * inv_w2;
+      if (g_c == 0.0f)
+        continue;
 
-    float N_c = b0 * A0_iw0 + u * A1_iw1 + v * A2_iw2;
-    float A_c = N_c * w_interp;
+      float A0_iw0 = vtx_attr[base0 + c] * inv_w0;
+      float A1_iw1 = vtx_attr[base1 + c] * inv_w1;
+      float A2_iw2 = vtx_attr[base2 + c] * inv_w2;
 
-    float dN = g_c * w_interp;
-    dL_d_inv_w += -g_c * A_c * w_interp;
-    dL_du += dN * (A1_iw1 - A0_iw0);
-    dL_dv += dN * (A2_iw2 - A0_iw0);
+      float N_c = b0 * A0_iw0 + u * A1_iw1 + v * A2_iw2;
+      float A_c = N_c * w_interp;
+
+      float dN = g_c * w_interp;
+      dL_d_inv_w += -g_c * A_c * w_interp;
+      dL_du += dN * (A1_iw1 - A0_iw0);
+      dL_dv += dN * (A2_iw2 - A0_iw0);
+    }
   }
 
   dL_du += dL_d_inv_w * (inv_w1 - inv_w0);
@@ -377,49 +499,33 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3
         dL_dsx * half_w * (-cx * inv_cw2) + dL_dsy * half_h * (-cy * inv_cw2));
   }
 
-  // Fast wave-coalesced path + adaptive deferred-emit peel reduction (<=3 stages)
-  // in clip-gradient space so transpose MVP multiply + 64-bit hardware InterlockedAdd emit once per leader.
+  // Unified 3-stage ballot-peel wave reduction in clip-gradient space
+  // (Stage 0 handles uniform-triangle waves in 1 pass without creating a 3-predecessor phi join).
+  uint lane = WaveGetLaneIndex();
   bool do_emit = false;
-  if (WaveActiveAllEqual(tri))
+  bool pending = true;
+  [loop] for (int stage = 0; stage < 3; ++stage)
   {
-    dclip[0] = WaveActiveSum(dclip[0]);
-    dclip[1] = WaveActiveSum(dclip[1]);
-    dclip[2] = WaveActiveSum(dclip[2]);
-    do_emit = WaveIsFirstLane();
-  }
-  else
-  {
-    uint lane = WaveGetLaneIndex();
-    bool do_peel = should_wave_peel(tri);
-
-    do_emit = !do_peel;
-    if (do_peel)
+    uint4 pmask = WaveActiveBallot(pending);
+    if ((pmask.x | pmask.y | pmask.z | pmask.w) == 0u)
+      break;
+    uint leader = ballot_first_bit(pmask);
+    uint target_tri = WaveReadLaneAt(tri, leader);
+    bool match = pending && (tri == target_tri);
+    float3 c0_sum = WaveActiveSum(match ? dclip[0] : float3(0.0f, 0.0f, 0.0f));
+    float3 c1_sum = WaveActiveSum(match ? dclip[1] : float3(0.0f, 0.0f, 0.0f));
+    float3 c2_sum = WaveActiveSum(match ? dclip[2] : float3(0.0f, 0.0f, 0.0f));
+    if (lane == leader)
     {
-      bool pending = true;
-      [loop] for (int stage = 0; stage < 3; ++stage)
-      {
-        uint4 pmask = WaveActiveBallot(pending);
-        if ((pmask.x | pmask.y | pmask.z | pmask.w) == 0u)
-          break;
-        uint leader = ballot_first_bit(pmask);
-        uint target_tri = WaveReadLaneAt(tri, leader);
-        bool match = pending && (tri == target_tri);
-        float3 c0_sum = WaveActiveSum(match ? dclip[0] : float3(0.0f, 0.0f, 0.0f));
-        float3 c1_sum = WaveActiveSum(match ? dclip[1] : float3(0.0f, 0.0f, 0.0f));
-        float3 c2_sum = WaveActiveSum(match ? dclip[2] : float3(0.0f, 0.0f, 0.0f));
-        if (lane == leader)
-        {
-          dclip[0] = c0_sum;
-          dclip[1] = c1_sum;
-          dclip[2] = c2_sum;
-          do_emit = true;
-        }
-        pending = pending && !match;
-      }
-      if (pending)
-        do_emit = true;
+      dclip[0] = c0_sum;
+      dclip[1] = c1_sum;
+      dclip[2] = c2_sum;
+      do_emit = true;
     }
+    pending = pending && !match;
   }
+  if (pending)
+    do_emit = true;
 
   if (do_emit)
   {

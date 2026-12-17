@@ -1,5 +1,6 @@
 #include "barygrad/cpu/ops.hpp"
 #include "core/parallel.hpp"
+#include "core/scratch_internal.hpp"
 #include "core/validation_internal.hpp"
 
 #include <algorithm>
@@ -354,84 +355,32 @@ Result<void> tri_normals_backward(
     return {};
   }
 
-  // Reusable thread-local vertex-window scratch pool: avoids 192 MB single-threaded
-  // zeroing / reduction per call by clearing only each thread's active [v_min, v_max] slice.
-  struct ScratchPool
-  {
-    std::mutex mu;
-    std::vector<std::vector<std::vector<float>>> pool;
-  };
-  static ScratchPool scratch_pool;
-
-  struct PoolLease
-  {
-    ScratchPool *owner = nullptr;
-    std::vector<std::vector<float>> bufs;
-    explicit PoolLease(ScratchPool &p, std::size_t n) : owner(&p)
-    {
-      std::lock_guard<std::mutex> lk(owner->mu);
-      if (!owner->pool.empty())
-      {
-        bufs = std::move(owner->pool.back());
-        owner->pool.pop_back();
-      }
-      if (bufs.size() < n)
-        bufs.resize(n);
-    }
-    ~PoolLease()
-    {
-      if (owner)
-      {
-        std::lock_guard<std::mutex> lk(owner->mu);
-        if (owner->pool.size() < 4)
-          owner->pool.push_back(std::move(bufs));
-      }
-    }
-  };
-
-  PoolLease lease(scratch_pool, n_threads);
-  auto &tl = lease.bufs;
-  std::vector<uint32_t> v_mins(n_threads, 0u);
-  std::vector<uint32_t> v_maxs(n_threads, 0u);
-  std::vector<uint8_t> has_work(n_threads, 0u);
+  static CpuGradScratchPool pos_scratch_pool;
+  CpuGradScratchPool::Lease lease(pos_scratch_pool, n_threads, V, 3);
   std::atomic<bool> bad_idx{false};
 
   parallel_for_indexed(T, [&](std::size_t t_begin, std::size_t t_end, std::size_t tid) {
     if (t_begin >= t_end)
       return;
-    uint32_t vmin = static_cast<uint32_t>(V - 1);
-    uint32_t vmax = 0u;
+    auto &slot = lease.slot(tid);
+    float * __restrict acc = slot.buf.data();
+    uint32_t vmin = slot.vmin;
+    uint32_t vmax = slot.vmax;
+
     for (std::size_t t = t_begin; t < t_end; ++t)
     {
       const uint32_t i0 = mesh.indices[3 * t + 0];
       const uint32_t i1 = mesh.indices[3 * t + 1];
       const uint32_t i2 = mesh.indices[3 * t + 2];
+      if (static_cast<std::size_t>(i0) >= V ||
+          static_cast<std::size_t>(i1) >= V ||
+          static_cast<std::size_t>(i2) >= V)
+      {
+        bad_idx.store(true, std::memory_order_relaxed);
+        continue;
+      }
       vmin = std::min(vmin, std::min(i0, std::min(i1, i2)));
       vmax = std::max(vmax, std::max(i0, std::max(i1, i2)));
-    }
-    if (static_cast<std::size_t>(vmax) >= V)
-    {
-      bad_idx.store(true, std::memory_order_relaxed);
-      return;
-    }
-    if (vmin > vmax)
-      return;
-
-    v_mins[tid] = vmin;
-    v_maxs[tid] = vmax;
-    has_work[tid] = 1u;
-
-    const std::size_t span_floats = static_cast<std::size_t>(vmax - vmin + 1u) * 3ULL;
-    if (tl[tid].size() < span_floats)
-      tl[tid].resize(span_floats);
-    float *acc = tl[tid].data();
-    std::fill_n(acc, span_floats, 0.0f);
-
-    for (std::size_t t = t_begin; t < t_end; ++t)
-    {
-      const uint32_t i0 = mesh.indices[3 * t + 0];
-      const uint32_t i1 = mesh.indices[3 * t + 1];
-      const uint32_t i2 = mesh.indices[3 * t + 2];
       const Vec3 p0 = load_v3(mesh.positions, i0);
       const Vec3 p1 = load_v3(mesh.positions, i1);
       const Vec3 p2 = load_v3(mesh.positions, i2);
@@ -439,40 +388,21 @@ Result<void> tri_normals_backward(
       const Vec3 g0 = cross3(sub3(p1, p2), gn);
       const Vec3 g1 = cross3(sub3(p2, p0), gn);
       const Vec3 g2 = cross3(sub3(p0, p1), gn);
-      const std::size_t o0 = static_cast<std::size_t>(i0 - vmin) * 3ULL;
-      const std::size_t o1 = static_cast<std::size_t>(i1 - vmin) * 3ULL;
-      const std::size_t o2 = static_cast<std::size_t>(i2 - vmin) * 3ULL;
+      const std::size_t o0 = static_cast<std::size_t>(i0) * 3ULL;
+      const std::size_t o1 = static_cast<std::size_t>(i1) * 3ULL;
+      const std::size_t o2 = static_cast<std::size_t>(i2) * 3ULL;
       acc[o0 + 0] += g0[0]; acc[o0 + 1] += g0[1]; acc[o0 + 2] += g0[2];
       acc[o1 + 0] += g1[0]; acc[o1 + 1] += g1[1]; acc[o1 + 2] += g1[2];
       acc[o2 + 0] += g2[0]; acc[o2 + 1] += g2[1]; acc[o2 + 2] += g2[2];
     }
+    slot.vmin = vmin;
+    slot.vmax = vmax;
   });
 
   if (bad_idx.load(std::memory_order_relaxed))
     return std::unexpected(Error{ErrorCode::InvalidArgument, "MeshView contains out-of-range vertex index"});
 
-  parallel_for(V, [&](std::size_t v_begin, std::size_t v_end) {
-    if (v_begin >= v_end)
-      return;
-    const uint32_t c_min = static_cast<uint32_t>(v_begin);
-    const uint32_t c_max = static_cast<uint32_t>(v_end - 1);
-    for (std::size_t tid = 0; tid < n_threads; ++tid)
-    {
-      if (!has_work[tid])
-        continue;
-      const uint32_t t_min = v_mins[tid];
-      const uint32_t t_max = v_maxs[tid];
-      const uint32_t lo = std::max(c_min, t_min);
-      const uint32_t hi = std::min(c_max, t_max);
-      if (lo > hi)
-        continue;
-      const float *src = tl[tid].data() + static_cast<std::size_t>(lo - t_min) * 3ULL;
-      float *dst = dL_d_positions.data() + static_cast<std::size_t>(lo) * 3ULL;
-      const std::size_t count = static_cast<std::size_t>(hi - lo + 1u) * 3ULL;
-      for (std::size_t k = 0; k < count; ++k)
-        dst[k] += src[k];
-    }
-  });
+  lease.accumulate_and_clear(dL_d_positions, 3);
   return {};
 }
 

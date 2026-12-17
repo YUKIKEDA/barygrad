@@ -26,6 +26,7 @@ groupshared float3 gs_rgb[10][10];
 groupshared float gs_th[8][9];
 groupshared float gs_tv[9][8];
 groupshared float gs_loss[64];
+groupshared uint gs_tile_has_edge;
 
 struct EdgeInfo
 {
@@ -157,6 +158,8 @@ void main(
   bool is_rgb = (num_channels == 3u);
 
   // 1. Cooperatively populate 10x10 tri_id (and RGB when num_channels == 3) tile
+  if (gi == 0u)
+    gs_tile_has_edge = 0u;
   int base_x = (int)(gid.x * 8) - 1;
   int base_y = (int)(gid.y * 8) - 1;
   for (uint i = gi; i < 100u; i += 64u)
@@ -183,74 +186,100 @@ void main(
   }
   GroupMemoryBarrierWithGroupSync();
 
-  // 2. Cooperatively evaluate all 72 horizontal & 72 vertical edge pairs once per pair
-  for (uint h = gi; h < 72u; h += 64u)
+  uint px = dtid.x, py = dtid.y;
+  bool in_bounds = (px < resolution.x && py < resolution.y);
+  uint sx = gtid.x + 1u;
+  uint sy = gtid.y + 1u;
+  uint tri_p = gs_tri[sy][sx];
+  bool has_diff = false;
+  if (in_bounds)
   {
-    uint ly = h / 9u; // 0..7
-    uint lx = h % 9u; // 0..8
-    int gx_lo = base_x + (int)lx;
-    int gy = base_y + 1 + (int)ly;
-    float t_val = -1.0f;
-    if (gx_lo >= 0 && (gx_lo + 1) < (int)resolution.x && gy >= 0 && gy < (int)resolution.y)
-    {
-      uint t_lo = gs_tri[ly + 1u][lx];
-      uint t_hi = gs_tri[ly + 1u][lx + 1u];
-      bool color_same = is_rgb && all(gs_rgb[ly + 1u][lx] == gs_rgb[ly + 1u][lx + 1u]);
-      if (t_lo != t_hi && !color_same)
-      {
-        float fy = (float)gy;
-        float fx = (float)gx_lo;
-        t_val = compute_pair_t(t_lo, t_hi, fx, fy, fx + 1.0f, fy);
-      }
-    }
-    gs_th[ly][lx] = t_val;
+    uint tri_r = (px + 1u < resolution.x) ? gs_tri[sy][sx + 1u] : tri_p;
+    uint tri_l = (px > 0u) ? gs_tri[sy][sx - 1u] : tri_p;
+    uint tri_d = (py + 1u < resolution.y) ? gs_tri[sy + 1u][sx] : tri_p;
+    uint tri_u = (py > 0u) ? gs_tri[sy - 1u][sx] : tri_p;
+    has_diff = (tri_p != tri_r) || (tri_p != tri_l) || (tri_p != tri_d) || (tri_p != tri_u);
   }
-
-  for (uint v = gi; v < 72u; v += 64u)
-  {
-    uint ly = v / 8u; // 0..8
-    uint lx = v % 8u; // 0..7
-    int gx = base_x + 1 + (int)lx;
-    int gy_lo = base_y + (int)ly;
-    float t_val = -1.0f;
-    if (gx >= 0 && gx < (int)resolution.x && gy_lo >= 0 && (gy_lo + 1) < (int)resolution.y)
-    {
-      uint t_lo = gs_tri[ly][lx + 1u];
-      uint t_hi = gs_tri[ly + 1u][lx + 1u];
-      bool color_same = is_rgb && all(gs_rgb[ly][lx + 1u] == gs_rgb[ly + 1u][lx + 1u]);
-      if (t_lo != t_hi && !color_same)
-      {
-        float fx = (float)gx;
-        float fy = (float)gy_lo;
-        t_val = compute_pair_t(t_lo, t_hi, fx, fy, fx, fy + 1.0f);
-      }
-    }
-    gs_tv[ly][lx] = t_val;
-  }
+  if (WaveActiveAnyTrue(has_diff) && WaveIsFirstLane())
+    gs_tile_has_edge = 1u;
   GroupMemoryBarrierWithGroupSync();
 
+  bool tile_has_edge = (gs_tile_has_edge != 0u);
+  if (tile_has_edge)
+  {
+    // 2. Cooperatively evaluate all 72 horizontal & 72 vertical edge pairs once per pair
+    for (uint h = gi; h < 72u; h += 64u)
+    {
+      uint ly = h / 9u; // 0..7
+      uint lx = h % 9u; // 0..8
+      int gx_lo = base_x + (int)lx;
+      int gy = base_y + 1 + (int)ly;
+      float t_val = -1.0f;
+      if (gx_lo >= 0 && (gx_lo + 1) < (int)resolution.x && gy >= 0 && gy < (int)resolution.y)
+      {
+        uint t_lo = gs_tri[ly + 1u][lx];
+        uint t_hi = gs_tri[ly + 1u][lx + 1u];
+        bool color_same = is_rgb && all(gs_rgb[ly + 1u][lx] == gs_rgb[ly + 1u][lx + 1u]);
+        if (t_lo != t_hi && !color_same)
+        {
+          float fy = (float)gy;
+          float fx = (float)gx_lo;
+          t_val = compute_pair_t(t_lo, t_hi, fx, fy, fx + 1.0f, fy);
+        }
+      }
+      gs_th[ly][lx] = t_val;
+    }
+
+    for (uint v = gi; v < 72u; v += 64u)
+    {
+      uint ly = v / 8u; // 0..8
+      uint lx = v % 8u; // 0..7
+      int gx = base_x + 1 + (int)lx;
+      int gy_lo = base_y + (int)ly;
+      float t_val = -1.0f;
+      if (gx >= 0 && gx < (int)resolution.x && gy_lo >= 0 && (gy_lo + 1) < (int)resolution.y)
+      {
+        uint t_lo = gs_tri[ly][lx + 1u];
+        uint t_hi = gs_tri[ly + 1u][lx + 1u];
+        bool color_same = is_rgb && all(gs_rgb[ly][lx + 1u] == gs_rgb[ly + 1u][lx + 1u]);
+        if (t_lo != t_hi && !color_same)
+        {
+          float fx = (float)gx;
+          float fy = (float)gy_lo;
+          t_val = compute_pair_t(t_lo, t_hi, fx, fy, fx, fy + 1.0f);
+        }
+      }
+      gs_tv[ly][lx] = t_val;
+    }
+    GroupMemoryBarrierWithGroupSync();
+  }
+
   float local_loss = 0.0f;
-  uint px = dtid.x, py = dtid.y;
-  if (px < resolution.x && py < resolution.y)
+  if (in_bounds)
   {
     uint idx = py * resolution.x + px;
     uint base_p = idx * num_channels;
     float inv_n = 1.0f / (float)(resolution.x * resolution.y);
 
-    float tr = gs_th[gtid.y][gtid.x + 1u];
-    float tl = gs_th[gtid.y][gtid.x];
-    float td = gs_tv[gtid.y + 1u][gtid.x];
-    float tu = gs_tv[gtid.y][gtid.x];
+    float alpha_r = 0.0f;
+    float alpha_l = 0.0f;
+    float alpha_d = 0.0f;
+    float alpha_u = 0.0f;
+    if (tile_has_edge)
+    {
+      float tr = gs_th[gtid.y][gtid.x + 1u];
+      float tl = gs_th[gtid.y][gtid.x];
+      float td = gs_tv[gtid.y + 1u][gtid.x];
+      float tu = gs_tv[gtid.y][gtid.x];
 
-    float alpha_r = (tr >= 0.0f) ? max(0.0f, 0.5f - tr) : 0.0f;
-    float alpha_l = (tl >= 0.0f) ? max(0.0f, tl - 0.5f) : 0.0f;
-    float alpha_d = (td >= 0.0f) ? max(0.0f, 0.5f - td) : 0.0f;
-    float alpha_u = (tu >= 0.0f) ? max(0.0f, tu - 0.5f) : 0.0f;
+      alpha_r = (tr >= 0.0f) ? max(0.0f, 0.5f - tr) : 0.0f;
+      alpha_l = (tl >= 0.0f) ? max(0.0f, tl - 0.5f) : 0.0f;
+      alpha_d = (td >= 0.0f) ? max(0.0f, 0.5f - td) : 0.0f;
+      alpha_u = (tu >= 0.0f) ? max(0.0f, tu - 0.5f) : 0.0f;
+    }
 
     if (is_rgb)
     {
-      uint sx = gtid.x + 1u;
-      uint sy = gtid.y + 1u;
       float3 v_self = gs_rgb[sy][sx];
       float3 aa_c = v_self;
       if (alpha_r > 0.0f) aa_c += alpha_r * (gs_rgb[sy][sx + 1u] - v_self);

@@ -1,12 +1,15 @@
 #include "barygrad/cpu/ops.hpp"
 #include "core/math_internal.hpp"
 #include "core/parallel.hpp"
+#include "core/scratch_internal.hpp"
 #include "core/validation_internal.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
+#include <optional>
 #include <vector>
 
 namespace barygrad::cpu
@@ -334,91 +337,163 @@ Result<void> antialias(
 
   const Resolution res = geom.resolution;
   const int C = image.num_channels;
+  const std::size_t n_elems = res.num_pixels() * static_cast<std::size_t>(C);
   out_aa.resolution = res;
   out_aa.num_channels = C;
-  out_aa.data = image.data;
+  out_aa.data.resize(n_elems);
 
   if (mode == AntialiasMode::EdgeGradPassthrough ||
       mesh.num_vertices() == 0 ||
       mesh.num_triangles() == 0)
+  {
+    std::memcpy(out_aa.data.data(), image.data.data(), n_elems * sizeof(float));
     return {};
+  }
 
   const std::size_t W = static_cast<std::size_t>(res.width);
   const std::size_t Cu = static_cast<std::size_t>(C);
+  const bool single_full_vp =
+      (mvps.size() == 1 && viewports[0].x == 0 && viewports[0].y == 0 &&
+       viewports[0].width == res.width && viewports[0].height == res.height);
+  if (!single_full_vp)
+    std::memcpy(out_aa.data.data(), image.data.data(), n_elems * sizeof(float));
 
+  ProjectedVertices proj;
   for (std::size_t cam = 0; cam < mvps.size(); ++cam)
   {
     const Viewport &vp = viewports[cam];
-    const auto proj = project_vertices_viewport(mesh, mvps[cam], vp, geom.options);
+    project_vertices_viewport_into(mesh, mvps[cam], vp, geom.options, proj);
 
-    auto process_pair_fwd = [&](int px, int py, int nx, int ny, std::size_t idx_p, std::size_t idx_q)
-    {
-      const uint32_t tp = geom.pixels[idx_p].tri_id;
-      const uint32_t tq = geom.pixels[idx_q].tri_id;
-      if (tp == tq)
-        return;
-
-      const auto edge = find_silhouette_edge(
-          static_cast<float>(px), static_cast<float>(py),
-          static_cast<float>(nx), static_cast<float>(ny),
-          tp, tq, mesh.indices, proj.scr);
-      if (!edge.valid)
-        return;
-
-      const float s = edge.f_p - edge.f_q;
-      const float t = edge.f_p / s;
-      const float alpha_p = std::max(0.0f, 0.5f - t);
-      const float alpha_q = std::max(0.0f, t - 0.5f);
-
-      const std::size_t base_p = idx_p * Cu;
-      const std::size_t base_q = idx_q * Cu;
-      for (std::size_t c = 0; c < Cu; ++c)
-      {
-        const float vp_v = image.data[base_p + c];
-        const float vq_v = image.data[base_q + c];
-        out_aa.data[base_p + c] += alpha_p * (vq_v - vp_v);
-        out_aa.data[base_q + c] += alpha_q * (vp_v - vq_v);
-      }
-    };
-
-    // Pass 1: Horizontal pairs within viewport (row-independent, race-free)
+    // 1-pass row-strip scan: each chunk [ly_begin, ly_end) owns writes to out_aa in its rows.
+    // Vertical pairs originating at row (ly_begin - 1) seed row ly_begin without cross-thread writes.
     parallel_for(static_cast<std::size_t>(vp.height), [&](std::size_t ly_begin, std::size_t ly_end)
     {
+      if (ly_begin >= ly_end || vp.width <= 0)
+        return;
+
+      const GeometryPixel * __restrict gp = geom.pixels.data();
+      const float * __restrict src_img = image.data.data();
+      float * __restrict dst_img = out_aa.data.data();
+
+      std::vector<float> v_down_buf(static_cast<std::size_t>(vp.width) * Cu, 0.0f);
+      std::vector<uint8_t> v_down_active(static_cast<std::size_t>(vp.width), 0u);
+
+      if (ly_begin > 0)
+      {
+        const int py = vp.y + static_cast<int>(ly_begin - 1);
+        const std::size_t row = static_cast<std::size_t>(py) * W;
+        for (int lx = 0; lx < vp.width; ++lx)
+        {
+          const int px = vp.x + lx;
+          const std::size_t idx_p = row + static_cast<std::size_t>(px);
+          const std::size_t idx_q = idx_p + W;
+          const uint32_t tp = gp[idx_p].tri_id;
+          const uint32_t tq = gp[idx_q].tri_id;
+          if (tp == tq)
+            continue;
+          const auto edge = find_silhouette_edge(
+              static_cast<float>(px), static_cast<float>(py),
+              static_cast<float>(px), static_cast<float>(py + 1),
+              tp, tq, mesh.indices, proj.scr);
+          if (!edge.valid)
+            continue;
+          const float s = edge.f_p - edge.f_q;
+          const float t = edge.f_p / s;
+          const float alpha_q = std::max(0.0f, t - 0.5f);
+          if (alpha_q <= 0.0f)
+            continue;
+          v_down_active[static_cast<std::size_t>(lx)] = 1u;
+          const std::size_t base_p = idx_p * Cu;
+          const std::size_t base_q = idx_q * Cu;
+          float * __restrict vd = v_down_buf.data() + static_cast<std::size_t>(lx) * Cu;
+          for (std::size_t c = 0; c < Cu; ++c)
+            vd[c] = alpha_q * (src_img[base_p + c] - src_img[base_q + c]);
+        }
+      }
       for (std::size_t ly = ly_begin; ly < ly_end; ++ly)
       {
         const int py = vp.y + static_cast<int>(ly);
         const std::size_t row = static_cast<std::size_t>(py) * W;
-        for (int lx = 0; lx + 1 < vp.width; ++lx)
+        const std::size_t row_elem_start = (row + static_cast<std::size_t>(vp.x)) * Cu;
+        if (single_full_vp)
+          std::memcpy(dst_img + row_elem_start, src_img + row_elem_start, static_cast<std::size_t>(vp.width) * Cu * sizeof(float));
+
+        for (int lx = 0; lx < vp.width; ++lx)
         {
           const int px = vp.x + lx;
           const std::size_t idx_p = row + static_cast<std::size_t>(px);
-          process_pair_fwd(px, py, px + 1, py, idx_p, idx_p + 1);
+          const std::size_t base_p = idx_p * Cu;
+          const uint32_t tp = gp[idx_p].tri_id;
+
+          if (v_down_active[static_cast<std::size_t>(lx)] != 0u)
+          {
+            const float * __restrict vd = v_down_buf.data() + static_cast<std::size_t>(lx) * Cu;
+            for (std::size_t c = 0; c < Cu; ++c)
+              dst_img[base_p + c] += vd[c];
+            v_down_active[static_cast<std::size_t>(lx)] = 0u;
+          }
+
+          if (lx + 1 < vp.width)
+          {
+            const std::size_t idx_r = idx_p + 1;
+            const uint32_t tr = gp[idx_r].tri_id;
+            if (tp != tr)
+            {
+              const auto edge = find_silhouette_edge(
+                  static_cast<float>(px), static_cast<float>(py),
+                  static_cast<float>(px + 1), static_cast<float>(py),
+                  tp, tr, mesh.indices, proj.scr);
+              if (edge.valid)
+              {
+                const float s = edge.f_p - edge.f_q;
+                const float t = edge.f_p / s;
+                const float alpha_p = std::max(0.0f, 0.5f - t);
+                const float alpha_q = std::max(0.0f, t - 0.5f);
+                const std::size_t base_r = idx_r * Cu;
+                for (std::size_t c = 0; c < Cu; ++c)
+                {
+                  const float diff = src_img[base_r + c] - src_img[base_p + c];
+                  dst_img[base_p + c] += alpha_p * diff;
+                  dst_img[base_r + c] -= alpha_q * diff;
+                }
+              }
+            }
+          }
+
+          if (static_cast<int>(ly) + 1 < vp.height)
+          {
+            const std::size_t idx_d = idx_p + W;
+            const uint32_t td = gp[idx_d].tri_id;
+            if (tp != td)
+            {
+              const auto edge = find_silhouette_edge(
+                  static_cast<float>(px), static_cast<float>(py),
+                  static_cast<float>(px), static_cast<float>(py + 1),
+                  tp, td, mesh.indices, proj.scr);
+              if (edge.valid)
+              {
+                const float s = edge.f_p - edge.f_q;
+                const float t = edge.f_p / s;
+                const float alpha_p = std::max(0.0f, 0.5f - t);
+                const float alpha_q = std::max(0.0f, t - 0.5f);
+                const std::size_t base_d = idx_d * Cu;
+                const bool propagate_down = (ly + 1 < ly_end) && (alpha_q > 0.0f);
+                float * __restrict vd = v_down_buf.data() + static_cast<std::size_t>(lx) * Cu;
+                if (propagate_down)
+                  v_down_active[static_cast<std::size_t>(lx)] = 1u;
+                for (std::size_t c = 0; c < Cu; ++c)
+                {
+                  const float diff = src_img[base_d + c] - src_img[base_p + c];
+                  dst_img[base_p + c] += alpha_p * diff;
+                  if (propagate_down)
+                    vd[c] = -alpha_q * diff;
+                }
+              }
+            }
+          }
         }
       }
     }, 16);
-
-    // Pass 2: Vertical pairs within viewport in 2 race-free red-black row stripes
-    for (int parity = 0; parity < 2; ++parity)
-    {
-      const std::size_t n_rows = (vp.height > 1 + parity)
-                                     ? static_cast<std::size_t>((vp.height - 2 - parity) / 2 + 1)
-                                     : 0;
-      parallel_for(n_rows, [&](std::size_t r_begin, std::size_t r_end)
-      {
-        for (std::size_t r = r_begin; r < r_end; ++r)
-        {
-          const int ly = static_cast<int>(r * 2) + parity;
-          const int py = vp.y + ly;
-          const std::size_t row = static_cast<std::size_t>(py) * W;
-          for (int lx = 0; lx < vp.width; ++lx)
-          {
-            const int px = vp.x + lx;
-            const std::size_t idx_p = row + static_cast<std::size_t>(px);
-            process_pair_fwd(px, py, px, py + 1, idx_p, idx_p + W);
-          }
-        }
-      }, 16);
-    }
   }
 
   return {};
@@ -485,9 +560,13 @@ Result<void> antialias_backward(
   if (write_pos && dL_d_positions.size() < nv * 3)
     return std::unexpected(Error{ErrorCode::DimensionMismatch, "dL_d_positions span too small"});
 
-  // Pass-through initialization
-  if (write_img)
-    std::copy(dL_d_aa.begin(), dL_d_aa.begin() + static_cast<std::ptrdiff_t>(n_elems), dL_d_image.begin());
+  const bool single_full_vp =
+      (mvps.size() == 1 && viewports[0].x == 0 && viewports[0].y == 0 &&
+       viewports[0].width == res.width && viewports[0].height == res.height);
+
+  // Pass-through initialization (defer per-row memcpy when single full viewport in AnalyticalBlend)
+  if (write_img && (mode == AntialiasMode::EdgeGradPassthrough || !single_full_vp || nv == 0 || mesh.num_triangles() == 0))
+    std::memcpy(dL_d_image.data(), dL_d_aa.data(), n_elems * sizeof(float));
 
   if (nv == 0 || mesh.num_triangles() == 0 || (!write_img && !write_pos))
     return {};
@@ -500,9 +579,8 @@ Result<void> antialias_backward(
     if (!write_pos)
       return {};
 
-    std::vector<std::vector<float>> tl_pos(n_threads);
-    for (auto &buf : tl_pos)
-      buf.assign(nv * 3, 0.0f);
+    static CpuGradScratchPool edge_pos_pool;
+    CpuGradScratchPool::Lease pos_lease(edge_pos_pool, n_threads, nv, 3);
 
     const float off_x = geom.options.sample_offset_x;
     const float off_y = geom.options.sample_offset_y;
@@ -512,7 +590,7 @@ Result<void> antialias_backward(
       const Viewport &vp = viewports[cam];
       const Mat4 w2p = build_world_to_local_pix(mvps[cam], vp, geom.options);
 
-      auto eval_edge = [&](std::size_t idx0, std::size_t idx1, const Vec2 &pix0, const Vec2 &pix1, int axis, std::size_t tid)
+      auto eval_edge = [&](std::size_t idx0, std::size_t idx1, const Vec2 &pix0, const Vec2 &pix1, int axis, CpuGradScratchPool::ThreadBuffer &slot)
       {
         const uint32_t itri0 = geom.pixels[idx0].tri_id;
         const uint32_t itri1 = geom.pixels[idx1].tri_id;
@@ -536,26 +614,28 @@ Result<void> antialias_backward(
         const std::size_t base0 = idx0 * Cu;
         const std::size_t base1 = idx1 * Cu;
         for (std::size_t c = 0; c < Cu; ++c)
-        {
           dldpa += 0.5f * (dL_d_aa[base0 + c] + dL_d_aa[base1 + c]) * (image.data[base0 + c] - image.data[base1 + c]);
-        }
         if (dldpa == 0.0f || !std::isfinite(dldpa))
           return;
 
-        auto &acc = tl_pos[tid];
+        auto &acc = slot.buf;
         if (pix0_in_tri1 && pix1_in_tri0)
         {
           if (itri0 == 0 || itri1 == 0)
             return;
+          slot.mark_tri(tri0.vidx[0], tri0.vidx[1], tri0.vidx[2]);
+          slot.mark_tri(tri1.vidx[0], tri1.vidx[1], tri1.vidx[2]);
           scatter_intersection_grad(tri0, tri1, pix0, pix1, w2p, axis, dldpa, acc);
         }
         else if (pix1_in_tri0)
         {
+          slot.mark_tri(tri1.vidx[0], tri1.vidx[1], tri1.vidx[2]);
           const Vec3 g_pix = (axis == 0) ? Vec3{dldpa, 0.0f, 0.0f} : Vec3{0.0f, dldpa, 0.0f};
           scatter_overhang_grad(tri1, pix1, w2p, g_pix, acc);
         }
         else
         {
+          slot.mark_tri(tri0.vidx[0], tri0.vidx[1], tri0.vidx[2]);
           const Vec3 g_pix = (axis == 0) ? Vec3{dldpa, 0.0f, 0.0f} : Vec3{0.0f, dldpa, 0.0f};
           scatter_overhang_grad(tri0, pix0, w2p, g_pix, acc);
         }
@@ -563,6 +643,7 @@ Result<void> antialias_backward(
 
       parallel_for_indexed(static_cast<std::size_t>(vp.height), [&](std::size_t ly_begin, std::size_t ly_end, std::size_t tid)
       {
+        auto &slot = pos_lease.slot(tid);
         for (std::size_t ly_u = ly_begin; ly_u < ly_end; ++ly_u)
         {
           const int ly = static_cast<int>(ly_u);
@@ -575,201 +656,250 @@ Result<void> antialias_backward(
             if (lx + 1 < vp.width)
             {
               const Vec2 p1{static_cast<float>(lx + 1) + off_x, static_cast<float>(ly) + off_y};
-              eval_edge(idx0, idx0 + 1, p0, p1, 0, tid);
+              eval_edge(idx0, idx0 + 1, p0, p1, 0, slot);
             }
             if (ly + 1 < vp.height)
             {
               const Vec2 p1{static_cast<float>(lx) + off_x, static_cast<float>(ly + 1) + off_y};
-              eval_edge(idx0, idx0 + W, p0, p1, 1, tid);
+              eval_edge(idx0, idx0 + W, p0, p1, 1, slot);
             }
           }
         }
       }, 16);
     }
 
-    for (std::size_t t = 0; t < n_threads; ++t)
-    {
-      const auto &acc = tl_pos[t];
-      for (std::size_t i = 0; i < nv * 3; ++i)
-        dL_d_positions[i] += acc[i];
-    }
+    pos_lease.accumulate_and_clear(dL_d_positions.first(nv * 3), 3);
     return {};
   }
 
-  // AnalyticalBlend backward
-  std::vector<std::vector<float>> tl_pos(n_threads);
-  if (write_pos)
-  {
-    for (auto &buf : tl_pos)
-      buf.assign(nv * 3, 0.0f);
-  }
+  // AnalyticalBlend backward: 1-pass row-strip scan + CpuGradScratchPool(clip4)
+  static CpuGradScratchPool aa_clip_pool;
+  ProjectedVertices proj;
 
   for (std::size_t cam = 0; cam < mvps.size(); ++cam)
   {
     const Mat4 &mvp = mvps[cam];
     const Viewport &vp = viewports[cam];
-    const auto proj = project_vertices_viewport(mesh, mvp, vp, geom.options);
+    project_vertices_viewport_into(mesh, mvp, vp, geom.options, proj);
     const float half_w = 0.5f * static_cast<float>(vp.width);
     const float half_h = (geom.options.y_direction == YDirection::Down ? -0.5f : 0.5f) * static_cast<float>(vp.height);
 
-    auto process_pair_bwd = [&](int px, int py, int nx, int ny, std::size_t idx_p, std::size_t idx_q, std::size_t tid)
-    {
-      const uint32_t tp = geom.pixels[idx_p].tri_id;
-      const uint32_t tq = geom.pixels[idx_q].tri_id;
-      if (tp == tq)
-        return;
+    std::optional<CpuGradScratchPool::Lease> clip_lease;
+    if (write_pos)
+      clip_lease.emplace(aa_clip_pool, n_threads, nv, 4);
 
-      const float fpx = static_cast<float>(px);
-      const float fpy = static_cast<float>(py);
-      const float fqx = static_cast<float>(nx);
-      const float fqy = static_cast<float>(ny);
-
-      const auto edge = find_silhouette_edge(fpx, fpy, fqx, fqy, tp, tq, mesh.indices, proj.scr);
-      if (!edge.valid)
-        return;
-
-      const float s = edge.f_p - edge.f_q;
-      const float t = edge.f_p / s;
-      const float alpha_p = std::max(0.0f, 0.5f - t);
-      const float alpha_q = std::max(0.0f, t - 0.5f);
-
-      const std::size_t base_p = idx_p * Cu;
-      const std::size_t base_q = idx_q * Cu;
-
-      float dL_d_alpha_p = 0.0f;
-      float dL_d_alpha_q = 0.0f;
-
-      for (std::size_t c = 0; c < Cu; ++c)
-      {
-        const float dLp = dL_d_aa[base_p + c];
-        const float dLq = dL_d_aa[base_q + c];
-        dL_d_image[base_p + c] += -alpha_p * dLp + alpha_q * dLq;
-        dL_d_image[base_q + c] += alpha_p * dLp - alpha_q * dLq;
-
-        const float vp_v = image.data[base_p + c];
-        const float vq_v = image.data[base_q + c];
-        dL_d_alpha_p += (vq_v - vp_v) * dLp;
-        dL_d_alpha_q += (vp_v - vq_v) * dLq;
-      }
-
-      if (!write_pos)
-        return;
-
-      const float inv_s2 = 1.0f / (s * s);
-      float dL_d_fp = 0.0f;
-      float dL_d_fq = 0.0f;
-
-      if (alpha_p > 0.0f)
-      {
-        dL_d_fp += dL_d_alpha_p * edge.f_q * inv_s2;
-        dL_d_fq += -dL_d_alpha_p * edge.f_p * inv_s2;
-      }
-      if (alpha_q > 0.0f)
-      {
-        dL_d_fp += -dL_d_alpha_q * edge.f_q * inv_s2;
-        dL_d_fq += dL_d_alpha_q * edge.f_p * inv_s2;
-      }
-
-      if (std::fabs(dL_d_fp) < 1e-20f && std::fabs(dL_d_fq) < 1e-20f)
-        return;
-
-      const uint32_t va = edge.va;
-      const uint32_t vb = edge.vb;
-      const float ax = proj.scr[va][0], ay = proj.scr[va][1];
-      const float bx = proj.scr[vb][0], by = proj.scr[vb][1];
-      const float ex = bx - ax, ey = by - ay;
-      const float inv_L = 1.0f / edge.edge_len;
-      const float inv_L2 = inv_L * inv_L;
-
-      const float dfp_dax = (fpy - by) * inv_L + edge.f_p * ex * inv_L2;
-      const float dfp_day = (bx - fpx) * inv_L + edge.f_p * ey * inv_L2;
-      const float dfp_dbx = (ay - fpy) * inv_L - edge.f_p * ex * inv_L2;
-      const float dfp_dby = (fpx - ax) * inv_L - edge.f_p * ey * inv_L2;
-
-      const float dfq_dax = (fqy - by) * inv_L + edge.f_q * ex * inv_L2;
-      const float dfq_day = (bx - fqx) * inv_L + edge.f_q * ey * inv_L2;
-      const float dfq_dbx = (ay - fqy) * inv_L - edge.f_q * ex * inv_L2;
-      const float dfq_dby = (fqx - ax) * inv_L - edge.f_q * ey * inv_L2;
-
-      const uint32_t vids[2] = {va, vb};
-      const float dL_dsx[2] = {
-          dL_d_fp * dfp_dax + dL_d_fq * dfq_dax,
-          dL_d_fp * dfp_dbx + dL_d_fq * dfq_dbx};
-      const float dL_dsy[2] = {
-          dL_d_fp * dfp_day + dL_d_fq * dfq_day,
-          dL_d_fp * dfp_dby + dL_d_fq * dfq_dby};
-
-      auto &acc_pos = tl_pos[tid];
-      for (int k = 0; k < 2; ++k)
-      {
-        const uint32_t vi = vids[k];
-        const float cx = proj.clip[vi][0];
-        const float cy = proj.clip[vi][1];
-        const float cw = proj.clip[vi][3];
-        if (std::fabs(cw) <= 1e-12f)
-          continue;
-        const float inv_cw = 1.0f / cw;
-        const float inv_cw2 = inv_cw * inv_cw;
-
-        const Vec4 dL_dclip{
-            dL_dsx[k] * half_w * inv_cw,
-            dL_dsy[k] * half_h * inv_cw,
-            0.0f,
-            dL_dsx[k] * half_w * (-cx * inv_cw2) + dL_dsy[k] * half_h * (-cy * inv_cw2)};
-        const Vec3 gm = apply_mvp_transpose_3(dL_dclip, mvp);
-        acc_pos[3 * vi + 0] += gm[0];
-        acc_pos[3 * vi + 1] += gm[1];
-        acc_pos[3 * vi + 2] += gm[2];
-      }
-    };
-
-    // Pass 1: Horizontal pairs (row-parallel)
     parallel_for_indexed(static_cast<std::size_t>(vp.height), [&](std::size_t ly_begin, std::size_t ly_end, std::size_t tid)
     {
-      for (std::size_t ly = ly_begin; ly < ly_end; ++ly)
-      {
-        const int py = vp.y + static_cast<int>(ly);
-        const std::size_t row = static_cast<std::size_t>(py) * W;
-        for (int lx = 0; lx + 1 < vp.width; ++lx)
-        {
-          const int px = vp.x + lx;
-          const std::size_t idx_p = row + static_cast<std::size_t>(px);
-          process_pair_bwd(px, py, px + 1, py, idx_p, idx_p + 1, tid);
-        }
-      }
-    }, 16);
+      if (ly_begin >= ly_end || vp.width <= 0)
+        return;
 
-    // Pass 2: Vertical pairs (red-black row-parallel)
-    for (int parity = 0; parity < 2; ++parity)
-    {
-      const std::size_t n_rows = (vp.height > 1 + parity)
-                                     ? static_cast<std::size_t>((vp.height - 2 - parity) / 2 + 1)
-                                     : 0;
-      parallel_for_indexed(n_rows, [&](std::size_t r_begin, std::size_t r_end, std::size_t tid)
+      const GeometryPixel * __restrict gp = geom.pixels.data();
+      const float * __restrict img_ptr = image.data.data();
+      const float * __restrict d_aa_ptr = dL_d_aa.data();
+      float * __restrict d_img_ptr = write_img ? dL_d_image.data() : nullptr;
+      auto *clip_slot = clip_lease ? &clip_lease->slot(tid) : nullptr;
+      float * __restrict acc_clip = clip_slot ? clip_slot->buf.data() : nullptr;
+
+      std::vector<float> v_down_buf;
+      std::vector<uint8_t> v_down_active;
+      if (write_img)
       {
-        for (std::size_t r = r_begin; r < r_end; ++r)
+        v_down_buf.assign(static_cast<std::size_t>(vp.width) * Cu, 0.0f);
+        v_down_active.assign(static_cast<std::size_t>(vp.width), 0u);
+        if (ly_begin > 0)
         {
-          const int ly = static_cast<int>(r * 2) + parity;
-          const int py = vp.y + ly;
+          const int py = vp.y + static_cast<int>(ly_begin - 1);
           const std::size_t row = static_cast<std::size_t>(py) * W;
           for (int lx = 0; lx < vp.width; ++lx)
           {
             const int px = vp.x + lx;
             const std::size_t idx_p = row + static_cast<std::size_t>(px);
-            process_pair_bwd(px, py, px, py + 1, idx_p, idx_p + W, tid);
+            const std::size_t idx_q = idx_p + W;
+            const uint32_t tp = gp[idx_p].tri_id;
+            const uint32_t tq = gp[idx_q].tri_id;
+            if (tp == tq)
+              continue;
+            const auto edge = find_silhouette_edge(
+                static_cast<float>(px), static_cast<float>(py),
+                static_cast<float>(px), static_cast<float>(py + 1),
+                tp, tq, mesh.indices, proj.scr);
+            if (!edge.valid)
+              continue;
+            const float s = edge.f_p - edge.f_q;
+            const float t = edge.f_p / s;
+            const float alpha_p = std::max(0.0f, 0.5f - t);
+            const float alpha_q = std::max(0.0f, t - 0.5f);
+            if (alpha_p == 0.0f && alpha_q == 0.0f)
+              continue;
+            v_down_active[static_cast<std::size_t>(lx)] = 1u;
+            const std::size_t base_p = idx_p * Cu;
+            const std::size_t base_q = idx_q * Cu;
+            float * __restrict vd = v_down_buf.data() + static_cast<std::size_t>(lx) * Cu;
+            for (std::size_t c = 0; c < Cu; ++c)
+              vd[c] = alpha_p * d_aa_ptr[base_p + c] - alpha_q * d_aa_ptr[base_q + c];
           }
         }
-      }, 16);
-    }
-  }
+      }
 
-  if (write_pos)
-  {
-    for (std::size_t t = 0; t < n_threads; ++t)
+      auto eval_pair = [&](int px, int py, int nx, int ny, std::size_t idx_p, std::size_t idx_q,
+                           bool write_p_img, bool write_q_img, float *q_buf_out, uint8_t *q_active_out)
+      {
+        const uint32_t tp = gp[idx_p].tri_id;
+        const uint32_t tq = gp[idx_q].tri_id;
+        if (tp == tq)
+          return;
+
+        const float fpx = static_cast<float>(px);
+        const float fpy = static_cast<float>(py);
+        const float fqx = static_cast<float>(nx);
+        const float fqy = static_cast<float>(ny);
+        const auto edge = find_silhouette_edge(fpx, fpy, fqx, fqy, tp, tq, mesh.indices, proj.scr);
+        if (!edge.valid)
+          return;
+
+        const float s = edge.f_p - edge.f_q;
+        const float t = edge.f_p / s;
+        const float alpha_p = std::max(0.0f, 0.5f - t);
+        const float alpha_q = std::max(0.0f, t - 0.5f);
+
+        const std::size_t base_p = idx_p * Cu;
+        const std::size_t base_q = idx_q * Cu;
+        float dL_d_alpha_p = 0.0f;
+        float dL_d_alpha_q = 0.0f;
+
+        for (std::size_t c = 0; c < Cu; ++c)
+        {
+          const float dLp = d_aa_ptr[base_p + c];
+          const float dLq = d_aa_ptr[base_q + c];
+          if (write_p_img)
+            d_img_ptr[base_p + c] += -alpha_p * dLp + alpha_q * dLq;
+          if (write_q_img)
+            d_img_ptr[base_q + c] += alpha_p * dLp - alpha_q * dLq;
+          if (q_buf_out != nullptr)
+            q_buf_out[c] = alpha_p * dLp - alpha_q * dLq;
+
+          if (write_pos)
+          {
+            const float diff_qp = img_ptr[base_q + c] - img_ptr[base_p + c];
+            dL_d_alpha_p += diff_qp * dLp;
+            dL_d_alpha_q -= diff_qp * dLq;
+          }
+        }
+        if (q_active_out != nullptr)
+          *q_active_out = 1u;
+
+        if (!write_pos)
+          return;
+
+        const float inv_s2 = 1.0f / (s * s);
+        float dL_d_fp = 0.0f;
+        float dL_d_fq = 0.0f;
+        if (alpha_p > 0.0f)
+        {
+          dL_d_fp += dL_d_alpha_p * edge.f_q * inv_s2;
+          dL_d_fq += -dL_d_alpha_p * edge.f_p * inv_s2;
+        }
+        if (alpha_q > 0.0f)
+        {
+          dL_d_fp += -dL_d_alpha_q * edge.f_q * inv_s2;
+          dL_d_fq += dL_d_alpha_q * edge.f_p * inv_s2;
+        }
+        if (std::fabs(dL_d_fp) < 1e-20f && std::fabs(dL_d_fq) < 1e-20f)
+          return;
+
+        const uint32_t va = edge.va;
+        const uint32_t vb = edge.vb;
+        const float ax = proj.scr[va][0], ay = proj.scr[va][1];
+        const float bx = proj.scr[vb][0], by = proj.scr[vb][1];
+        const float ex = bx - ax, ey = by - ay;
+        const float inv_L = 1.0f / edge.edge_len;
+        const float inv_L2 = inv_L * inv_L;
+
+        const float dfp_dax = (fpy - by) * inv_L + edge.f_p * ex * inv_L2;
+        const float dfp_day = (bx - fpx) * inv_L + edge.f_p * ey * inv_L2;
+        const float dfp_dbx = (ay - fpy) * inv_L - edge.f_p * ex * inv_L2;
+        const float dfp_dby = (fpx - ax) * inv_L - edge.f_p * ey * inv_L2;
+        const float dfq_dax = (fqy - by) * inv_L + edge.f_q * ex * inv_L2;
+        const float dfq_day = (bx - fqx) * inv_L + edge.f_q * ey * inv_L2;
+        const float dfq_dbx = (ay - fqy) * inv_L - edge.f_q * ex * inv_L2;
+        const float dfq_dby = (fqx - ax) * inv_L - edge.f_q * ey * inv_L2;
+
+        const uint32_t vids[2] = {va, vb};
+        const float dL_dsx[2] = {
+            dL_d_fp * dfp_dax + dL_d_fq * dfq_dax,
+            dL_d_fp * dfp_dbx + dL_d_fq * dfq_dbx};
+        const float dL_dsy[2] = {
+            dL_d_fp * dfp_day + dL_d_fq * dfq_day,
+            dL_d_fp * dfp_dby + dL_d_fq * dfq_dby};
+
+        clip_slot->mark_index(va);
+        clip_slot->mark_index(vb);
+        for (int k = 0; k < 2; ++k)
+        {
+          const uint32_t vi = vids[k];
+          const float cw = proj.clip[vi][3];
+          if (std::fabs(cw) <= 1e-12f)
+            continue;
+          const float inv_cw = 1.0f / cw;
+          const float inv_cw2 = inv_cw * inv_cw;
+          const std::size_t off = static_cast<std::size_t>(vi) * 4ULL;
+          acc_clip[off + 0] += dL_dsx[k] * half_w * inv_cw;
+          acc_clip[off + 1] += dL_dsy[k] * half_h * inv_cw;
+          acc_clip[off + 3] += dL_dsx[k] * half_w * (-proj.clip[vi][0] * inv_cw2) +
+                               dL_dsy[k] * half_h * (-proj.clip[vi][1] * inv_cw2);
+        }
+      };
+
+      for (std::size_t ly = ly_begin; ly < ly_end; ++ly)
+      {
+        const int py = vp.y + static_cast<int>(ly);
+        const std::size_t row = static_cast<std::size_t>(py) * W;
+        if (write_img && single_full_vp)
+        {
+          const std::size_t row_off = (row + static_cast<std::size_t>(vp.x)) * Cu;
+          std::memcpy(d_img_ptr + row_off, d_aa_ptr + row_off, static_cast<std::size_t>(vp.width) * Cu * sizeof(float));
+        }
+
+        for (int lx = 0; lx < vp.width; ++lx)
+        {
+          const int px = vp.x + lx;
+          const std::size_t idx_p = row + static_cast<std::size_t>(px);
+
+          if (write_img && v_down_active[static_cast<std::size_t>(lx)] != 0u)
+          {
+            const std::size_t base_p = idx_p * Cu;
+            const float * __restrict vd = v_down_buf.data() + static_cast<std::size_t>(lx) * Cu;
+            for (std::size_t c = 0; c < Cu; ++c)
+              d_img_ptr[base_p + c] += vd[c];
+            v_down_active[static_cast<std::size_t>(lx)] = 0u;
+          }
+
+          if (lx + 1 < vp.width)
+            eval_pair(px, py, px + 1, py, idx_p, idx_p + 1, write_img, write_img, nullptr, nullptr);
+
+          if (static_cast<int>(ly) + 1 < vp.height)
+          {
+            const bool store_down = write_img && (ly + 1 < ly_end);
+            float *q_buf = store_down ? (v_down_buf.data() + static_cast<std::size_t>(lx) * Cu) : nullptr;
+            uint8_t *q_act = store_down ? &v_down_active[static_cast<std::size_t>(lx)] : nullptr;
+            eval_pair(px, py, px, py + 1, idx_p, idx_p + W, write_img, false, q_buf, q_act);
+          }
+        }
+      }
+    }, 16);
+
+    if (clip_lease)
     {
-      const auto &acc = tl_pos[t];
-      for (std::size_t i = 0; i < nv * 3; ++i)
-        dL_d_positions[i] += acc[i];
+      float * __restrict out_p = dL_d_positions.data();
+      clip_lease->consume_dirty(nv, 4, [&](std::size_t vi, const float *gc)
+      {
+        if (gc[0] == 0.0f && gc[1] == 0.0f && gc[2] == 0.0f && gc[3] == 0.0f)
+          return;
+        const Vec3 gm = apply_mvp_transpose_3(Vec4{gc[0], gc[1], gc[2], gc[3]}, mvp);
+        out_p[3 * vi + 0] += gm[0];
+        out_p[3 * vi + 1] += gm[1];
+        out_p[3 * vi + 2] += gm[2];
+      });
     }
   }
 

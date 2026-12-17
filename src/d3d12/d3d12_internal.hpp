@@ -60,6 +60,7 @@ enum class ShaderId : std::size_t
   RasterizeDepthIdClip,
   RasterizeDepthIdRay,
   RasterizeDepthIdProj,
+  RasterizeLargeTri,
   RasterizeGeom,
   RasterizeGeomClip,
   RasterizeGeomRay,
@@ -80,6 +81,7 @@ enum class ShaderId : std::size_t
   TextureBwd,
   LossMse,
   VertexUpdate,
+  VertexUpdateFusedI64,
   BufferFillU32,
   ClipWBwd,
   CountForeground,
@@ -98,9 +100,12 @@ enum class ShaderId : std::size_t
   ElasticFilterBrute,
   ElasticBboxReduce,
   ElasticMortonKeys,
+  ElasticMortonKeys32,
   RadixHistogram,
+  RadixHistogram32,
   RadixScan,
   RadixScatter,
+  RadixScatter32,
   ElasticGatherSources,
   ElasticLbvhBuild,
   ElasticLbvhMoments,
@@ -603,13 +608,83 @@ struct Context::Impl
   uint64_t batch_work_units = 0;
 
   detail::ComPtr<ID3D12RootSignature> root_sig;
+  detail::ComPtr<ID3D12CommandSignature> indirect_dispatch_sig;
   std::array<detail::ComPtr<ID3D12PipelineState>, static_cast<std::size_t>(detail::ShaderId::Count)> psos;
   detail::ScratchPool scratch;
   detail::GpuBuffer proj_scratch;
+  detail::GpuBuffer large_tile_args;
+  detail::GpuBuffer large_tile_queue;
   detail::GpuBuffer grad_accum_0;
   detail::GpuBuffer grad_accum_1;
   bool grad_accum_dirty = false;
+  UINT64 grad_accum_dirty_words_0 = 0;
+  UINT64 grad_accum_dirty_words_1 = 0;
   std::shared_ptr<void> elastic_workspace;
+
+  bool profiling_enabled = false;
+  Context::GpuSubmitProfile last_profile;
+  detail::ComPtr<ID3D12QueryHeap> ts_heap;
+  detail::ComPtr<ID3D12Resource> ts_readback;
+  UINT64 ts_freq = 0;
+  std::vector<std::string> ts_labels;
+  static constexpr uint32_t kMaxProfileDispatches = 512;
+
+  [[nodiscard]] Result<void> ensure_profiler_resources()
+  {
+    if (ts_heap && ts_readback)
+      return {};
+    UINT64 freq = 0;
+    HRESULT hr = queue->GetTimestampFrequency(&freq);
+    if (FAILED(hr) || freq == 0)
+      return std::unexpected(detail::make_hr_error("CommandQueue::GetTimestampFrequency failed", FAILED(hr) ? hr : E_FAIL));
+
+    D3D12_QUERY_HEAP_DESC qdesc{};
+    qdesc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    qdesc.Count = 2u + kMaxProfileDispatches * 2u;
+    qdesc.NodeMask = 0;
+    detail::ComPtr<ID3D12QueryHeap> heap;
+    hr = device->CreateQueryHeap(&qdesc, IID_PPV_ARGS(&heap));
+    if (FAILED(hr))
+      return std::unexpected(detail::make_hr_error("CreateQueryHeap failed", hr));
+
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = static_cast<UINT64>(qdesc.Count) * sizeof(uint64_t);
+    rd.Height = 1;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.Format = DXGI_FORMAT_UNKNOWN;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    detail::ComPtr<ID3D12Resource> rb;
+    hr = device->CreateCommittedResource(
+        &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb));
+    if (FAILED(hr))
+      return std::unexpected(detail::make_hr_error("CreateCommittedResource(ts_readback) failed", hr));
+
+    ts_freq = freq;
+    ts_heap = std::move(heap);
+    ts_readback = std::move(rb);
+    return {};
+  }
+
+  [[nodiscard]] uint32_t begin_ts(std::string_view label) noexcept
+  {
+    if (!profiling_enabled || !ts_heap || ts_labels.size() >= kMaxProfileDispatches)
+      return UINT32_MAX;
+    const uint32_t idx = 2u + 2u * static_cast<uint32_t>(ts_labels.size());
+    ts_labels.emplace_back(label);
+    cmd_list->EndQuery(ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, idx);
+    return idx;
+  }
+
+  void end_ts(uint32_t idx) noexcept
+  {
+    if (idx != UINT32_MAX && profiling_enabled && ts_heap)
+      cmd_list->EndQuery(ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, idx + 1u);
+  }
 
   ~Impl()
   {
@@ -629,15 +704,29 @@ struct Context::Impl
     if (FAILED(hr))
       return std::unexpected(detail::make_hr_error("CommandList::Reset failed", hr));
     cmd_list->SetComputeRootSignature(root_sig.Get());
+    ts_labels.clear();
+    if (profiling_enabled && ensure_profiler_resources())
+      cmd_list->EndQuery(ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
     return {};
   }
 
   [[nodiscard]] Result<void> submit_and_wait()
   {
+    const bool do_prof = profiling_enabled && ts_heap && ts_readback && ts_freq > 0;
+    UINT32 total_queries = 0;
+    if (do_prof)
+    {
+      cmd_list->EndQuery(ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+      total_queries = 2u + 2u * static_cast<UINT32>(ts_labels.size());
+      cmd_list->ResolveQueryData(
+          ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, total_queries, ts_readback.Get(), 0);
+    }
+
     HRESULT hr = cmd_list->Close();
     if (FAILED(hr))
       return std::unexpected(detail::make_hr_error("CommandList::Close failed", hr));
 
+    const auto wall_t0 = do_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     ID3D12CommandList *lists[] = {cmd_list.Get()};
     queue->ExecuteCommandLists(1, lists);
 
@@ -702,6 +791,34 @@ struct Context::Impl
     {
       grad_accum_dirty = true;
       return std::unexpected(detail::make_hr_error("D3D12 device removed after execution", removed));
+    }
+
+    if (do_prof)
+    {
+      const auto wall_t1 = std::chrono::steady_clock::now();
+      last_profile.submit_wall_ms =
+          std::chrono::duration<double, std::milli>(wall_t1 - wall_t0).count();
+      last_profile.gpu_total_ms = 0.0;
+      last_profile.dispatches.clear();
+      D3D12_RANGE read_range{0, static_cast<SIZE_T>(total_queries) * sizeof(uint64_t)};
+      void *mapped = nullptr;
+      if (SUCCEEDED(ts_readback->Map(0, &read_range, &mapped)) && mapped != nullptr)
+      {
+        const auto *ts = static_cast<const uint64_t *>(mapped);
+        const double ticks_to_ms = 1000.0 / static_cast<double>(ts_freq);
+        last_profile.gpu_total_ms =
+            (ts[1] >= ts[0]) ? static_cast<double>(ts[1] - ts[0]) * ticks_to_ms : 0.0;
+        last_profile.dispatches.reserve(ts_labels.size());
+        for (std::size_t i = 0; i < ts_labels.size(); ++i)
+        {
+          const uint64_t t0 = ts[2u + 2u * i];
+          const uint64_t t1 = ts[2u + 2u * i + 1u];
+          const double gms = (t1 >= t0) ? static_cast<double>(t1 - t0) * ticks_to_ms : 0.0;
+          last_profile.dispatches.push_back(Context::GpuDispatchTiming{ts_labels[i], gms});
+        }
+        D3D12_RANGE empty_range{0, 0};
+        ts_readback->Unmap(0, &empty_range);
+      }
     }
 
     return {};
@@ -783,7 +900,8 @@ struct Context::Impl
       UINT64 num_u32,
       uint32_t fill_lo,
       uint32_t fill_hi,
-      uint32_t fill_mode)
+      uint32_t fill_mode,
+      bool emit_trailing_barrier = true)
   {
     if (num_u32 == 0)
       return {};
@@ -810,8 +928,19 @@ struct Context::Impl
     cmd_list->SetPipelineState(pso(detail::ShaderId::BufferFillU32));
     cmd_list->SetComputeRootConstantBufferView(detail::kRootCbv0, cbuf->gpu_va());
     cmd_list->SetComputeRootUnorderedAccessView(detail::kRootUav0, dst.gpu_va());
-    cmd_list->Dispatch(detail::dispatch_groups_1d(static_cast<std::size_t>(num_u32)), 1, 1);
-    detail::uav_barrier(cmd_list.Get(), dst.resource.Get());
+    const std::size_t vec4_cnt = static_cast<std::size_t>((num_u32 + 3ULL) / 4ULL);
+    if (profiling_enabled && ts_heap && ts_labels.size() < kMaxProfileDispatches)
+    {
+      const uint32_t ts_idx = begin_ts("BufferFillU32");
+      cmd_list->Dispatch(detail::dispatch_groups_1d(vec4_cnt), 1, 1);
+      end_ts(ts_idx);
+    }
+    else
+    {
+      cmd_list->Dispatch(detail::dispatch_groups_1d(vec4_cnt), 1, 1);
+    }
+    if (emit_trailing_barrier)
+      detail::uav_barrier(cmd_list.Get(), dst.resource.Get());
     return {};
   }
 
@@ -820,17 +949,19 @@ struct Context::Impl
       UINT64 num_u32,
       uint32_t fill_lo,
       uint32_t fill_hi = 0,
-      bool use_64bit_pair = false)
+      bool use_64bit_pair = false,
+      bool emit_trailing_barrier = true)
   {
-    return fill_u32_mode(dst, num_u32, fill_lo, fill_hi, use_64bit_pair ? 1u : 0u);
+    return fill_u32_mode(dst, num_u32, fill_lo, fill_hi, use_64bit_pair ? 1u : 0u, emit_trailing_barrier);
   }
 
   [[nodiscard]] Result<void> fill_geom_bg(
       detail::GpuBuffer &dst,
       UINT64 num_pixels,
-      float bg_depth)
+      float bg_depth,
+      bool emit_trailing_barrier = true)
   {
-    return fill_u32_mode(dst, num_pixels * 4ULL, 0u, std::bit_cast<uint32_t>(bg_depth), 2u);
+    return fill_u32_mode(dst, num_pixels * 4ULL, 0u, std::bit_cast<uint32_t>(bg_depth), 2u, emit_trailing_barrier);
   }
 
   [[nodiscard]] detail::GpuBuffer *ensure_proj_scratch(UINT64 needed_bytes)
@@ -849,12 +980,36 @@ struct Context::Impl
     return &proj_scratch;
   }
 
+  [[nodiscard]] bool ensure_large_tile_scratch(uint32_t max_tiles = 65535u)
+  {
+    if (!large_tile_args.resource)
+    {
+      auto nb = detail::create_default_uav_buffer(device.Get(), 16ULL);
+      if (!nb)
+        return false;
+      large_tile_args = std::move(*nb);
+    }
+    const UINT64 req_queue = static_cast<UINT64>(max_tiles) * sizeof(uint32_t) * 2ULL;
+    if (!large_tile_queue.resource || large_tile_queue.size_bytes < req_queue)
+    {
+      auto nb = detail::create_default_uav_buffer(device.Get(), req_queue);
+      if (!nb)
+        return false;
+      if (large_tile_queue.resource)
+        scratch.retired_buffers.push_back(std::move(large_tile_queue));
+      large_tile_queue = std::move(*nb);
+    }
+    return true;
+  }
+
   [[nodiscard]] Result<void> prepare_grad_accum(UINT64 count0, UINT64 count1)
   {
-    auto ensure_slot = [&](detail::GpuBuffer &buf, UINT64 count) -> Result<void>
+    bool any_cleared = false;
+    auto ensure_slot = [&](detail::GpuBuffer &buf, UINT64 count, UINT64 &dirty_words) -> Result<void>
     {
       const UINT64 needed = (count == 0ULL) ? 16ULL : (count * sizeof(int64_t));
-      bool need_zero = grad_accum_dirty;
+      const UINT64 needed_words = needed / 4ULL;
+      bool need_full_zero = false;
       if (!buf.resource || buf.size_bytes < needed)
       {
         const UINT64 alloc_sz = detail::ScratchPool::grow_size(needed);
@@ -864,24 +1019,31 @@ struct Context::Impl
         if (buf.resource)
           scratch.retired_buffers.push_back(std::move(buf));
         buf = std::move(*nb);
-        need_zero = true;
+        need_full_zero = true;
       }
-      if (need_zero)
+      if (need_full_zero || grad_accum_dirty)
       {
-        if (auto ok = fill_u32(buf, buf.size_bytes / 4ULL, 0u); !ok)
+        const UINT64 clear_words = need_full_zero
+                                       ? (buf.size_bytes / 4ULL)
+                                       : std::max(dirty_words, needed_words);
+        if (auto ok = fill_u32(buf, clear_words, 0u, 0u, false, false); !ok)
           return ok;
+        any_cleared = true;
       }
       else
       {
         detail::transition_uav(cmd_list.Get(), buf);
       }
+      dirty_words = std::max(dirty_words, needed_words);
       return {};
     };
 
-    if (auto ok = ensure_slot(grad_accum_0, count0); !ok)
+    if (auto ok = ensure_slot(grad_accum_0, count0, grad_accum_dirty_words_0); !ok)
       return ok;
-    if (auto ok = ensure_slot(grad_accum_1, count1); !ok)
+    if (auto ok = ensure_slot(grad_accum_1, count1, grad_accum_dirty_words_1); !ok)
       return ok;
+    if (any_cleared)
+      detail::uav_barrier(cmd_list.Get(), nullptr);
     grad_accum_dirty = true;
     return {};
   }
@@ -909,7 +1071,16 @@ struct Context::Impl
     cmd->SetComputeRootUnorderedAccessView(detail::kRootUav1, dst1.gpu_va());
     cmd->SetComputeRootUnorderedAccessView(detail::kRootUav2, grad_accum_0.gpu_va());
     cmd->SetComputeRootUnorderedAccessView(detail::kRootUav3, grad_accum_1.gpu_va());
-    cmd->Dispatch(detail::dispatch_groups_1d(std::max<std::size_t>(count0, count1)), 1, 1);
+    if (profiling_enabled && ts_heap && ts_labels.size() < kMaxProfileDispatches)
+    {
+      const uint32_t ts_idx = begin_ts("ResolveGradI64");
+      cmd->Dispatch(detail::dispatch_groups_1d(std::max<std::size_t>(count0, count1)), 1, 1);
+      end_ts(ts_idx);
+    }
+    else
+    {
+      cmd->Dispatch(detail::dispatch_groups_1d(std::max<std::size_t>(count0, count1)), 1, 1);
+    }
     detail::uav_barrier(cmd, nullptr);
     grad_accum_dirty = false;
     return {};
@@ -1091,7 +1262,8 @@ struct alignas(16) ElasticGatherCb
   float fixed_radius;
   float min_radius;
   uint32_t write_leaf_keys;
-  uint32_t pad[3];
+  uint32_t key_is_32bit;
+  uint32_t pad[2];
 };
 static_assert(sizeof(ElasticGatherCb) == 32);
 
@@ -1329,6 +1501,21 @@ static_assert(sizeof(InterpRastBwdCb) == 192);
     return {};
   return impl->submit_and_wait();
 }
+
+struct ScopedGpuTs
+{
+  Context::Impl *cimpl = nullptr;
+  uint32_t idx = UINT32_MAX;
+  ScopedGpuTs(Context::Impl *c, std::string_view label) noexcept
+      : cimpl(c), idx(c ? c->begin_ts(label) : UINT32_MAX) {}
+  ~ScopedGpuTs() noexcept
+  {
+    if (cimpl && idx != UINT32_MAX)
+      cimpl->end_ts(idx);
+  }
+  ScopedGpuTs(const ScopedGpuTs &) = delete;
+  ScopedGpuTs &operator=(const ScopedGpuTs &) = delete;
+};
 
 inline void accumulate_bitcast_u32(std::span<const uint32_t> src_u32, std::span<float> dst) noexcept
 {
