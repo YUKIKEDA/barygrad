@@ -1146,6 +1146,10 @@ Result<void> rasterize_backward(
   transition(cmd, *d_geom, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_uv, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_dep, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  auto *dummy_i64 = impl->scratch.acquire_default_uav(dev, 16ULL);
+  if (!dummy_i64)
+    return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate scratch i64 dummy buffer"});
+  transition_uav(cmd, *dummy_i64);
   transition_uav(cmd, *d_gpos);
 
   cmd->SetPipelineState(impl->pso(ShaderId::RasterizeBwd));
@@ -1159,6 +1163,7 @@ Result<void> rasterize_backward(
     cmd->SetComputeRootShaderResourceView(kRootSrv3, d_uv->gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv4, d_dep->gpu_va());
     cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_gpos->gpu_va());
+    cmd->SetComputeRootUnorderedAccessView(kRootUav1, dummy_i64->gpu_va());
     cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
     uav_barrier(cmd, d_gpos->resource.Get());
   }
@@ -2005,10 +2010,14 @@ Result<void> antialias_backward(
   if (auto ok = impl->fill_u32(*d_gpos, mesh.positions.size(), 0u); !ok)
     return ok;
 
+  auto *dummy_i64 = impl->scratch.acquire_default_uav(dev, 16ULL);
+  if (!dummy_i64)
+    return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate scratch i64 dummy buffer"});
   transition(cmd, *d_pos, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *d_idx, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition_uav(cmd, *d_gimg);
   transition_uav(cmd, *d_gpos);
+  transition_uav(cmd, *dummy_i64);
 
   cmd->SetPipelineState(impl->pso(ShaderId::AntialiasBwd));
   for (std::size_t cam = 0; cam < mvps.size(); ++cam)
@@ -2022,6 +2031,7 @@ Result<void> antialias_backward(
     cmd->SetComputeRootShaderResourceView(kRootSrv4, up_gaa->gpu_va());
     cmd->SetComputeRootUnorderedAccessView(kRootUav0, d_gimg->gpu_va());
     cmd->SetComputeRootUnorderedAccessView(kRootUav1, d_gpos->gpu_va());
+    cmd->SetComputeRootUnorderedAccessView(kRootUav2, dummy_i64->gpu_va());
     cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
     uav_barrier(cmd, d_gpos->resource.Get());
   }
@@ -3573,12 +3583,16 @@ Result<void> rasterize_backward_gpu(
         return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate rasterize_backward_gpu CBV"});
     }
 
+    auto *dummy_i64 = impl->scratch.acquire_default_uav(dev, 16ULL);
+    if (!dummy_i64)
+      return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate scratch i64 dummy buffer"});
     transition(cmd, *pos_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     transition(cmd, *idx_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     transition(cmd, **geom_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     transition(cmd, *uv_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     transition(cmd, *dep_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     transition_uav(cmd, **gpos_buf);
+    transition_uav(cmd, *dummy_i64);
 
     cmd->SetPipelineState(impl->pso(ShaderId::RasterizeBwd));
     for (std::size_t cam = 0; cam < mvps.size(); ++cam)
@@ -3591,6 +3605,7 @@ Result<void> rasterize_backward_gpu(
       cmd->SetComputeRootShaderResourceView(kRootSrv3, uv_buf->gpu_va());
       cmd->SetComputeRootShaderResourceView(kRootSrv4, dep_buf->gpu_va());
       cmd->SetComputeRootUnorderedAccessView(kRootUav0, (*gpos_buf)->gpu_va());
+      cmd->SetComputeRootUnorderedAccessView(kRootUav1, dummy_i64->gpu_va());
       cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
       uav_barrier(cmd, (*gpos_buf)->resource.Get());
     }
@@ -4337,6 +4352,9 @@ Result<void> antialias_backward_gpu(
   if (!covers_full)
     copy_default_to_default(cmd, **gimg_buf, **gaa_buf, img_bytes);
 
+  auto *dummy_i64 = impl->scratch.acquire_default_uav(dev, 16ULL);
+  if (!dummy_i64)
+    return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate scratch i64 dummy buffer"});
   transition(cmd, *pos_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, *idx_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(cmd, **geom_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -4344,6 +4362,7 @@ Result<void> antialias_backward_gpu(
   transition(cmd, **gaa_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition_uav(cmd, **gimg_buf);
   transition_uav(cmd, **gpos_buf);
+  transition_uav(cmd, *dummy_i64);
 
   cmd->SetPipelineState(impl->pso(ShaderId::AntialiasBwd));
   for (std::size_t cam = 0; cam < mvps.size(); ++cam)
@@ -4357,6 +4376,7 @@ Result<void> antialias_backward_gpu(
     cmd->SetComputeRootShaderResourceView(kRootSrv4, (*gaa_buf)->gpu_va());
     cmd->SetComputeRootUnorderedAccessView(kRootUav0, (*gimg_buf)->gpu_va());
     cmd->SetComputeRootUnorderedAccessView(kRootUav1, (*gpos_buf)->gpu_va());
+    cmd->SetComputeRootUnorderedAccessView(kRootUav2, dummy_i64->gpu_va());
     cmd->Dispatch(div_ceil(static_cast<UINT>(vp.width), 8), div_ceil(static_cast<UINT>(vp.height), 8), 1);
     uav_barrier(cmd, (*gpos_buf)->resource.Get());
   }

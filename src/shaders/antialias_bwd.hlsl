@@ -7,7 +7,7 @@ cbuffer Constants : register(b0)
   float4x4 model_view_proj;
   uint2 resolution;
   uint num_channels;
-  uint flags_unused;
+  uint flags;
   uint num_vertices;
   uint num_triangles;
   uint raster_flags;
@@ -25,6 +25,7 @@ StructuredBuffer<float> dL_d_aa : register(t4);
 
 RWStructuredBuffer<float> dL_d_image : register(u0);
 RWStructuredBuffer<uint> dL_d_positions_u32 : register(u1);
+RWStructuredBuffer<int64_t> pos_accum_i64 : register(u2);
 
 groupshared uint gs_tri[10][10];
 groupshared uint gs_tile_has_edge;
@@ -248,10 +249,13 @@ void process_pair_bwd(
         0.0f,
         sxk * half_w * (-clip.x * inv_cw2) + syk * half_h * (-clip.y * inv_cw2));
     float4 gm = mul(model_view_proj, dL_dclip);
-    [loop] for (uint m = 0u; m < 3u; ++m)
+    if ((flags & 1u) != 0u)
     {
-      float gmc = (m == 0u) ? gm.x : ((m == 1u) ? gm.y : gm.z);
-      atomicAddFloat(dL_d_positions_u32, 3u * vi + m, gmc);
+      atomicAddGradFixed64_3(pos_accum_i64, dL_d_positions_u32, vi, gm.xyz);
+    }
+    else
+    {
+      atomicAddFloat3(dL_d_positions_u32, vi, gm.xyz);
     }
   }
 }

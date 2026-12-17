@@ -71,6 +71,7 @@ function(barygrad_compile_shaders TARGET_NAME OUT_HEADER_DIR)
     elastic_lbvh_moments
     elastic_eval_bh
     elastic_eval_fmm
+    over_composite
     scale_copy_f32
   )
 

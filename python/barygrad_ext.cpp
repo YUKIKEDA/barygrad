@@ -5,6 +5,7 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
+#include <nanobind/stl/array.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
@@ -518,6 +519,45 @@ namespace
             unwrap_result(opt.set_target_depth(span, depth_weight));
         }
 
+        void set_target_depth_layers(
+            const FloatArrayC &target_depths,
+            const std::optional<FloatArrayC> &layer_weights)
+        {
+            if (target_depths.ndim() != 1 && target_depths.ndim() != 3)
+                throw nb::value_error("target_depths must have shape (K, H, W) or contiguous 1D (K * H * W,)");
+            if (target_depths.ndim() == 3 &&
+                (target_depths.shape(1) != static_cast<std::size_t>(res.height) ||
+                 target_depths.shape(2) != static_cast<std::size_t>(res.width)))
+            {
+                throw nb::value_error("target_depths spatial dimensions must match Optimizer resolution");
+            }
+            std::span<const float> lw_span{};
+            if (layer_weights.has_value())
+            {
+                if (layer_weights->ndim() != 1)
+                    throw nb::value_error("layer_weights must be a contiguous 1D float32 array");
+                lw_span = std::span<const float>(layer_weights->data(), layer_weights->size());
+            }
+            const std::span<const float> depth_span(target_depths.data(), target_depths.size());
+            nb::gil_scoped_release release;
+            unwrap_result(opt.set_target_depth_layers(depth_span, lw_span));
+        }
+
+        uint32_t target_depth_layer_count() const noexcept
+        {
+            return opt.target_depth_layer_count();
+        }
+
+        void set_over_compositing_options(const barygrad::OverCompositingOptions &opts)
+        {
+            unwrap_result(opt.set_over_compositing_options(opts));
+        }
+
+        barygrad::OverCompositingOptions over_compositing_options() const
+        {
+            return opt.over_compositing_options();
+        }
+
         float run(int num_iterations, float learning_rate)
         {
             nb::gil_scoped_release release;
@@ -572,6 +612,20 @@ namespace
                 unwrap_result(opt.read_depth(out));
             }
             return make_numpy_array(std::move(out), {static_cast<std::size_t>(res.height), static_cast<std::size_t>(res.width)});
+        }
+
+        nb::ndarray<nb::numpy, float> read_depth_layers(uint32_t num_layers) const
+        {
+            if (num_layers == 0u || num_layers > 32u)
+                throw nb::value_error("num_layers must be in [1, 32]");
+            std::vector<float> out(static_cast<std::size_t>(num_layers) * res.num_pixels(), 0.0f);
+            {
+                nb::gil_scoped_release release;
+                unwrap_result(opt.read_depth_layers(num_layers, out));
+            }
+            return make_numpy_array(
+                std::move(out),
+                {static_cast<std::size_t>(num_layers), static_cast<std::size_t>(res.height), static_cast<std::size_t>(res.width)});
         }
 
         nb::ndarray<nb::numpy, float> read_image() const
@@ -878,6 +932,30 @@ NB_MODULE(_barygrad, m)
         .def_rw("leaf_size", &barygrad::ElasticFilterOptions::leaf_size)
         .def_rw("rebuild_interval", &barygrad::ElasticFilterOptions::rebuild_interval)
         .def_rw("isolate_connected_components", &barygrad::ElasticFilterOptions::isolate_connected_components);
+
+    nb::class_<barygrad::OverCompositingOptions>(m, "OverCompositingOptions")
+        .def(nb::init<>())
+        .def("__init__", [](barygrad::OverCompositingOptions *self,
+                            bool enabled,
+                            uint32_t num_layers,
+                            bool alpha_from_vertex_attr,
+                            float default_alpha,
+                            std::vector<float> layer_alphas,
+                            std::array<float, 4> background_color)
+             { new (self) barygrad::OverCompositingOptions{
+                   enabled, num_layers, alpha_from_vertex_attr, default_alpha, std::move(layer_alphas), background_color}; },
+             "enabled"_a = false,
+             "num_layers"_a = 1u,
+             "alpha_from_vertex_attr"_a = false,
+             "default_alpha"_a = 0.5f,
+             "layer_alphas"_a = std::vector<float>{},
+             "background_color"_a = std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f})
+        .def_rw("enabled", &barygrad::OverCompositingOptions::enabled)
+        .def_rw("num_layers", &barygrad::OverCompositingOptions::num_layers)
+        .def_rw("alpha_from_vertex_attr", &barygrad::OverCompositingOptions::alpha_from_vertex_attr)
+        .def_rw("default_alpha", &barygrad::OverCompositingOptions::default_alpha)
+        .def_rw("layer_alphas", &barygrad::OverCompositingOptions::layer_alphas)
+        .def_rw("background_color", &barygrad::OverCompositingOptions::background_color);
 
     nb::class_<barygrad::ElasticFilterStats>(m, "ElasticFilterStats")
         .def(nb::init<>())
@@ -1930,6 +2008,14 @@ NB_MODULE(_barygrad, m)
                          std::vector<float> copy(s.depth.begin(), s.depth.end());
                          return nb::cast(make_numpy_array(std::move(copy), {static_cast<std::size_t>(s.resolution.height), static_cast<std::size_t>(s.resolution.width)}));
                      }, nb::rv_policy::move)
+        .def_ro("num_depth_layers", &barygrad::d3d12::IterationSnapshot::num_depth_layers)
+        .def_prop_ro("depth_layers", [](const barygrad::d3d12::IterationSnapshot &s) -> nb::object
+                     {
+                         if (s.depth_layers.empty())
+                             return nb::none();
+                         std::vector<float> copy(s.depth_layers.begin(), s.depth_layers.end());
+                         return nb::cast(make_numpy_array(std::move(copy), {static_cast<std::size_t>(s.num_depth_layers), static_cast<std::size_t>(s.resolution.height), static_cast<std::size_t>(s.resolution.width)}));
+                     }, nb::rv_policy::move)
         .def_prop_ro("image", [](const barygrad::d3d12::IterationSnapshot &s) -> nb::object
                      {
                          if (s.image.empty())
@@ -2011,6 +2097,7 @@ NB_MODULE(_barygrad, m)
         .def_rw("laplacian", &barygrad::d3d12::OptimizerPipelineConfig::laplacian)
         .def_rw("normal", &barygrad::d3d12::OptimizerPipelineConfig::normal)
         .def_rw("elastic_filter", &barygrad::d3d12::OptimizerPipelineConfig::elastic_filter)
+        .def_rw("over_compositing", &barygrad::d3d12::OptimizerPipelineConfig::over_compositing)
         .def_rw("optimizer_kind", &barygrad::d3d12::OptimizerPipelineConfig::optimizer_kind)
         .def_rw("adam", &barygrad::d3d12::OptimizerPipelineConfig::adam)
         .def_rw("uniform_adam", &barygrad::d3d12::OptimizerPipelineConfig::uniform_adam)
@@ -2073,6 +2160,11 @@ NB_MODULE(_barygrad, m)
         .def("copy_positions_from_gpu", &PyD3D12Optimizer::copy_positions_from_gpu, "src_positions"_a)
         .def("set_target_image", &PyD3D12Optimizer::set_target_image, "target_image"_a)
         .def("set_target_depth", &PyD3D12Optimizer::set_target_depth, "target_depth"_a, "depth_weight"_a = 1.0f)
+        .def("set_target_depth_layers", &PyD3D12Optimizer::set_target_depth_layers,
+             "target_depths"_a, "layer_weights"_a = nb::none())
+        .def("target_depth_layer_count", &PyD3D12Optimizer::target_depth_layer_count)
+        .def("set_over_compositing_options", &PyD3D12Optimizer::set_over_compositing_options, "opts"_a)
+        .def("over_compositing_options", &PyD3D12Optimizer::over_compositing_options)
         .def("gpu_buffers", &PyD3D12Optimizer::gpu_buffers, nb::rv_policy::reference_internal)
         .def("positions_buffer", &PyD3D12Optimizer::positions_buffer, nb::rv_policy::reference_internal)
         .def("indices_buffer", &PyD3D12Optimizer::indices_buffer, nb::rv_policy::reference_internal)
@@ -2087,6 +2179,7 @@ NB_MODULE(_barygrad, m)
         .def("profile", &PyD3D12Optimizer::profile, "num_iterations"_a = 10, "learning_rate"_a = -1.0f)
         .def("read_positions", &PyD3D12Optimizer::read_positions)
         .def("read_depth", &PyD3D12Optimizer::read_depth)
+        .def("read_depth_layers", &PyD3D12Optimizer::read_depth_layers, "num_layers"_a)
         .def("read_image", &PyD3D12Optimizer::read_image)
         .def("read_silhouette", &PyD3D12Optimizer::read_silhouette);
 
