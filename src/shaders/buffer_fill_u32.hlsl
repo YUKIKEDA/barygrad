@@ -14,23 +14,33 @@ static const uint kGridStride1D = 65535u * 256u;
 [numthreads(256, 1, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
 {
-  uint idx = dtid.x;
-  while (idx < num_u32)
-  {
-    uint val = fill_lo;
-    if (fill_mode == 1u)
-    {
-      if ((idx & 1u) != 0u)
-        val = fill_hi;
-    }
-    else if (fill_mode == 2u)
-    {
-      if ((idx & 3u) == 2u)
-        val = fill_hi;
-    }
-    dst_u32[idx] = val;
+  uint4 v4 = uint4(fill_lo, fill_lo, fill_lo, fill_lo);
+  if (fill_mode == 1u)
+    v4 = uint4(fill_lo, fill_hi, fill_lo, fill_hi);
+  else if (fill_mode == 2u)
+    v4 = uint4(0u, 0u, fill_hi, 0u);
 
-    if (kGridStride1D > num_u32 - idx)
+  const uint num_vec4 = (num_u32 + 3u) >> 2u;
+  uint idx = dtid.x;
+  while (idx < num_vec4)
+  {
+    const uint base = idx << 2u;
+    if (base + 3u < num_u32)
+    {
+      dst_u32[base + 0u] = v4.x;
+      dst_u32[base + 1u] = v4.y;
+      dst_u32[base + 2u] = v4.z;
+      dst_u32[base + 3u] = v4.w;
+    }
+    else
+    {
+      if (base + 0u < num_u32) dst_u32[base + 0u] = v4.x;
+      if (base + 1u < num_u32) dst_u32[base + 1u] = v4.y;
+      if (base + 2u < num_u32) dst_u32[base + 2u] = v4.z;
+      if (base + 3u < num_u32) dst_u32[base + 3u] = v4.w;
+    }
+
+    if (kGridStride1D > num_vec4 - idx)
       break;
     idx += kGridStride1D;
   }

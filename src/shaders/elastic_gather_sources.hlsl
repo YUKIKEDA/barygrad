@@ -8,14 +8,15 @@ cbuffer Constants : register(b0)
   float fixed_radius;
   float min_radius;
   uint write_leaf_keys;
-  uint3 _pad;
+  uint key_is_32bit;
+  uint2 _pad;
 };
 
 StructuredBuffer<float> src_pos : register(t0);
 StructuredBuffer<float> in_rhs : register(t1);
 StructuredBuffer<uint> src_perm : register(t2);
 StructuredBuffer<float> src_rad : register(t3);
-StructuredBuffer<uint2> sorted_keys : register(t4);
+StructuredBuffer<uint> sorted_keys_raw : register(t4);
 
 RWStructuredBuffer<float4> out_pos_eps : register(u0);
 RWStructuredBuffer<float4> out_rhs : register(u1);
@@ -37,6 +38,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
     out_pos_eps[k] = float4(p, eps);
     out_rhs[k] = float4(f, 0.0f);
     if (write_leaf_keys != 0u && (k & 31u) == 0u)
-      out_leaf_keys[k >> 5u] = sorted_keys[k];
+    {
+      out_leaf_keys[k >> 5u] = (key_is_32bit != 0u)
+          ? uint2(0u, sorted_keys_raw[k])
+          : uint2(sorted_keys_raw[2u * k + 0u], sorted_keys_raw[2u * k + 1u]);
+    }
   }
 }

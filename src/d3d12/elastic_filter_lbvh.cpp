@@ -85,10 +85,11 @@ struct GpuElasticFilter::Impl
     const std::size_t hist_entries = 256ULL * num_tiles;
     const std::size_t num_scan_blocks = std::max<std::size_t>(1ULL, (hist_entries + 1023ULL) / 1024ULL);
 
+    const std::size_t key_stride = (new_max <= 1048576ULL) ? 4ULL : 8ULL;
     if (auto ok = ensure_uav(d_bounds, 16ULL, retire_pool); !ok) return ok;
     if (auto ok = ensure_uav(d_partial_bbox, 2048ULL * 16ULL, retire_pool); !ok) return ok;
-    if (auto ok = ensure_uav(d_keys_a, new_max * 8ULL, retire_pool); !ok) return ok;
-    if (auto ok = ensure_uav(d_keys_b, new_max * 8ULL, retire_pool); !ok) return ok;
+    if (auto ok = ensure_uav(d_keys_a, new_max * key_stride, retire_pool); !ok) return ok;
+    if (auto ok = ensure_uav(d_keys_b, new_max * key_stride, retire_pool); !ok) return ok;
     if (auto ok = ensure_uav(d_vals_a, new_max * 4ULL, retire_pool); !ok) return ok;
     if (auto ok = ensure_uav(d_vals_b, new_max * 4ULL, retire_pool); !ok) return ok;
     if (need_qry_perm && new_qry > 0)
@@ -122,7 +123,7 @@ struct GpuElasticFilter::Impl
 namespace
 {
 
-[[nodiscard]] Result<void> record_radix_sort_64(
+[[nodiscard]] Result<void> record_radix_sort(
     Context::Impl *cimpl,
     std::size_t count,
     GpuBuffer &keys_a,
@@ -130,7 +131,8 @@ namespace
     GpuBuffer &vals_a,
     GpuBuffer &vals_b,
     GpuBuffer &tile_hist,
-    GpuBuffer &scan_blocks)
+    GpuBuffer &scan_blocks,
+    bool key_is_32bit)
 {
   if (count <= 1ULL)
     return {};
@@ -140,8 +142,11 @@ namespace
   const std::size_t num_tiles = (count + 1023ULL) / 1024ULL;
   const std::size_t hist_entries = 256ULL * num_tiles;
   const std::size_t num_scan_blocks = (hist_entries + 1023ULL) / 1024ULL;
+  const uint32_t num_passes = key_is_32bit ? 4u : 8u;
+  const ShaderId hist_shader = key_is_32bit ? ShaderId::RadixHistogram32 : ShaderId::RadixHistogram;
+  const ShaderId scatter_shader = key_is_32bit ? ShaderId::RadixScatter32 : ShaderId::RadixScatter;
 
-  for (uint32_t pass = 0; pass < 8u; ++pass)
+  for (uint32_t pass = 0; pass < num_passes; ++pass)
   {
     const bool even = (pass & 1u) == 0u;
     GpuBuffer &in_k = even ? keys_a : keys_b;
@@ -157,11 +162,14 @@ namespace
     // 1. Histogram
     transition(cmd, in_k, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     transition_uav(cmd, tile_hist);
-    cmd->SetPipelineState(cimpl->pso(ShaderId::RadixHistogram));
+    cmd->SetPipelineState(cimpl->pso(hist_shader));
     cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_p->gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv0, in_k.gpu_va());
     cmd->SetComputeRootUnorderedAccessView(kRootUav0, tile_hist.gpu_va());
-    cmd->Dispatch(static_cast<UINT>(num_tiles), 1, 1);
+    {
+      detail::ScopedGpuTs ts(cimpl, "RadixHistogram");
+      cmd->Dispatch(static_cast<UINT>(num_tiles), 1, 1);
+    }
     uav_barrier(cmd, tile_hist.resource.Get());
 
     // 2. Exclusive prefix sum of tile_hist
@@ -175,7 +183,10 @@ namespace
     cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_s0->gpu_va());
     cmd->SetComputeRootUnorderedAccessView(kRootUav0, tile_hist.gpu_va());
     cmd->SetComputeRootUnorderedAccessView(kRootUav1, scan_blocks.gpu_va());
-    cmd->Dispatch(static_cast<UINT>(num_scan_blocks), 1, 1);
+    {
+      detail::ScopedGpuTs ts(cimpl, "RadixScan");
+      cmd->Dispatch(static_cast<UINT>(num_scan_blocks), 1, 1);
+    }
     uav_barrier(cmd, tile_hist.resource.Get());
     uav_barrier(cmd, scan_blocks.resource.Get());
 
@@ -191,13 +202,19 @@ namespace
       cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_s1->gpu_va());
       cmd->SetComputeRootUnorderedAccessView(kRootUav0, tile_hist.gpu_va());
       cmd->SetComputeRootUnorderedAccessView(kRootUav1, scan_blocks.gpu_va());
-      cmd->Dispatch(1, 1, 1);
+      {
+        detail::ScopedGpuTs ts(cimpl, "RadixScan");
+        cmd->Dispatch(1, 1, 1);
+      }
       uav_barrier(cmd, scan_blocks.resource.Get());
 
       cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_s2->gpu_va());
       cmd->SetComputeRootUnorderedAccessView(kRootUav0, tile_hist.gpu_va());
       cmd->SetComputeRootUnorderedAccessView(kRootUav1, scan_blocks.gpu_va());
-      cmd->Dispatch(static_cast<UINT>(num_scan_blocks), 1, 1);
+      {
+        detail::ScopedGpuTs ts(cimpl, "RadixScan");
+        cmd->Dispatch(static_cast<UINT>(num_scan_blocks), 1, 1);
+      }
       uav_barrier(cmd, tile_hist.resource.Get());
     }
 
@@ -207,14 +224,17 @@ namespace
     transition(cmd, tile_hist, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     transition_uav(cmd, out_k);
     transition_uav(cmd, out_v);
-    cmd->SetPipelineState(cimpl->pso(ShaderId::RadixScatter));
+    cmd->SetPipelineState(cimpl->pso(scatter_shader));
     cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_p->gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv0, in_k.gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv1, in_v.gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv2, tile_hist.gpu_va());
     cmd->SetComputeRootUnorderedAccessView(kRootUav0, out_k.gpu_va());
     cmd->SetComputeRootUnorderedAccessView(kRootUav1, out_v.gpu_va());
-    cmd->Dispatch(static_cast<UINT>(num_tiles), 1, 1);
+    {
+      detail::ScopedGpuTs ts(cimpl, "RadixScatter");
+      cmd->Dispatch(static_cast<UINT>(num_tiles), 1, 1);
+    }
     uav_barrier(cmd, out_k.resource.Get());
     uav_barrier(cmd, out_v.resource.Get());
   }
@@ -245,7 +265,9 @@ Result<void> elastic_filter_accel_record(
 {
   auto *dev = cimpl->device.Get();
   auto *cmd = cimpl->cmd_list.Get();
+  constexpr std::size_t kMorton32MaxPoints = 1048576ULL;
   const bool self_queries = (&b_qry == &b_src && num_queries == num_sources);
+  const bool use_32bit_morton = (std::max(num_sources, self_queries ? 0ULL : num_queries) <= kMorton32MaxPoints);
   const std::size_t num_leaves = (num_sources + 31ULL) / 32ULL;
   const std::size_t num_nodes = 2ULL * num_leaves - 1ULL;
 
@@ -307,7 +329,7 @@ Result<void> elastic_filter_accel_record(
       transition(cmd, ws.d_bounds, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       transition_uav(cmd, ws.d_keys_a);
       transition_uav(cmd, ws.d_vals_a);
-      cmd->SetPipelineState(cimpl->pso(ShaderId::ElasticMortonKeys));
+      cmd->SetPipelineState(cimpl->pso(use_32bit_morton ? ShaderId::ElasticMortonKeys32 : ShaderId::ElasticMortonKeys));
       cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_mc->gpu_va());
       cmd->SetComputeRootShaderResourceView(kRootSrv0, b_src.gpu_va());
       cmd->SetComputeRootShaderResourceView(kRootSrv1, ws.d_bounds.gpu_va());
@@ -317,9 +339,9 @@ Result<void> elastic_filter_accel_record(
       uav_barrier(cmd, ws.d_keys_a.resource.Get());
       uav_barrier(cmd, ws.d_vals_a.resource.Get());
 
-      if (auto ok = record_radix_sort_64(
+      if (auto ok = record_radix_sort(
               cimpl, num_sources, ws.d_keys_a, ws.d_keys_b, ws.d_vals_a, ws.d_vals_b,
-              ws.d_tile_hist, ws.d_scan_blocks);
+              ws.d_tile_hist, ws.d_scan_blocks, use_32bit_morton);
           !ok)
       {
         return ok;
@@ -333,6 +355,7 @@ Result<void> elastic_filter_accel_record(
     g_cb.fixed_radius = opts.fixed_radius;
     g_cb.min_radius = opts.min_radius;
     g_cb.write_leaf_keys = need_rebuild ? 1u : 0u;
+    g_cb.key_is_32bit = use_32bit_morton ? 1u : 0u;
     auto *cb_g = cimpl->scratch.acquire_cbv(dev, &g_cb, sizeof(g_cb));
     if (!cb_g)
       return std::unexpected(Error{ErrorCode::DeviceError, "Failed to allocate ElasticGatherSources CBV"});
@@ -429,7 +452,7 @@ Result<void> elastic_filter_accel_record(
     transition(cmd, ws.d_bounds, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     transition_uav(cmd, ws.d_keys_a);
     transition_uav(cmd, ws.d_qry_perm);
-    cmd->SetPipelineState(cimpl->pso(ShaderId::ElasticMortonKeys));
+    cmd->SetPipelineState(cimpl->pso(use_32bit_morton ? ShaderId::ElasticMortonKeys32 : ShaderId::ElasticMortonKeys));
     cmd->SetComputeRootConstantBufferView(kRootCbv0, cb_qmc->gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv0, b_qry.gpu_va());
     cmd->SetComputeRootShaderResourceView(kRootSrv1, ws.d_bounds.gpu_va());
@@ -439,9 +462,9 @@ Result<void> elastic_filter_accel_record(
     uav_barrier(cmd, ws.d_keys_a.resource.Get());
     uav_barrier(cmd, ws.d_qry_perm.resource.Get());
 
-    if (auto ok = record_radix_sort_64(
+    if (auto ok = record_radix_sort(
             cimpl, num_queries, ws.d_keys_a, ws.d_keys_b, ws.d_qry_perm, ws.d_vals_b,
-            ws.d_tile_hist, ws.d_scan_blocks);
+            ws.d_tile_hist, ws.d_scan_blocks, use_32bit_morton);
         !ok)
     {
       return ok;

@@ -8,7 +8,7 @@ cbuffer Constants : register(b0)
   uint num_channels;
   uint filter_mode;
   uint boundary_mode;
-  uint _pad;
+  uint write_tex;
 };
 
 StructuredBuffer<float> tex_data : register(t0);
@@ -18,6 +18,7 @@ StructuredBuffer<float> dL_d_image : register(t3);
 
 RWStructuredBuffer<uint> dL_d_tex_u32 : register(u0);
 RWStructuredBuffer<float2> dL_d_uv : register(u1);
+RWStructuredBuffer<int64_t> tex_accum_i64 : register(u2);
 
 bool resolve_coord(int coord, int dim, out int out_c)
 {
@@ -59,13 +60,15 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
   if (filter_mode == 1)
   {
+    if (write_tex == 0u)
+      return;
     int ix, iy;
     if (resolve_coord((int)floor(uv.x * (float)tw), tw, ix) &&
         resolve_coord((int)floor(uv.y * (float)th), th, iy))
     {
       uint t_base = ((uint)iy * tex_resolution.x + (uint)ix) * num_channels;
       for (uint c = 0; c < num_channels; ++c)
-        atomicAddFloat(dL_d_tex_u32, t_base + c, dL_d_image[img_base + c]);
+        atomicAddGradFixed64(tex_accum_i64, dL_d_tex_u32, t_base + c, dL_d_image[img_base + c]);
     }
     return;
   }
@@ -102,10 +105,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
     uint idx01 = ((uint)y1 * tex_resolution.x + (uint)x0) * num_channels + c;
     uint idx11 = ((uint)y1 * tex_resolution.x + (uint)x1) * num_channels + c;
 
-    if (vx0 && vy0) atomicAddFloat(dL_d_tex_u32, idx00, g * w00);
-    if (vx1 && vy0) atomicAddFloat(dL_d_tex_u32, idx10, g * w10);
-    if (vx0 && vy1) atomicAddFloat(dL_d_tex_u32, idx01, g * w01);
-    if (vx1 && vy1) atomicAddFloat(dL_d_tex_u32, idx11, g * w11);
+    if (write_tex != 0u)
+    {
+      if (vx0 && vy0) atomicAddGradFixed64(tex_accum_i64, dL_d_tex_u32, idx00, g * w00);
+      if (vx1 && vy0) atomicAddGradFixed64(tex_accum_i64, dL_d_tex_u32, idx10, g * w10);
+      if (vx0 && vy1) atomicAddGradFixed64(tex_accum_i64, dL_d_tex_u32, idx01, g * w01);
+      if (vx1 && vy1) atomicAddGradFixed64(tex_accum_i64, dL_d_tex_u32, idx11, g * w11);
+    }
 
     float c00 = (vx0 && vy0) ? tex_data[idx00] : 0.0f;
     float c10 = (vx1 && vy0) ? tex_data[idx10] : 0.0f;

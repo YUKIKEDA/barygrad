@@ -130,6 +130,30 @@ namespace barygrad::d3d12
         /// @return バッチ記録中であれば true。
         [[nodiscard]] bool is_recording_batch() const noexcept;
 
+        /// @brief D3D12 単一サブミット内の各 GPU ディスパッチ計測結果。
+        struct GpuDispatchTiming
+        {
+            std::string name;
+            double gpu_ms = 0.0;
+        };
+
+        /// @brief D3D12 直近サブミットの GPU/Wall 実行時間プロファイル。
+        struct GpuSubmitProfile
+        {
+            double submit_wall_ms = 0.0;
+            double gpu_total_ms = 0.0;
+            std::vector<GpuDispatchTiming> dispatches;
+        };
+
+        /// @brief コマンドサブミットごとのディスパッチ別 GPU タイムスタンプ計測を有効化/無効化する。
+        void set_profiling_enabled(bool enabled) noexcept;
+
+        /// @brief GPU タイムスタンプ計測が有効であるかを返す。
+        [[nodiscard]] bool profiling_enabled() const noexcept;
+
+        /// @brief 直近の D3D12 サブミットのディスパッチ別 GPU 時間内訳を返す。
+        [[nodiscard]] const GpuSubmitProfile &last_submit_profile() const noexcept;
+
         /// @cond INTERNAL
         struct Impl;
         [[nodiscard]] Impl *impl() noexcept { return impl_.get(); }

@@ -20,6 +20,7 @@
 #include "elastic_lbvh_build_dxil.h"
 #include "elastic_lbvh_moments_dxil.h"
 #include "elastic_morton_keys_dxil.h"
+#include "elastic_morton_keys_32_dxil.h"
 #include "edgegrad_bwd_dxil.h"
 #include "extract_geom_channel_dxil.h"
 #include "extract_silhouette_dxil.h"
@@ -35,13 +36,16 @@
 #include "project_vertices_dxil.h"
 #include "project_vertices_general_dxil.h"
 #include "radix_histogram_dxil.h"
+#include "radix_histogram_32_dxil.h"
 #include "radix_scan_dxil.h"
 #include "radix_scatter_dxil.h"
+#include "radix_scatter_32_dxil.h"
 #include "rasterize_bwd_dxil.h"
 #include "rasterize_depth_id_clip_dxil.h"
 #include "rasterize_depth_id_dxil.h"
 #include "rasterize_depth_id_proj_dxil.h"
 #include "rasterize_depth_id_ray_dxil.h"
+#include "rasterize_large_tri_dxil.h"
 #include "rasterize_geom_clip_dxil.h"
 #include "rasterize_geom_dxil.h"
 #include "rasterize_geom_interp_dxil.h"
@@ -57,6 +61,7 @@
 #include "vertex_areas_dxil.h"
 #include "vertex_radii_from_areas_dxil.h"
 #include "vertex_update_dxil.h"
+#include "vertex_update_fused_i64_dxil.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -491,6 +496,19 @@ Result<Context> Context::create(const ContextOptions &opts)
     return std::unexpected(root_sig.error());
   impl->root_sig = std::move(*root_sig);
 
+  {
+    D3D12_INDIRECT_ARGUMENT_DESC arg_desc{};
+    arg_desc.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+    D3D12_COMMAND_SIGNATURE_DESC sig_desc{};
+    sig_desc.ByteStride = sizeof(D3D12_DISPATCH_ARGUMENTS);
+    sig_desc.NumArgumentDescs = 1;
+    sig_desc.pArgumentDescs = &arg_desc;
+    hr = impl->device->CreateCommandSignature(
+        &sig_desc, nullptr, IID_PPV_ARGS(&impl->indirect_dispatch_sig));
+    if (FAILED(hr))
+      return std::unexpected(make_hr_error("CreateCommandSignature(Dispatch) failed", hr));
+  }
+
   struct ShaderEntry
   {
     ShaderId id;
@@ -505,6 +523,7 @@ Result<Context> Context::create(const ContextOptions &opts)
       {ShaderId::RasterizeDepthIdClip, g_rasterize_depth_id_clip_dxil, sizeof(g_rasterize_depth_id_clip_dxil), "rasterize_depth_id_clip"},
       {ShaderId::RasterizeDepthIdRay, g_rasterize_depth_id_ray_dxil, sizeof(g_rasterize_depth_id_ray_dxil), "rasterize_depth_id_ray"},
       {ShaderId::RasterizeDepthIdProj, g_rasterize_depth_id_proj_dxil, sizeof(g_rasterize_depth_id_proj_dxil), "rasterize_depth_id_proj"},
+      {ShaderId::RasterizeLargeTri, g_rasterize_large_tri_dxil, sizeof(g_rasterize_large_tri_dxil), "rasterize_large_tri"},
       {ShaderId::RasterizeGeom, g_rasterize_geom_dxil, sizeof(g_rasterize_geom_dxil), "rasterize_geom"},
       {ShaderId::RasterizeGeomClip, g_rasterize_geom_clip_dxil, sizeof(g_rasterize_geom_clip_dxil), "rasterize_geom_clip"},
       {ShaderId::RasterizeGeomRay, g_rasterize_geom_ray_dxil, sizeof(g_rasterize_geom_ray_dxil), "rasterize_geom_ray"},
@@ -525,6 +544,7 @@ Result<Context> Context::create(const ContextOptions &opts)
       {ShaderId::TextureBwd, g_texture_bwd_dxil, sizeof(g_texture_bwd_dxil), "texture_bwd"},
       {ShaderId::LossMse, g_loss_mse_dxil, sizeof(g_loss_mse_dxil), "loss_mse"},
       {ShaderId::VertexUpdate, g_vertex_update_dxil, sizeof(g_vertex_update_dxil), "vertex_update"},
+      {ShaderId::VertexUpdateFusedI64, g_vertex_update_fused_i64_dxil, sizeof(g_vertex_update_fused_i64_dxil), "vertex_update_fused_i64"},
       {ShaderId::BufferFillU32, g_buffer_fill_u32_dxil, sizeof(g_buffer_fill_u32_dxil), "buffer_fill_u32"},
       {ShaderId::ClipWBwd, g_clip_w_bwd_dxil, sizeof(g_clip_w_bwd_dxil), "clip_w_bwd"},
       {ShaderId::CountForeground, g_count_foreground_dxil, sizeof(g_count_foreground_dxil), "count_foreground"},
@@ -543,9 +563,12 @@ Result<Context> Context::create(const ContextOptions &opts)
       {ShaderId::ElasticFilterBrute, g_elastic_filter_brute_dxil, sizeof(g_elastic_filter_brute_dxil), "elastic_filter_brute"},
       {ShaderId::ElasticBboxReduce, g_elastic_bbox_reduce_dxil, sizeof(g_elastic_bbox_reduce_dxil), "elastic_bbox_reduce"},
       {ShaderId::ElasticMortonKeys, g_elastic_morton_keys_dxil, sizeof(g_elastic_morton_keys_dxil), "elastic_morton_keys"},
+      {ShaderId::ElasticMortonKeys32, g_elastic_morton_keys_32_dxil, sizeof(g_elastic_morton_keys_32_dxil), "elastic_morton_keys_32"},
       {ShaderId::RadixHistogram, g_radix_histogram_dxil, sizeof(g_radix_histogram_dxil), "radix_histogram"},
+      {ShaderId::RadixHistogram32, g_radix_histogram_32_dxil, sizeof(g_radix_histogram_32_dxil), "radix_histogram_32"},
       {ShaderId::RadixScan, g_radix_scan_dxil, sizeof(g_radix_scan_dxil), "radix_scan"},
       {ShaderId::RadixScatter, g_radix_scatter_dxil, sizeof(g_radix_scatter_dxil), "radix_scatter"},
+      {ShaderId::RadixScatter32, g_radix_scatter_32_dxil, sizeof(g_radix_scatter_32_dxil), "radix_scatter_32"},
       {ShaderId::ElasticGatherSources, g_elastic_gather_sources_dxil, sizeof(g_elastic_gather_sources_dxil), "elastic_gather_sources"},
       {ShaderId::ElasticLbvhBuild, g_elastic_lbvh_build_dxil, sizeof(g_elastic_lbvh_build_dxil), "elastic_lbvh_build"},
       {ShaderId::ElasticLbvhMoments, g_elastic_lbvh_moments_dxil, sizeof(g_elastic_lbvh_moments_dxil), "elastic_lbvh_moments"},
@@ -562,6 +585,23 @@ Result<Context> Context::create(const ContextOptions &opts)
   }
 
   return Context(std::move(impl));
+}
+
+void Context::set_profiling_enabled(bool enabled) noexcept
+{
+  if (impl_)
+    impl_->profiling_enabled = enabled;
+}
+
+bool Context::profiling_enabled() const noexcept
+{
+  return impl_ ? impl_->profiling_enabled : false;
+}
+
+const Context::GpuSubmitProfile &Context::last_submit_profile() const noexcept
+{
+  static const GpuSubmitProfile kEmpty{};
+  return impl_ ? impl_->last_profile : kEmpty;
 }
 
 } // namespace barygrad::d3d12

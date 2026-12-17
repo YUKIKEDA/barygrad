@@ -835,7 +835,10 @@ Result<void> tri_normals_gpu(
   cmd->SetComputeRootShaderResourceView(kRootSrv0, pos_buf->gpu_va());
   cmd->SetComputeRootShaderResourceView(kRootSrv1, idx_buf->gpu_va());
   cmd->SetComputeRootUnorderedAccessView(kRootUav0, (*nrm_buf)->gpu_va());
-  cmd->Dispatch(dispatch_groups_1d(mesh.num_triangles), 1, 1);
+  {
+    detail::ScopedGpuTs ts(impl, "TriNormalsFwd");
+    cmd->Dispatch(dispatch_groups_1d(mesh.num_triangles), 1, 1);
+  }
 
   return end_gpu_op(ctx);
 }
@@ -891,7 +894,10 @@ Result<void> tri_normals_backward_gpu(
   cmd->SetComputeRootShaderResourceView(kRootSrv2, (*gn_buf)->gpu_va());
   cmd->SetComputeRootUnorderedAccessView(kRootUav0, (*gp_buf)->gpu_va());
   cmd->SetComputeRootUnorderedAccessView(kRootUav1, impl->grad_accum_0.gpu_va());
-  cmd->Dispatch(dispatch_groups_1d_block(mesh.num_triangles, 256u), 1, 1);
+  {
+    detail::ScopedGpuTs ts(impl, "TriNormalsBwd");
+    cmd->Dispatch(dispatch_groups_1d_block((mesh.num_triangles + 1ULL) / 2ULL, 256u), 1, 1);
+  }
 
   if (auto ok = impl->record_resolve_grad_i64(
           **gp_buf, **gp_buf, static_cast<uint32_t>(mesh.num_vertices * 3ULL), 0u);

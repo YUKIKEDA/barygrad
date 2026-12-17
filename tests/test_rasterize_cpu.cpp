@@ -163,3 +163,82 @@ TEST(BarygradCpu, FusedInterpolateRasterizeBackwardMatchesSeparate)
     }
   }
 }
+
+TEST(BarygradCpu, GiantTriangleAndFineMeshXSpanAndNearClip)
+{
+  // Mixed scene with a giant triangle (> 4096 px) + fine grid + near-plane 1-vtx/2-vtx clipped tris
+  const Resolution res{160, 128};
+  Mat4 mvp{};
+  mvp[0] = 1.0f;
+  mvp[5] = 1.0f;
+  mvp[10] = 0.8f;
+  mvp[11] = 1.0f; // clip.w = z
+  mvp[14] = -0.2f;
+  mvp[15] = 0.0f;
+
+  // Tri 0: giant background quad half; Tri 1..8: fine triangles;
+  // Tri 9: 1 vertex inside (w > 0.2), Tri 10: 2 vertices inside (w > 0.2)
+  std::vector<float> pos = {
+      // Tri 0 (giant)
+      -1.8f, -1.8f, 1.5f,
+       1.8f, -1.8f, 1.5f,
+       0.0f,  1.8f, 1.5f,
+      // Near-clip 1 vertex in front (vtx 3: w=1.2; vtx 4,5: w=-0.3)
+      -0.4f, -0.4f, 1.2f,
+      -0.6f,  0.5f, -0.3f,
+       0.5f,  0.4f, -0.3f,
+      // Near-clip 2 vertices in front (vtx 6,7: w=1.0; vtx 8: w=-0.4)
+       0.2f, -0.5f, 1.0f,
+       0.6f,  0.2f, 1.0f,
+      -0.4f,  0.6f, -0.4f,
+  };
+  std::vector<uint32_t> indices = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+
+  // Add a 4x4 fine mesh patch in front at z = 0.9
+  for (int y = 0; y <= 4; ++y)
+  {
+    for (int x = 0; x <= 4; ++x)
+    {
+      pos.push_back(-0.4f + 0.2f * static_cast<float>(x));
+      pos.push_back(-0.4f + 0.2f * static_cast<float>(y));
+      pos.push_back(0.9f);
+    }
+  }
+  const uint32_t base_v = 9u;
+  for (int y = 0; y < 4; ++y)
+  {
+    for (int x = 0; x < 4; ++x)
+    {
+      uint32_t v00 = base_v + static_cast<uint32_t>(y * 5 + x);
+      uint32_t v10 = v00 + 1u;
+      uint32_t v01 = v00 + 5u;
+      uint32_t v11 = v01 + 1u;
+      indices.insert(indices.end(), {v00, v10, v11, v00, v11, v01});
+    }
+  }
+
+  for (GeometryMode gmode : {GeometryMode::ScreenBarycentric, GeometryMode::RayPlane})
+  {
+    RasterizeOptions opts{};
+    opts.geometry_mode = gmode;
+    opts.clip_near_plane = true;
+    opts.near_w_epsilon = 0.2f;
+    opts.fill_rule = FillRule::TopLeft;
+
+    GeometryBuffer geom;
+    ASSERT_TRUE(cpu::rasterize({pos, indices}, mvp, res, geom, opts).has_value());
+
+    std::size_t giant_cov = 0, clip1_cov = 0, clip2_cov = 0, fine_cov = 0;
+    for (const auto &gp : geom.pixels)
+    {
+      if (gp.tri_id == 1u) ++giant_cov;
+      else if (gp.tri_id == 2u) ++clip1_cov;
+      else if (gp.tri_id == 3u) ++clip2_cov;
+      else if (gp.tri_id > 3u) ++fine_cov;
+    }
+    EXPECT_GT(giant_cov, 4096u);
+    EXPECT_GT(clip1_cov, 10u);
+    EXPECT_GT(clip2_cov, 10u);
+    EXPECT_GT(fine_cov, 100u);
+  }
+}

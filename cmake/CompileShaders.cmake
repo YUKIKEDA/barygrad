@@ -18,6 +18,7 @@ function(barygrad_compile_shaders TARGET_NAME OUT_HEADER_DIR)
     rasterize_depth_id_clip
     rasterize_depth_id_ray
     rasterize_depth_id_proj
+    rasterize_large_tri
     rasterize_geom
     rasterize_geom_clip
     rasterize_geom_ray
@@ -38,6 +39,7 @@ function(barygrad_compile_shaders TARGET_NAME OUT_HEADER_DIR)
     texture_bwd
     loss_mse
     vertex_update
+    vertex_update_fused_i64
     buffer_fill_u32
     clip_w_bwd
     count_foreground
@@ -56,9 +58,12 @@ function(barygrad_compile_shaders TARGET_NAME OUT_HEADER_DIR)
     elastic_filter_brute
     elastic_bbox_reduce
     elastic_morton_keys
+    elastic_morton_keys_32
     radix_histogram
+    radix_histogram_32
     radix_scan
     radix_scatter
+    radix_scatter_32
     elastic_gather_sources
     elastic_lbvh_build
     elastic_lbvh_moments

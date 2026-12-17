@@ -31,7 +31,7 @@ float2 compute_screen_pos(uint vi)
 {
   float3 p = float3(positions[3 * vi + 0], positions[3 * vi + 1], positions[3 * vi + 2]);
   float4 clip = mul(float4(p, 1.0f), model_view_proj);
-  if (abs(clip.w) <= 1e-12f)
+  if (!is_valid_clip_w(clip.w, raster_flags, model_view_proj[2][3]))
     return float2(-1e10f, -1e10f);
   bool y_down = (raster_flags & kRasterFlagYDown) != 0u;
   return ndc_to_viewport_screen(clip.xy / clip.w, viewport, sample_offset, y_down);

@@ -1,6 +1,7 @@
 #include "barygrad/cpu/ops.hpp"
 #include "core/math_internal.hpp"
 #include "core/parallel.hpp"
+#include "core/scratch_internal.hpp"
 #include "core/validation_internal.hpp"
 
 #include <algorithm>
@@ -313,19 +314,58 @@ inline void rasterize_prepared_in_rows(
         p2 = {mesh.positions[3 * tri.i2 + 0], mesh.positions[3 * tri.i2 + 1], mesh.positions[3 * tri.i2 + 2]};
     }
 
+    const float tol = use_top_left ? 1e-3f : (eps + 1e-5f);
+    const float dw_dx = -du_dx - dv_dx;
+    const float w_base = 1.0f - tri.u_base - tri.v_base;
+    const float dw_dy = -tri.du_dy - tri.dv_dy;
+    const float dx_span_max = static_cast<float>(ixmax - ixmin);
+
     for (int pj = py_start; pj <= py_end; ++pj)
     {
         const float dy = static_cast<float>(pj - iymin);
         const float qy = static_cast<float>(pj);
         const float u_row = tri.u_base + dy * tri.du_dy;
         const float v_row = tri.v_base + dy * tri.dv_dy;
-        const std::size_t row_off = static_cast<std::size_t>(pj) * static_cast<std::size_t>(canvas_width);
+        const float w_row = w_base + dy * dw_dy;
 
-        for (int pi = ixmin; pi <= ixmax; ++pi)
+        // Scanline x-span tightening across the 3 linear edge half-spaces
+        float dx_lo = 0.0f;
+        float dx_hi = dx_span_max;
+        auto constrain = [&](float val0, float dval) noexcept -> bool
         {
-            const float dx = static_cast<float>(pi - ixmin);
-            const float u_bary = u_row + dx * du_dx;
-            const float v_bary = v_row + dx * dv_dx;
+            if (dval > 1e-12f)
+            {
+                const float t = (-tol - val0) / dval;
+                if (t > dx_lo) dx_lo = t;
+            }
+            else if (dval < -1e-12f)
+            {
+                const float t = (-tol - val0) / dval;
+                if (t < dx_hi) dx_hi = t;
+            }
+            else if (val0 < -tol)
+            {
+                return false;
+            }
+            return true;
+        };
+        if (!constrain(u_row, du_dx) || !constrain(v_row, dv_dx) || !constrain(w_row, dw_dx))
+            continue;
+        if (dx_lo > dx_hi)
+            continue;
+
+        const int pi_lo = std::max(ixmin, ixmin + static_cast<int>(std::floor(dx_lo)));
+        const int pi_hi = std::min(ixmax, ixmin + static_cast<int>(std::ceil(dx_hi)));
+        if (pi_lo > pi_hi)
+            continue;
+
+        const std::size_t row_off = static_cast<std::size_t>(pj) * static_cast<std::size_t>(canvas_width);
+        const float start_dx = static_cast<float>(pi_lo - ixmin);
+        float u_bary = u_row + start_dx * du_dx;
+        float v_bary = v_row + start_dx * dv_dx;
+
+        for (int pi = pi_lo; pi <= pi_hi; ++pi, u_bary += du_dx, v_bary += dv_dx)
+        {
             const float b0 = 1.0f - u_bary - v_bary;
 
             if (use_top_left)
@@ -449,13 +489,16 @@ Result<void> rasterize(
         }
         const Mat4 *ndc2world_ptr = ndc2world.has_value() ? &(*ndc2world) : nullptr;
 
-        const auto proj = project_vertices_viewport(mesh, mvp, vp, opts);
+        ProjectedVertices proj;
+        project_vertices_viewport_into(mesh, mvp, vp, opts, proj);
 
-        std::vector<PreparedTri> prepared;
-        prepared.reserve(num_tris);
+        constexpr int kBandHeight = 16;
+        const bool use_parallel = (n_threads > 1 && num_tris >= 1024 && vp.height >= 32);
+        GeometryPixel *pixels = out_geom.pixels.data();
 
-        for (std::size_t t = 0; t < num_tris; ++t)
+        auto try_prepare_tri = [&](std::size_t t, PreparedTri &out_tri, bool &out_needs_clip) noexcept -> bool
         {
+            out_needs_clip = false;
             const uint32_t i0 = mesh.indices[3 * t + 0];
             const uint32_t i1 = mesh.indices[3 * t + 1];
             const uint32_t i2 = mesh.indices[3 * t + 2];
@@ -469,15 +512,14 @@ Result<void> rasterize(
             const bool v2_ok = is_valid_clip_w(c2[3], opts.clip_w_mode, m11);
 
             if (opts.clip_w_mode == ClipWMode::MatrixSign && (!v0_ok || !v1_ok || !v2_ok))
-                continue;
+                return false;
 
             bool needs_clip = !v0_ok || !v1_ok || !v2_ok;
             if (!needs_clip && opts.clip_near_plane)
             {
-                const float d_near0 = near_plane_dist(c0, opts.clip_w_mode, m11, opts.near_w_epsilon);
-                const float d_near1 = near_plane_dist(c1, opts.clip_w_mode, m11, opts.near_w_epsilon);
-                const float d_near2 = near_plane_dist(c2, opts.clip_w_mode, m11, opts.near_w_epsilon);
-                if (d_near0 < 0.0f || d_near1 < 0.0f || d_near2 < 0.0f)
+                if (near_plane_dist(c0, opts.clip_w_mode, m11, opts.near_w_epsilon) < 0.0f ||
+                    near_plane_dist(c1, opts.clip_w_mode, m11, opts.near_w_epsilon) < 0.0f ||
+                    near_plane_dist(c2, opts.clip_w_mode, m11, opts.near_w_epsilon) < 0.0f)
                     needs_clip = true;
             }
             else if (!needs_clip && opts.clip_w_mode == ClipWMode::Positive)
@@ -493,35 +535,8 @@ Result<void> rasterize(
 
             if (needs_clip)
             {
-                if (!opts.clip_near_plane)
-                    continue;
-
-                std::array<ClipVert, 4> poly{};
-                const std::size_t n = clip_triangle_near_plane(
-                    ClipVert{c0, Vec3{1.0f, 0.0f, 0.0f}},
-                    ClipVert{c1, Vec3{0.0f, 1.0f, 0.0f}},
-                    ClipVert{c2, Vec3{0.0f, 0.0f, 1.0f}},
-                    opts.clip_w_mode,
-                    m11,
-                    opts.near_w_epsilon,
-                    poly);
-                if (n >= 3)
-                {
-                    const auto tri_id = static_cast<uint32_t>(t + 1);
-                    const Vec3 p0{mesh.positions[3 * i0 + 0], mesh.positions[3 * i0 + 1], mesh.positions[3 * i0 + 2]};
-                    const Vec3 p1{mesh.positions[3 * i1 + 0], mesh.positions[3 * i1 + 1], mesh.positions[3 * i1 + 2]};
-                    const Vec3 p2{mesh.positions[3 * i2 + 0], mesh.positions[3 * i2 + 1], mesh.positions[3 * i2 + 2]};
-                    rasterize_clipped_subtriangle(
-                        poly[0], poly[1], poly[2], tri_id, i0, i1, i2,
-                        mvp, ndc2world_ptr, p0, p1, p2, vp, canvas_res, opts, zbuf, out_geom);
-                    if (n == 4)
-                    {
-                        rasterize_clipped_subtriangle(
-                            poly[0], poly[2], poly[3], tri_id, i0, i1, i2,
-                            mvp, ndc2world_ptr, p0, p1, p2, vp, canvas_res, opts, zbuf, out_geom);
-                    }
-                }
-                continue;
+                out_needs_clip = opts.clip_near_plane;
+                return false;
             }
 
             const Vec2 &s0 = proj.scr[i0];
@@ -533,14 +548,14 @@ Result<void> rasterize(
 
             const float two_a = (x0 - x1) * (y2 - y1) - (y0 - y1) * (x2 - x1);
             if (std::fabs(two_a) < kEpsDegen || should_cull(two_a, opts.cull_mode, opts.y_direction))
-                continue;
+                return false;
 
             const int ixmin = std::max(vp.x, static_cast<int>(std::floor(std::min({x0, x1, x2}))));
             const int ixmax = std::min(vp.x + vp.width - 1, static_cast<int>(std::ceil(std::max({x0, x1, x2}))));
             const int iymin = std::max(vp.y, static_cast<int>(std::floor(std::min({y0, y1, y2}))));
             const int iymax = std::min(vp.y + vp.height - 1, static_cast<int>(std::ceil(std::max({y0, y1, y2}))));
             if (ixmin > ixmax || iymin > iymax)
-                continue;
+                return false;
 
             const float inv_two_a = 1.0f / two_a;
             const float sgn = (two_a > 0.0f) ? 1.0f : -1.0f;
@@ -557,44 +572,200 @@ Result<void> rasterize(
             const float u_base = ((qx0 - x2) * (y0 - y2) - (qy0 - y2) * (x0 - x2)) * inv_two_a;
             const float v_base = ((qx0 - x0) * (y1 - y0) - (qy0 - y0) * (x1 - x0)) * inv_two_a;
 
-            prepared.push_back(PreparedTri{
+            out_tri = PreparedTri{
                 s0, s1, s2, i0, i1, i2, sgn,
                 u_base, v_base,
                 du_dx, du_dy, dv_dx, dv_dy,
                 d0, d1, d2,
                 ixmin, ixmax, iymin, iymax,
-                static_cast<uint32_t>(t + 1)});
-        }
+                static_cast<uint32_t>(t + 1)};
+            return true;
+        };
 
-        if (prepared.empty())
-            continue;
-
-        GeometryPixel *pixels = out_geom.pixels.data();
-        if (n_threads <= 1 || prepared.size() < 64 || vp.height < 32)
+        if (!use_parallel)
         {
-            for (const auto &tri : prepared)
+            std::vector<PreparedTri> prepared;
+            prepared.reserve(num_tris);
+            for (std::size_t t = 0; t < num_tris; ++t)
             {
-                rasterize_prepared_in_rows(
-                    tri, vp.y, vp.y + vp.height - 1, canvas_res.width,
-                    mesh, mvp, ndc2world_ptr, vp, opts, zbuf.data(), pixels);
+                PreparedTri pt{};
+                bool do_clip = false;
+                if (try_prepare_tri(t, pt, do_clip))
+                {
+                    prepared.push_back(pt);
+                }
+                else if (do_clip)
+                {
+                    const uint32_t i0 = mesh.indices[3 * t + 0];
+                    const uint32_t i1 = mesh.indices[3 * t + 1];
+                    const uint32_t i2 = mesh.indices[3 * t + 2];
+                    std::array<ClipVert, 4> poly{};
+                    const std::size_t n = clip_triangle_near_plane(
+                        ClipVert{proj.clip[i0], Vec3{1.0f, 0.0f, 0.0f}},
+                        ClipVert{proj.clip[i1], Vec3{0.0f, 1.0f, 0.0f}},
+                        ClipVert{proj.clip[i2], Vec3{0.0f, 0.0f, 1.0f}},
+                        opts.clip_w_mode, m11, opts.near_w_epsilon, poly);
+                    if (n >= 3)
+                    {
+                        const auto tri_id = static_cast<uint32_t>(t + 1);
+                        const Vec3 p0{mesh.positions[3 * i0 + 0], mesh.positions[3 * i0 + 1], mesh.positions[3 * i0 + 2]};
+                        const Vec3 p1{mesh.positions[3 * i1 + 0], mesh.positions[3 * i1 + 1], mesh.positions[3 * i1 + 2]};
+                        const Vec3 p2{mesh.positions[3 * i2 + 0], mesh.positions[3 * i2 + 1], mesh.positions[3 * i2 + 2]};
+                        rasterize_clipped_subtriangle(
+                            poly[0], poly[1], poly[2], tri_id, i0, i1, i2,
+                            mvp, ndc2world_ptr, p0, p1, p2, vp, canvas_res, opts, zbuf, out_geom);
+                        if (n == 4)
+                        {
+                            rasterize_clipped_subtriangle(
+                                poly[0], poly[2], poly[3], tri_id, i0, i1, i2,
+                                mvp, ndc2world_ptr, p0, p1, p2, vp, canvas_res, opts, zbuf, out_geom);
+                        }
+                    }
+                }
             }
+            if (prepared.empty())
+                continue;
+            if (n_threads <= 1 || prepared.size() < 64 || vp.height < 32)
+            {
+                for (const auto &tri : prepared)
+                {
+                    rasterize_prepared_in_rows(
+                        tri, vp.y, vp.y + vp.height - 1, canvas_res.width,
+                        mesh, mvp, ndc2world_ptr, vp, opts, zbuf.data(), pixels);
+                }
+                continue;
+            }
+            const std::size_t n_bands = static_cast<std::size_t>((vp.height + kBandHeight - 1) / kBandHeight);
+            std::vector<std::vector<uint32_t>> band_tris(n_bands);
+            const std::size_t approx_per_band = std::max<std::size_t>(8, (prepared.size() * 2) / n_bands);
+            for (auto &b : band_tris)
+                b.reserve(approx_per_band);
+            for (std::size_t idx = 0; idx < prepared.size(); ++idx)
+            {
+                const int b0 = (prepared[idx].iymin - vp.y) / kBandHeight;
+                const int b1 = (prepared[idx].iymax - vp.y) / kBandHeight;
+                for (int b = b0; b <= b1; ++b)
+                    band_tris[static_cast<std::size_t>(b)].push_back(static_cast<uint32_t>(idx));
+            }
+            parallel_for(n_bands, [&](std::size_t b_begin, std::size_t b_end)
+            {
+                for (std::size_t b = b_begin; b < b_end; ++b)
+                {
+                    const int y_lo = vp.y + static_cast<int>(b) * kBandHeight;
+                    const int y_hi = std::min(vp.y + vp.height - 1, y_lo + kBandHeight - 1);
+                    for (const uint32_t tri_idx : band_tris[b])
+                    {
+                        rasterize_prepared_in_rows(
+                            prepared[tri_idx], y_lo, y_hi, canvas_res.width,
+                            mesh, mvp, ndc2world_ptr, vp, opts, zbuf.data(), pixels);
+                    }
+                }
+            }, 1);
             continue;
         }
 
-        constexpr int kBandHeight = 16;
+        // Parallel triangle setup with deterministic ascending tri_id band CSR
         const std::size_t n_bands = static_cast<std::size_t>((vp.height + kBandHeight - 1) / kBandHeight);
-        std::vector<std::vector<uint32_t>> band_tris(n_bands);
-        const std::size_t approx_per_band = std::max<std::size_t>(8, (prepared.size() * 2) / n_bands);
-        for (auto &b : band_tris)
-            b.reserve(approx_per_band);
+        std::vector<std::vector<PreparedTri>> tl_prepared(n_threads);
+        std::vector<std::vector<uint32_t>> tl_clipped(n_threads);
+        std::vector<uint32_t> tl_band_counts(n_threads * n_bands, 0u);
 
-        for (std::size_t idx = 0; idx < prepared.size(); ++idx)
+        parallel_for_indexed(num_tris, [&](std::size_t t_begin, std::size_t t_end, std::size_t tid)
         {
-            const int b0 = (prepared[idx].iymin - vp.y) / kBandHeight;
-            const int b1 = (prepared[idx].iymax - vp.y) / kBandHeight;
-            for (int b = b0; b <= b1; ++b)
-                band_tris[static_cast<std::size_t>(b)].push_back(static_cast<uint32_t>(idx));
+            auto &my_prep = tl_prepared[tid];
+            auto &my_clip = tl_clipped[tid];
+            uint32_t * __restrict my_cnt = tl_band_counts.data() + tid * n_bands;
+            my_prep.reserve(t_end - t_begin);
+            for (std::size_t t = t_begin; t < t_end; ++t)
+            {
+                PreparedTri pt{};
+                bool do_clip = false;
+                if (try_prepare_tri(t, pt, do_clip))
+                {
+                    my_prep.push_back(pt);
+                    const int b0 = (pt.iymin - vp.y) / kBandHeight;
+                    const int b1 = (pt.iymax - vp.y) / kBandHeight;
+                    for (int b = b0; b <= b1; ++b)
+                        ++my_cnt[static_cast<std::size_t>(b)];
+                }
+                else if (do_clip)
+                {
+                    my_clip.push_back(static_cast<uint32_t>(t));
+                }
+            }
+        }, 512);
+
+        // Execute rare near-plane clipped triangles sequentially in ascending t order (before prepared)
+        for (std::size_t tid = 0; tid < n_threads; ++tid)
+        {
+            for (const uint32_t t : tl_clipped[tid])
+            {
+                const uint32_t i0 = mesh.indices[3 * t + 0];
+                const uint32_t i1 = mesh.indices[3 * t + 1];
+                const uint32_t i2 = mesh.indices[3 * t + 2];
+                std::array<ClipVert, 4> poly{};
+                const std::size_t n = clip_triangle_near_plane(
+                    ClipVert{proj.clip[i0], Vec3{1.0f, 0.0f, 0.0f}},
+                    ClipVert{proj.clip[i1], Vec3{0.0f, 1.0f, 0.0f}},
+                    ClipVert{proj.clip[i2], Vec3{0.0f, 0.0f, 1.0f}},
+                    opts.clip_w_mode, m11, opts.near_w_epsilon, poly);
+                if (n >= 3)
+                {
+                    const auto tri_id = static_cast<uint32_t>(t + 1);
+                    const Vec3 p0{mesh.positions[3 * i0 + 0], mesh.positions[3 * i0 + 1], mesh.positions[3 * i0 + 2]};
+                    const Vec3 p1{mesh.positions[3 * i1 + 0], mesh.positions[3 * i1 + 1], mesh.positions[3 * i1 + 2]};
+                    const Vec3 p2{mesh.positions[3 * i2 + 0], mesh.positions[3 * i2 + 1], mesh.positions[3 * i2 + 2]};
+                    rasterize_clipped_subtriangle(
+                        poly[0], poly[1], poly[2], tri_id, i0, i1, i2,
+                        mvp, ndc2world_ptr, p0, p1, p2, vp, canvas_res, opts, zbuf, out_geom);
+                    if (n == 4)
+                    {
+                        rasterize_clipped_subtriangle(
+                            poly[0], poly[2], poly[3], tri_id, i0, i1, i2,
+                            mvp, ndc2world_ptr, p0, p1, p2, vp, canvas_res, opts, zbuf, out_geom);
+                    }
+                }
+            }
         }
+
+        // Prefix-sum band offsets & scatter in chunk order so each band preserves ascending tri_id order
+        std::vector<uint32_t> chunk_band_offsets(n_threads * n_bands, 0u);
+        std::vector<uint32_t> band_offsets(n_bands + 1, 0u);
+        uint32_t total_refs = 0;
+        for (std::size_t b = 0; b < n_bands; ++b)
+        {
+            band_offsets[b] = total_refs;
+            for (std::size_t tid = 0; tid < n_threads; ++tid)
+            {
+                chunk_band_offsets[tid * n_bands + b] = total_refs;
+                total_refs += tl_band_counts[tid * n_bands + b];
+            }
+        }
+        band_offsets[n_bands] = total_refs;
+        if (total_refs == 0)
+            continue;
+
+        struct BandTriRef { uint16_t tid; uint32_t local_idx; };
+        std::vector<BandTriRef> flat_band_refs(total_refs);
+        parallel_for(n_threads, [&](std::size_t t0, std::size_t t1)
+        {
+            for (std::size_t tid = t0; tid < t1; ++tid)
+            {
+                const auto &my_prep = tl_prepared[tid];
+                if (my_prep.empty())
+                    continue;
+                uint32_t * __restrict dst_off = chunk_band_offsets.data() + tid * n_bands;
+                const uint16_t tid16 = static_cast<uint16_t>(tid);
+                for (uint32_t li = 0; li < static_cast<uint32_t>(my_prep.size()); ++li)
+                {
+                    const PreparedTri &pt = my_prep[li];
+                    const int b0 = (pt.iymin - vp.y) / kBandHeight;
+                    const int b1 = (pt.iymax - vp.y) / kBandHeight;
+                    for (int b = b0; b <= b1; ++b)
+                        flat_band_refs[dst_off[static_cast<std::size_t>(b)]++] = BandTriRef{tid16, li};
+                }
+            }
+        }, 1);
 
         parallel_for(n_bands, [&](std::size_t b_begin, std::size_t b_end)
         {
@@ -602,10 +773,13 @@ Result<void> rasterize(
             {
                 const int y_lo = vp.y + static_cast<int>(b) * kBandHeight;
                 const int y_hi = std::min(vp.y + vp.height - 1, y_lo + kBandHeight - 1);
-                for (const uint32_t tri_idx : band_tris[b])
+                const uint32_t r0 = band_offsets[b];
+                const uint32_t r1 = band_offsets[b + 1];
+                for (uint32_t r = r0; r < r1; ++r)
                 {
+                    const auto ref = flat_band_refs[r];
                     rasterize_prepared_in_rows(
-                        prepared[tri_idx], y_lo, y_hi, canvas_res.width,
+                        tl_prepared[ref.tid][ref.local_idx], y_lo, y_hi, canvas_res.width,
                         mesh, mvp, ndc2world_ptr, vp, opts, zbuf.data(), pixels);
                 }
             }
@@ -691,13 +865,13 @@ Result<void> rasterize_backward(
 
             if (has_uv || has_depth)
             {
-                std::vector<std::vector<float>> tl_world(n_threads);
-                for (auto &b : tl_world)
-                    b.assign(num_verts * 3, 0.0f);
+                static CpuGradScratchPool world_pool;
+                CpuGradScratchPool::Lease world_lease(world_pool, n_threads, num_verts, 3);
 
                 parallel_for_indexed(static_cast<std::size_t>(vp.height), [&](std::size_t ly_begin, std::size_t ly_end, std::size_t tid)
                 {
-                    auto &acc = tl_world[tid];
+                    auto &slot = world_lease.slot(tid);
+                    float * __restrict acc = slot.buf.data();
                     for (std::size_t ly = ly_begin; ly < ly_end; ++ly)
                     {
                         const int pj = vp.y + static_cast<int>(ly);
@@ -757,6 +931,7 @@ Result<void> rasterize_backward(
                             if (!ray_tri_plane_intersect_bwd(p0, p1, p2, ray_org, ray_dir, dL_dt, g_uv0, g_uv1, dp0, dp1, dp2))
                                 continue;
 
+                            slot.mark_tri(i0, i1, i2);
                             for (int d = 0; d < 3; ++d)
                             {
                                 acc[3 * i0 + d] += dp0[d];
@@ -767,37 +942,40 @@ Result<void> rasterize_backward(
                     }
                 }, 16);
 
-                for (std::size_t t = 0; t < n_threads; ++t)
-                {
-                    const auto &acc = tl_world[t];
-                    for (std::size_t i = 0; i < num_verts * 3; ++i)
-                        dL_d_positions[i] += acc[i];
-                }
+                world_lease.accumulate_and_clear(dL_d_positions.first(num_verts * 3), 3);
             }
             continue;
         }
 
-        const auto proj = project_vertices_viewport(mesh, mvp, vp, opts);
+        ProjectedVertices proj;
+        project_vertices_viewport_into(mesh, mvp, vp, opts, proj);
         const float half_w = 0.5f * static_cast<float>(vp.width);
         const float half_h = (opts.y_direction == YDirection::Down ? -0.5f : 0.5f) * static_cast<float>(vp.height);
 
-        std::vector<Vec4> dL_dclip_acc(num_verts, Vec4{0.0f, 0.0f, 0.0f, 0.0f});
         if (has_clip_w)
         {
             const std::size_t w_base = cam * num_verts;
             for (std::size_t vi = 0; vi < num_verts; ++vi)
-                dL_dclip_acc[vi][3] += grad_in.dL_d_clip_w[w_base + vi];
+            {
+                const float gw = grad_in.dL_d_clip_w[w_base + vi];
+                if (gw == 0.0f)
+                    continue;
+                const Vec3 gm = apply_mvp_transpose_3(Vec4{0.0f, 0.0f, 0.0f, gw}, mvp);
+                dL_d_positions[3 * vi + 0] += gm[0];
+                dL_d_positions[3 * vi + 1] += gm[1];
+                dL_d_positions[3 * vi + 2] += gm[2];
+            }
         }
 
         if (has_uv || has_depth)
         {
-            std::vector<std::vector<Vec4>> tl_clip(n_threads);
-            for (auto &b : tl_clip)
-                b.assign(num_verts, Vec4{0.0f, 0.0f, 0.0f, 0.0f});
+            static CpuGradScratchPool clip_pool;
+            CpuGradScratchPool::Lease clip_lease(clip_pool, n_threads, num_verts, 4);
 
             parallel_for_indexed(static_cast<std::size_t>(vp.height), [&](std::size_t ly_begin, std::size_t ly_end, std::size_t tid)
             {
-                auto &acc = tl_clip[tid];
+                auto &slot = clip_lease.slot(tid);
+                float * __restrict acc = slot.buf.data();
                 for (std::size_t ly = ly_begin; ly < ly_end; ++ly)
                 {
                     const int pj = vp.y + static_cast<int>(ly);
@@ -841,6 +1019,7 @@ Result<void> rasterize_backward(
                                 dL_du += g_d * (d1 - d0);
                                 dL_dv += g_d * (d2 - d0);
 
+                                slot.mark_tri(i0, i1, i2);
                                 const uint32_t vids[3] = {i0, i1, i2};
                                 const float bary[3] = {b0, u, v};
                                 for (int k = 0; k < 3; ++k)
@@ -848,8 +1027,9 @@ Result<void> rasterize_backward(
                                     const uint32_t vi = vids[k];
                                     const float cw = proj.clip[vi][3];
                                     const float cz = proj.clip[vi][2];
-                                    acc[vi][2] += g_d * bary[k] / cw;
-                                    acc[vi][3] += -g_d * bary[k] * cz / (cw * cw);
+                                    const std::size_t off = static_cast<std::size_t>(vi) * 4ULL;
+                                    acc[off + 2] += g_d * bary[k] / cw;
+                                    acc[off + 3] += -g_d * bary[k] * cz / (cw * cw);
                                 }
                             }
                         }
@@ -865,7 +1045,6 @@ Result<void> rasterize_backward(
                         if (std::fabs(two_a) < kEpsDegen)
                             continue;
                         const float inv_two_a = 1.0f / two_a;
-
                         const float qx = static_cast<float>(pi);
 
                         const float dE20_dx[3] = {-(qy - y2), 0.0f, (qy - y0)};
@@ -876,6 +1055,7 @@ Result<void> rasterize_backward(
                         const float d2A_dx[3] = {(y2 - y1), (y0 - y2), -(y0 - y1)};
                         const float d2A_dy[3] = {-(x2 - x1), (x2 - x0), (x0 - x1)};
 
+                        slot.mark_tri(i0, i1, i2);
                         const uint32_t vids[3] = {i0, i1, i2};
                         for (int k = 0; k < 3; ++k)
                         {
@@ -892,38 +1072,27 @@ Result<void> rasterize_backward(
                             const float cy = proj.clip[vi][1];
                             const float cw = proj.clip[vi][3];
                             const float cw2 = cw * cw;
+                            const std::size_t off = static_cast<std::size_t>(vi) * 4ULL;
 
-                            acc[vi][0] += dL_dsx * half_w / cw;
-                            acc[vi][1] += dL_dsy * half_h / cw;
-                            acc[vi][3] += dL_dsx * half_w * (-cx / cw2) +
+                            acc[off + 0] += dL_dsx * half_w / cw;
+                            acc[off + 1] += dL_dsy * half_h / cw;
+                            acc[off + 3] += dL_dsx * half_w * (-cx / cw2) +
                                           dL_dsy * half_h * (-cy / cw2);
                         }
                     }
                 }
             }, 16);
 
-            for (std::size_t t = 0; t < n_threads; ++t)
+            float * __restrict out_p = dL_d_positions.data();
+            clip_lease.consume_dirty(num_verts, 4, [&](std::size_t vi, const float *gc)
             {
-                const auto &acc = tl_clip[t];
-                for (std::size_t vi = 0; vi < num_verts; ++vi)
-                {
-                    dL_dclip_acc[vi][0] += acc[vi][0];
-                    dL_dclip_acc[vi][1] += acc[vi][1];
-                    dL_dclip_acc[vi][2] += acc[vi][2];
-                    dL_dclip_acc[vi][3] += acc[vi][3];
-                }
-            }
-        }
-
-        for (std::size_t vi = 0; vi < num_verts; ++vi)
-        {
-            const Vec4 &gc = dL_dclip_acc[vi];
-            if (gc[0] == 0.0f && gc[1] == 0.0f && gc[2] == 0.0f && gc[3] == 0.0f)
-                continue;
-            const Vec3 gm = apply_mvp_transpose_3(gc, mvp);
-            dL_d_positions[3 * vi + 0] += gm[0];
-            dL_d_positions[3 * vi + 1] += gm[1];
-            dL_d_positions[3 * vi + 2] += gm[2];
+                if (gc[0] == 0.0f && gc[1] == 0.0f && gc[2] == 0.0f && gc[3] == 0.0f)
+                    return;
+                const Vec3 gm = apply_mvp_transpose_3(Vec4{gc[0], gc[1], gc[2], gc[3]}, mvp);
+                out_p[3 * vi + 0] += gm[0];
+                out_p[3 * vi + 1] += gm[1];
+                out_p[3 * vi + 2] += gm[2];
+            });
         }
     }
 

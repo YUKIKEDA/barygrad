@@ -587,6 +587,266 @@ void run_elastic_scale_bench()
 #endif
 }
 
+template <typename Fn>
+double median_wall_ms(int warmup, int samples, Fn &&fn)
+{
+  for (int i = 0; i < warmup; ++i)
+    fn();
+  std::vector<double> t;
+  t.reserve(static_cast<std::size_t>(samples));
+  for (int i = 0; i < samples; ++i)
+  {
+    const auto a = Clock::now();
+    fn();
+    const auto b = Clock::now();
+    t.push_back(std::chrono::duration<double, std::milli>(b - a).count());
+  }
+  std::sort(t.begin(), t.end());
+  return (t.size() % 2 == 1) ? t[t.size() / 2] : 0.5 * (t[t.size() / 2 - 1] + t[t.size() / 2]);
+}
+
+void run_extended_profile_mode(const std::string &backend, int samples)
+{
+  const int n_rep = std::max(3, samples / 2);
+  if (backend == "all" || backend == "cpu")
+  {
+    std::cout << "\n=== CPU Standalone Primitive Profile ===\n";
+    auto s10k = make_grid_scene(72);
+    constexpr Resolution res512{512, 512};
+    const MeshView m10k{s10k.positions, s10k.indices};
+    const VertexAttrView c10k{s10k.colors, 3};
+    GeometryBuffer geom;
+    ImageBuffer img, aa;
+    (void)cpu::rasterize(m10k, s10k.mvp, res512, geom);
+    (void)cpu::interpolate(m10k, s10k.mvp, geom, c10k, img);
+    std::vector<float> d_aa(res512.num_pixels() * 3, 0.01f);
+    std::vector<float> d_img(res512.num_pixels() * 3, 0.01f);
+    std::vector<float> d_pos(s10k.positions.size(), 0.0f);
+    std::vector<float> d_attr(s10k.colors.size(), 0.0f);
+    VertexAttrGradView attr_grad{d_attr, 3};
+
+    auto print_cpu = [](const char *name, double ms)
+    {
+      std::cout << "  " << std::left << std::setw(36) << name << std::right << std::fixed << std::setprecision(3) << ms << " ms\n";
+    };
+    print_cpu("cpu/rasterize_512_10k", median_wall_ms(2, n_rep, [&]() { (void)cpu::rasterize(m10k, s10k.mvp, res512, geom); }));
+    print_cpu("cpu/interpolate_512_10k", median_wall_ms(2, n_rep, [&]() { (void)cpu::interpolate(m10k, s10k.mvp, geom, c10k, img); }));
+    print_cpu("cpu/antialias_512_10k", median_wall_ms(2, n_rep, [&]() { (void)cpu::antialias(m10k, s10k.mvp, geom, img, aa); }));
+    print_cpu("cpu/antialias_bwd_512_10k", median_wall_ms(2, n_rep, [&]() {
+      std::fill(d_pos.begin(), d_pos.end(), 0.0f);
+      (void)cpu::antialias_backward(m10k, s10k.mvp, geom, img, d_aa, d_img, d_pos);
+    }));
+    print_cpu("cpu/interp_raster_bwd_512_10k", median_wall_ms(2, n_rep, [&]() {
+      std::fill(d_pos.begin(), d_pos.end(), 0.0f);
+      std::fill(d_attr.begin(), d_attr.end(), 0.0f);
+      (void)cpu::interpolate_rasterize_backward(m10k, s10k.mvp, geom, c10k, d_img, d_pos, attr_grad);
+    }));
+
+    auto s100k = make_grid_scene(223); // 99,458 tris, 50,176 verts
+    const MeshView m100k{s100k.positions, s100k.indices};
+    std::vector<float> nrms(m100k.num_triangles() * 3, 0.0f);
+    std::vector<float> d_nrms(m100k.num_triangles() * 3, 0.01f);
+    std::vector<float> d_pos_100k(s100k.positions.size(), 0.0f);
+    print_cpu("cpu/tri_normals_fwd_100k", median_wall_ms(1, 5, [&]() { (void)cpu::tri_normals(m100k, nrms); }));
+    print_cpu("cpu/tri_normals_bwd_100k", median_wall_ms(1, 5, [&]() {
+      std::fill(d_pos_100k.begin(), d_pos_100k.end(), 0.0f);
+      (void)cpu::tri_normals_backward(m100k, d_nrms, d_pos_100k);
+    }));
+
+    auto s_ef_10k = make_grid_scene(99);
+    std::vector<float> lhs10k(s_ef_10k.positions.size(), 0.0f);
+    cpu::ElasticFilter ef10k;
+    ElasticFilterOptions efo{};
+    efo.enabled = true;
+    efo.method = ElasticFilterMethod::FastMultipole;
+    efo.rebuild_interval = 1;
+    print_cpu("cpu/elastic_fmm_10k_rebuild", median_wall_ms(1, 5, [&]() {
+      ef10k.invalidate_topology();
+      (void)ef10k.apply(s_ef_10k.positions, s_ef_10k.colors, lhs10k, efo);
+    }));
+    efo.rebuild_interval = 100;
+    (void)ef10k.apply(s_ef_10k.positions, s_ef_10k.colors, lhs10k, efo);
+    print_cpu("cpu/elastic_fmm_10k_reuse", median_wall_ms(1, 5, [&]() {
+      (void)ef10k.apply(s_ef_10k.positions, s_ef_10k.colors, lhs10k, efo);
+    }));
+
+    auto s_ef_100k = make_grid_scene(315);
+    std::vector<float> lhs100k(s_ef_100k.positions.size(), 0.0f);
+    cpu::ElasticFilter ef100k;
+    efo.rebuild_interval = 1;
+    print_cpu("cpu/elastic_fmm_100k_rebuild", median_wall_ms(1, 3, [&]() {
+      ef100k.invalidate_topology();
+      (void)ef100k.apply(s_ef_100k.positions, s_ef_100k.colors, lhs100k, efo);
+    }));
+    efo.rebuild_interval = 100;
+    (void)ef100k.apply(s_ef_100k.positions, s_ef_100k.colors, lhs100k, efo);
+    print_cpu("cpu/elastic_fmm_100k_reuse", median_wall_ms(1, 3, [&]() {
+      (void)ef100k.apply(s_ef_100k.positions, s_ef_100k.colors, lhs100k, efo);
+    }));
+  }
+
+#ifdef BARYGRAD_HAS_D3D12
+  if (backend == "all" || backend == "d3d12")
+  {
+    auto ctx_res = d3d12::Context::create();
+    if (ctx_res)
+    {
+      auto &ctx = *ctx_res;
+      ctx.set_profiling_enabled(true);
+      std::cout << "\n=== D3D12 Standalone Primitive Profile (GPU Timestamp vs Wall) ===\n";
+
+      auto print_gpu_prof = [&](const char *name, auto &&fn, int iters = 5)
+      {
+        fn();
+        std::vector<double> wall_s, gpu_s;
+        d3d12::Context::GpuSubmitProfile sample_prof;
+        for (int i = 0; i < iters; ++i)
+        {
+          const auto t0 = Clock::now();
+          fn();
+          const auto t1 = Clock::now();
+          wall_s.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+          const auto &p = ctx.last_submit_profile();
+          gpu_s.push_back(p.gpu_total_ms);
+          if (i == iters / 2)
+            sample_prof = p;
+        }
+        std::sort(wall_s.begin(), wall_s.end());
+        std::sort(gpu_s.begin(), gpu_s.end());
+        std::cout << "  " << std::left << std::setw(34) << name
+                  << " wall=" << std::right << std::fixed << std::setprecision(3) << wall_s[wall_s.size() / 2]
+                  << " ms  gpu=" << gpu_s[gpu_s.size() / 2] << " ms\n";
+        if (!sample_prof.dispatches.empty())
+        {
+          std::vector<std::pair<std::string, double>> grouped;
+          for (const auto &d : sample_prof.dispatches)
+          {
+            auto it = std::find_if(grouped.begin(), grouped.end(), [&](const auto &kv) { return kv.first == d.name; });
+            if (it == grouped.end())
+              grouped.emplace_back(d.name, d.gpu_ms);
+            else
+              it->second += d.gpu_ms;
+          }
+          for (const auto &kv : grouped)
+            std::cout << "      dispatch[" << kv.first << "] = " << std::setprecision(3) << kv.second << " ms\n";
+        }
+      };
+
+      constexpr Resolution res1080{1920, 1080};
+      auto s500k = make_grid_scene(512); // 524,288 tris, 263,169 verts
+      auto d_pos = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(s500k.positions));
+      auto d_idx = d3d12::DeviceBuffer::from_span(ctx, std::span<const uint32_t>(s500k.indices));
+      auto d_col = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(s500k.colors));
+      const std::size_t np1080 = res1080.num_pixels();
+      auto d_geom = d3d12::DeviceBuffer::create(ctx, np1080 * sizeof(GeometryPixel));
+      auto d_img = d3d12::DeviceBuffer::create(ctx, np1080 * 3ULL * sizeof(float));
+      std::vector<float> h_ones(np1080 * 3ULL, 0.01f);
+      auto d_grad_in = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(h_ones));
+      auto d_d_img = d3d12::DeviceBuffer::create(ctx, np1080 * 3ULL * sizeof(float));
+      auto d_d_pos = d3d12::DeviceBuffer::create(ctx, s500k.positions.size() * sizeof(float));
+      auto d_d_col = d3d12::DeviceBuffer::create(ctx, s500k.colors.size() * sizeof(float));
+      if (d_pos && d_idx && d_col && d_geom && d_img && d_grad_in && d_d_img && d_d_pos && d_d_col)
+      {
+        const d3d12::GpuMeshView gm{&*d_pos, &*d_idx, s500k.positions.size() / 3, s500k.indices.size() / 3};
+        RasterizeOptions ropts{};
+        ropts.clip_near_plane = true;
+        print_gpu_prof("d3d12/rasterize_1080p_500k_clip", [&]() {
+          (void)d3d12::rasterize_gpu(ctx, gm, s500k.mvp, res1080, *d_geom, nullptr, ropts);
+        });
+        (void)d3d12::interpolate_gpu(ctx, gm, s500k.mvp, res1080, *d_geom, *d_col, 3, *d_img, 0.0f, ropts);
+        print_gpu_prof("d3d12/interp_rast_bwd_1080p_500k", [&]() {
+          (void)d3d12::interpolate_rasterize_backward_gpu(ctx, gm, s500k.mvp, res1080, *d_geom, *d_col, 3, *d_grad_in, &*d_d_pos, &*d_d_col, nullptr, ropts);
+        });
+        print_gpu_prof("d3d12/antialias_bwd_1080p_500k", [&]() {
+          (void)d3d12::antialias_backward_gpu(ctx, gm, s500k.mvp, res1080, *d_geom, *d_img, 3, *d_grad_in, *d_d_img, *d_d_pos, AntialiasMode::AnalyticalBlend, ropts);
+        });
+        print_gpu_prof("d3d12/edgegrad_bwd_1080p_500k", [&]() {
+          (void)d3d12::antialias_backward_gpu(ctx, gm, s500k.mvp, res1080, *d_geom, *d_img, 3, *d_grad_in, *d_d_img, *d_d_pos, AntialiasMode::EdgeGradPassthrough, ropts);
+        });
+      }
+
+      // High-contention texture_bwd (512x512 -> 64x64)
+      {
+        constexpr Resolution res512{512, 512};
+        constexpr Resolution tex64{64, 64};
+        std::vector<float> h_tex(tex64.num_pixels() * 3ULL, 0.5f);
+        std::vector<float> h_uv(res512.num_pixels() * 2ULL, 0.25f);
+        std::vector<float> h_g(res512.num_pixels() * 3ULL, 0.01f);
+        auto dt = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(h_tex));
+        auto duv = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(h_uv));
+        auto dg_s = d3d12::DeviceBuffer::create(ctx, res512.num_pixels() * sizeof(GeometryPixel));
+        auto gi = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(h_g));
+        auto ddt = d3d12::DeviceBuffer::create(ctx, h_tex.size() * sizeof(float));
+        auto dduv = d3d12::DeviceBuffer::create(ctx, h_uv.size() * sizeof(float));
+        auto s10k = make_grid_scene(72);
+        auto p10k = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(s10k.positions));
+        auto i10k = d3d12::DeviceBuffer::from_span(ctx, std::span<const uint32_t>(s10k.indices));
+        if (dt && duv && dg_s && gi && ddt && dduv && p10k && i10k)
+        {
+          const d3d12::GpuMeshView gm10k{&*p10k, &*i10k, s10k.positions.size() / 3, s10k.indices.size() / 3};
+          (void)d3d12::rasterize_gpu(ctx, gm10k, s10k.mvp, res512, *dg_s);
+          TextureOptions topts{};
+          print_gpu_prof("d3d12/texture_bwd_512_to_64", [&]() {
+            (void)d3d12::texture_backward_gpu(ctx, *dt, tex64, 3, *duv, res512, *dg_s, *gi, &*ddt, &*dduv, topts);
+          });
+        }
+      }
+
+      // tri_normals 1M
+      {
+        auto s1m = make_grid_scene(708); // ~1.00M tris
+        auto p1m = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(s1m.positions));
+        auto i1m = d3d12::DeviceBuffer::from_span(ctx, std::span<const uint32_t>(s1m.indices));
+        const std::size_t nt = s1m.indices.size() / 3;
+        auto n1m = d3d12::DeviceBuffer::create(ctx, nt * 3ULL * sizeof(float));
+        std::vector<float> dn(nt * 3ULL, 0.01f);
+        auto dn1m = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(dn));
+        auto dp1m = d3d12::DeviceBuffer::create(ctx, s1m.positions.size() * sizeof(float));
+        if (p1m && i1m && n1m && dn1m && dp1m)
+        {
+          const d3d12::GpuMeshView gm1m{&*p1m, &*i1m, s1m.positions.size() / 3, nt};
+          print_gpu_prof("d3d12/tri_normals_fwd_1m", [&]() { (void)d3d12::tri_normals_gpu(ctx, gm1m, *n1m); });
+          print_gpu_prof("d3d12/tri_normals_bwd_1m", [&]() { (void)d3d12::tri_normals_backward_gpu(ctx, gm1m, *dn1m, *dp1m); });
+        }
+      }
+
+      if (!ctx.is_warp())
+      {
+        auto gf = d3d12::GpuElasticFilter::create(ctx);
+        if (gf)
+        {
+          for (int gn : {315, 999})
+          {
+            auto sc = make_grid_scene(gn);
+            const std::size_t nv = sc.positions.size() / 3;
+            auto dp = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(sc.positions));
+            auto dr = d3d12::DeviceBuffer::from_span(ctx, std::span<const float>(sc.colors));
+            auto dl = d3d12::DeviceBuffer::create(ctx, sc.positions.size() * sizeof(float));
+            if (dp && dr && dl)
+            {
+              ElasticFilterOptions efo{};
+              efo.enabled = true;
+              efo.method = ElasticFilterMethod::FastMultipole;
+              efo.rebuild_interval = 1;
+              const char *lbl_r = (gn == 315) ? "d3d12/elastic_fmm_100k_rebuild" : "d3d12/elastic_fmm_1m_rebuild";
+              const char *lbl_u = (gn == 315) ? "d3d12/elastic_fmm_100k_reuse" : "d3d12/elastic_fmm_1m_reuse";
+              print_gpu_prof(lbl_r, [&]() {
+                gf->invalidate_topology();
+                (void)gf->apply_gpu(ctx, nv, *dp, *dr, *dl, efo);
+              }, 3);
+              efo.rebuild_interval = 100;
+              (void)gf->apply_gpu(ctx, nv, *dp, *dr, *dl, efo);
+              print_gpu_prof(lbl_u, [&]() { (void)gf->apply_gpu(ctx, nv, *dp, *dr, *dl, efo); }, 3);
+            }
+          }
+        }
+      }
+      ctx.set_profiling_enabled(false);
+    }
+  }
+#endif
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -633,6 +893,7 @@ int main(int argc, char **argv)
   if (profile_mode)
   {
     run_profile_mode(backend, samples);
+    run_extended_profile_mode(backend, samples);
     return 0;
   }
 
